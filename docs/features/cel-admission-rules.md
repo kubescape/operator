@@ -35,6 +35,19 @@ Variables available in expressions:
 | `object`    | `map[string]any`            | Incoming object (new state)        |
 | `oldObject` | `map[string]any`            | Previous object (for UPDATE)       |
 | `options`   | `map[string]any`            | Admission options                  |
+| `params`    | `map[string]any`            | Per-binding parameter overrides    |
+
+Standard CEL extensions and libraries enabled:
+
+- **Optional Types**: Safe field traversal via `.?` and `.orValue(...)` (e.g. `c.?securityContext.?privileged.orValue(false)`).
+- **Sets (`ext.Sets`)**: Set comparisons such as `sets.contains`, `sets.intersects`, and `sets.equivalent`.
+- **Lists (`ext.Lists`)**: List utilities including `.flatten()`, `.slice()`, `.sort()`, `.distinct()`, and `lists.range()`.
+- **Math (`ext.Math`)**: Numerical functions including `math.greatest`, `math.least`, `math.ceil`, `math.floor`, `math.round`, and `math.abs`.
+- **Two-Variable Comprehensions (`ext.TwoVarComprehensions`)**: Map and list comprehensions with key/index and value (e.g. `object.metadata.labels.exists(k, v, ...)`).
+- **Bindings (`ext.Bindings`)**: Local variable definitions via `cel.bind(var, expr, body)`.
+- **Encoders (`ext.Encoders`)**: Base64 encoding/decoding via `base64.encode` and `base64.decode`.
+- **Regex (`ext.Regex`)**: Extended regular expressions via `regex.replace`, `regex.extract`, and `regex.extractAll`.
+- **Network (`ext.Network`)**: IP and CIDR address parsing and inspection (`ip`, `cidr`, `isIP`, `isCIDR`, `.containsIP`).
 
 ### CelRuleCreator (`admission/rules/cel/creator.go`)
 
@@ -105,6 +118,35 @@ platform from `PodName` and classifies a pod-less alert as a Linux host alert.
 Rules that target cluster-scoped or non-pod resources need a backend change
 (an admission-request identity in incident correlation) before they can
 produce incidents.
+
+## Cluster-Scoped Objects
+
+`RBCache.ListRulesForObject` does not match `podSelector` or
+`namespaceSelector` for cluster-scoped objects (ClusterRoleBinding,
+ClusterRole, Namespace, webhook configurations, ...). Every
+`RuntimeRuleAlertBinding` applies to them unless the binding is labelled
+`includeClusterObjects: "false"`:
+
+```yaml
+apiVersion: kubescape.io/v1
+kind: RuntimeRuleAlertBinding
+metadata:
+  name: namespaced-only
+  labels:
+    includeClusterObjects: "false"
+spec:
+  rules:
+    - ruleID: "R2000"
+```
+
+When `rulesUpdateConfig.enabled` is set, the operator ignores bindings and runs
+every rule on every object. Set `rulesUpdateConfig.excludeClusterObjects` to
+`true` in the operator's `config.json` to skip cluster-scoped objects in that
+mode. It defaults to `false`.
+
+The label is read from the binding and the setting from the operator config,
+never from the admitted object. A label on a ClusterRoleBinding or Namespace
+has no effect, so whoever creates the object cannot turn off its evaluation.
 
 ## Event Type Constant
 

@@ -3,6 +3,7 @@ package restapihandler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/operator/utils"
 )
+
+// maxTriggerRequestBytes bounds a trigger request's body.
+const maxTriggerRequestBytes = 1 << 20
 
 /*args may contain credentials*/
 func displayReceivedCommand(receivedCommands []byte) {
@@ -42,6 +46,7 @@ func (resthandler *HTTPHandler) HandleActionRequest(ctx context.Context, receive
 
 	displayReceivedCommand(receivedCommands)
 
+	var errs []error
 	for i := range commands.Commands {
 		c := commands.Commands[i]
 		sessionObj := utils.NewSessionObj(ctx, resthandler.config, &c, c.JobTracking.ParentID, c.JobTracking.JobID)
@@ -51,14 +56,23 @@ func (resthandler *HTTPHandler) HandleActionRequest(ctx context.Context, receive
 			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
 			continue
 		}
+		if resthandler.pool == nil {
+			err := fmt.Errorf("worker pool is not initialized")
+			logger.L().Ctx(ctx).Error("failed to invoke job", helpers.String("ID", c.GetID()), helpers.Error(err))
+			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
+			errs = append(errs, err)
+			continue
+		}
 		l := utils.Job{}
 		l.SetContext(ctx)
 		l.SetObj(*sessionObj)
 		if err := resthandler.pool.Invoke(l); err != nil {
 			logger.L().Ctx(ctx).Error("failed to invoke job", helpers.String("ID", c.GetID()), helpers.Error(err))
+			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (resthandler *HTTPHandler) ActionRequest(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +90,16 @@ func (resthandler *HTTPHandler) ActionRequest(w http.ResponseWriter, r *http.Req
 	returnValue := []byte("ok")
 
 	httpStatus := http.StatusOK
-	readBuffer, err := io.ReadAll(r.Body)
+	// Bounded before it is read in full: the commands of a scheduled scan already fit
+	// a ConfigMap, which Kubernetes caps at 1 MiB, and the listener answers anyone
+	// who can reach it.
+	readBuffer, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTriggerRequestBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		w.Write([]byte(err.Error()))
+		return
+	}
 	if err == nil {
 		switch r.Method {
 		case http.MethodPost:
@@ -88,7 +111,12 @@ func (resthandler *HTTPHandler) ActionRequest(w http.ResponseWriter, r *http.Req
 	}
 	if err != nil {
 		returnValue = []byte(err.Error())
-		httpStatus = http.StatusInternalServerError
+		if httpStatus == http.StatusOK {
+			httpStatus = http.StatusInternalServerError
+		}
+	}
+	if httpStatus == http.StatusMethodNotAllowed {
+		w.Header().Set("Allow", http.MethodPost)
 	}
 
 	w.WriteHeader(httpStatus)

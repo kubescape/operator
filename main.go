@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -180,9 +179,14 @@ func main() {
 		logger.L().Ctx(ctx).Warning("some schedules still post to the trigger endpoint", helpers.Error(err))
 	}
 
+	apiAuth, err := restapihandler.NewAPIAuth(ctx, k8sApi.KubernetesClient)
+	if err != nil {
+		logger.L().Ctx(ctx).Fatal("API auth setup failed", helpers.Error(err))
+	}
+
 	go func() { // open a REST API connection listener
 		restAPIHandler := restapihandler.NewHTTPHandler(mainHandler.EventWorkerPool(), operatorConfig)
-		if err := restAPIHandler.SetupHTTPListener(cfg.RestAPIBindAddress, cfg.RestAPIPort); err != nil {
+		if err := restAPIHandler.SetupHTTPListener(cfg.RestAPIBindAddress, cfg.RestAPIPort, apiAuth); err != nil {
 			logger.L().Ctx(ctx).Fatal(err.Error(), helpers.Error(err))
 		}
 	}()
@@ -253,7 +257,7 @@ func main() {
 		dWatcher := dynamicwatcher.NewWatchHandler(k8sApi, ksStorageClient.SpdxV1beta1(), operatorConfig.SkipNamespace)
 
 		// create ruleBinding cache with injected rule creator
-		ruleBindingCache := rulebindingcachev1.NewCache(k8sApi, celRuleCreator, operatorConfig.RulesUpdateEnabled())
+		ruleBindingCache := rulebindingcachev1.NewCache(k8sApi, celRuleCreator, operatorConfig.RulesUpdateEnabled(), cfg.RulesUpdateConfig.ExcludeClusterObjects)
 		dWatcher.AddAdaptor(ruleBindingCache)
 
 		// Rules watcher — syncs k8s-admission rules from CRDs to the creator
@@ -297,7 +301,7 @@ func main() {
 
 // displayBuildTag logs the running image version from the RELEASE environment variable.
 func displayBuildTag() {
-	logger.L().Info(fmt.Sprintf("Image version: %s", os.Getenv("RELEASE")))
+	logger.L().Info("Image version", helpers.String("version", os.Getenv("RELEASE")))
 }
 
 func initHttpHandlers(config config.IConfig) {

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/armosec/registryx/common"
@@ -21,14 +22,15 @@ import (
 	"github.com/armosec/utils-k8s-go/armometadata"
 	pkgwlid "github.com/armosec/utils-k8s-go/wlid"
 	"github.com/distribution/reference"
-	dockerregistry "github.com/docker/docker/api/types/registry"
 	"github.com/google/uuid"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/cloudsupport"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
+	"github.com/kubescape/operator/registrylisting"
 	"github.com/kubescape/operator/utils"
+	dockerregistry "github.com/moby/moby/api/types/registry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -46,7 +48,10 @@ func getAPScanURL(config config.IConfig) *url.URL {
 	}
 }
 
-const noImagesToScanError = "no images to scan"
+const (
+	noImagesToScanError                    = "no images to scan"
+	defaultRegistryScanDispatchConcurrency = 10
+)
 
 func getVulnScanURL(config config.IConfig) *url.URL {
 	return &url.URL{
@@ -67,23 +72,60 @@ func getRegistryScanURL(config config.IConfig) *url.URL {
 // ==========================================================================================================================
 // ======================================== Registry scanning ===============================================================
 // ==========================================================================================================================
+// sendAllImagesToRegistryScan dispatches registry image scan commands to kubevuln
+// with bounded concurrency (configured via config.ConcurrencyWorkers(), defaulting
+// to defaultRegistryScanDispatchConcurrency). All commands are attempted unless ctx
+// is canceled, and any per-image errors are aggregated via errors.Join.
 func sendAllImagesToRegistryScan(ctx context.Context, config config.IConfig, registryScanCMDList []*apis.RegistryScanCommand) error {
-	var err error
-	errs := make([]error, 0)
-	for _, registryScanCMD := range registryScanCMDList {
-		err = sendWorkloadToRegistryScan(ctx, config, registryScanCMD)
-		if err != nil {
-			logger.L().Ctx(ctx).Error("sendWorkloadToRegistryScan failed", helpers.Error(err))
-			errs = append(errs, err)
-		}
+	if len(registryScanCMDList) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	workers := defaultRegistryScanDispatchConcurrency
+	if config != nil && config.ConcurrencyWorkers() > 0 {
+		workers = config.ConcurrencyWorkers()
+	}
+	if workers > len(registryScanCMDList) {
+		workers = len(registryScanCMDList)
 	}
 
-	if len(errs) > 0 {
-		err = fmt.Errorf("sendAllImagesToRegistryScan errors: ")
-		for errIdx := range errs {
-			err = fmt.Errorf("%s; %w", err, errs[errIdx])
+	sem := make(chan struct{}, workers)
+	errs := make([]error, len(registryScanCMDList))
+	var wg sync.WaitGroup
+
+	for i, registryScanCMD := range registryScanCMDList {
+		if registryScanCMD == nil {
+			continue
 		}
-		return err
+		if err := ctx.Err(); err != nil {
+			errs[i] = err
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			errs[i] = ctx.Err()
+			continue
+		case sem <- struct{}{}:
+		}
+
+		wg.Add(1)
+		go func(idx int, cmd *apis.RegistryScanCommand) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			if err := sendWorkloadToRegistryScan(ctx, config, cmd); err != nil {
+				logger.L().Ctx(ctx).Error("sendWorkloadToRegistryScan failed", helpers.Error(err))
+				errs[idx] = err
+			}
+		}(i, registryScanCMD)
+	}
+
+	wg.Wait()
+
+	if joined := errors.Join(errs...); joined != nil {
+		return fmt.Errorf("sendAllImagesToRegistryScan errors: %w", joined)
 	}
 	return nil
 }
@@ -120,6 +162,9 @@ func (actionHandler *ActionHandler) scanRegistriesV2(ctx context.Context, imageR
 	if err := actionHandler.loadRegistrySecret(ctx, imageRegistry); err != nil {
 		return fmt.Errorf("failed to load secret: %w", err)
 	}
+	// the registryx ECR client resolves images in RegistryRegion; fill it from the URI
+	// when a saved registry has none, so it matches the region the listing uses
+	registrylisting.FillECRRegion(imageRegistry)
 
 	options := &common.RegistryOptions{}
 	options = options.WithSkipTLSVerify(
@@ -129,7 +174,7 @@ func (actionHandler *ActionHandler) scanRegistriesV2(ctx context.Context, imageR
 	if err != nil {
 		return fmt.Errorf("failed to get registry client: %w", err)
 	}
-	if err := populateGitLabRepositoriesForScan(ctx, client, imageRegistry); err != nil {
+	if err := resolveRepositoriesForScan(ctx, client, imageRegistry); err != nil {
 		return fmt.Errorf("failed to prepare registry scan: %w", err)
 	}
 
@@ -151,15 +196,21 @@ func (actionHandler *ActionHandler) scanRegistriesV2(ctx context.Context, imageR
 	return nil
 }
 
-func populateGitLabRepositoriesForScan(ctx context.Context, client interfaces.RegistryClient, imageRegistry apitypes.ContainerImageRegistry) error {
+// resolveRepositoriesForScan replaces the saved repository list with the registry's
+// current repositories when the registry is set to scan all of them, so repositories
+// created after the scan was saved are scanned too. A GitLab registry saved with no
+// repositories is also listed, as before. The client holds the same registry, so
+// GetImagesToScan sees the new list.
+func resolveRepositoriesForScan(ctx context.Context, client interfaces.RegistryClient, imageRegistry apitypes.ContainerImageRegistry) error {
 	base := imageRegistry.GetBase()
-	if base.Provider != apitypes.Gitlab || len(base.Repositories) > 0 {
+	gitlabScanAll := base.Provider == apitypes.Gitlab && len(base.Repositories) == 0
+	if !base.ScanAllRepositories && !gitlabScanAll {
 		return nil
 	}
 
-	repositories, err := client.GetAllRepositories(ctx)
+	repositories, err := registrylisting.ListAllRepositories(ctx, client, imageRegistry)
 	if err != nil {
-		return fmt.Errorf("failed to get GitLab repositories: %w", err)
+		return fmt.Errorf("failed to list repositories: %w", err)
 	}
 	base.Repositories = repositories
 	return nil
@@ -352,6 +403,9 @@ type ImageScanConfig struct {
 	authConfigs   []dockerregistry.AuthConfig
 }
 
+// getImageScanConfig collects the credentials for scanning imageTag from the registry scan
+// secrets and, when pod is set, from its image pull secrets. The skipTLSVerify and http
+// settings are taken only from the registry scan secret entry for the image's own registry.
 func getImageScanConfig(k8sAPI *k8sinterface.KubernetesApi, namespace string, pod *corev1.Pod, imageTag string) (*ImageScanConfig, error) {
 	imageScanConfig := ImageScanConfig{}
 	registryName := getRegistryNameFromImageTag(imageTag)
@@ -363,7 +417,7 @@ func getImageScanConfig(k8sAPI *k8sinterface.KubernetesApi, namespace string, po
 			if auth, err := parseRegistryAuthSecret(secrets[i]); err == nil {
 				for _, authConfig := range auth {
 					// if we have a registry name and it matches the current registry, check if we need to skip TLS verification
-					if registryName != "" && containsIgnoreCase(authConfig.Registry, registryName) {
+					if registryName != "" && sameRegistry(authConfig.Registry, registryName) {
 						imageScanConfig.skipTLSVerify = authConfig.SkipTLSVerify
 						imageScanConfig.insecure = authConfig.Insecure
 					}
@@ -436,14 +490,10 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 	if err != nil {
 		return fmt.Errorf("failed to marshal websocketScanCommand: %w", err)
 	}
-	if command.GetWlid() == "" {
-		logger.L().Debug(fmt.Sprintf("sending scan command to kubevuln: %s", string(jsonScannerC)))
-	}
-
 	creds := command.GetCreds()
 	credsList := command.GetCredentialsList()
 	hasCreds := creds != nil && len(creds.Username) > 0 && len(creds.Password) > 0 || len(credsList) > 0
-	logger.L().Debug("scan request", helpers.String("url", scanUrl.String()), helpers.String("wlid", command.GetWlid()), helpers.String("instanceID", instanceID), helpers.String("imageTag", command.GetImageTag()), helpers.String("imageHash", command.GetImageHash()), helpers.Interface("credentials", hasCreds))
+	logger.L().Debug("scan request", helpers.String("url", scanUrl.String()), helpers.String("wlid", command.GetWlid()), helpers.String("instanceID", instanceID), helpers.String("imageTag", command.GetImageTag()), helpers.String("imageHash", command.GetImageHash()), helpers.String("jobID", command.GetJobID()), helpers.Interface("credentials", hasCreds))
 
 	headers := map[string]string{"Content-Type": "application/json"}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.MapCarrier(headers))
@@ -453,6 +503,11 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 		logger.L().Ctx(ctx).Error("failed posting to vulnerability scanner", helpers.String("query", command.GetImageTag()), helpers.Error(err))
 		time.Sleep(5 * time.Second)
 		refusedNum++
+	}
+	if authErr := utils.AuthRejected(resp, "kubevuln"); authErr != nil {
+		resp.Body.Close()
+		logger.L().Ctx(ctx).Error("kubevuln rejected the scan request", helpers.String("query", command.GetImageTag()), helpers.Error(authErr))
+		return authErr
 	}
 	if err != nil {
 		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %s", command.GetImageTag(), err.Error())
@@ -488,8 +543,9 @@ func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketS
 	// the namespace filters changed. SBOM storage namespaces are not workload namespaces.
 	namespace := pkgwlid.GetNamespaceFromWlid(webSocketScanCommand.Wlid)
 	if command == apis.TypeScanApplicationProfile {
-		if targetNamespace, ok := webSocketScanCommand.Args[utils.ArgsNamespace].(string); ok && targetNamespace != "" {
-			namespace = targetNamespace
+		targetNamespace, _ := webSocketScanCommand.Args[utils.ArgsNamespace].(string)
+		if filterNamespace := utils.ContainerProfileFilterNamespace(webSocketScanCommand.Wlid, targetNamespace); filterNamespace != "" {
+			namespace = filterNamespace
 		}
 	}
 	if namespace != "" && config.SkipNamespace(namespace) {
@@ -524,7 +580,24 @@ func getRegistryNameFromImageTag(imageTag string) string {
 	return imageInfo.Registry
 }
 
-// containsIgnoreCase reports whether substr is within s (ignoring case)
-func containsIgnoreCase(s, substr string) bool {
-	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
+// sameRegistry reports whether a registry scan secret entry names the registry an image is
+// pulled from. Both sides are reduced to their host and port first, since an entry may be
+// written with a scheme and a path (e.g. "https://index.docker.io/v1/"). A substring match
+// would hand an entry's TLS settings to every registry whose name it contains.
+func sameRegistry(configured, registry string) bool {
+	return registryHost(configured) == registryHost(registry)
+}
+
+// registryHost lower-cases a registry reference, strips its scheme and path, and maps Docker
+// Hub's other hostnames to docker.io, the name image references resolve to.
+func registryHost(registry string) string {
+	host := strings.ToLower(strings.TrimSpace(registry))
+	host = strings.TrimPrefix(host, "https://")
+	host = strings.TrimPrefix(host, "http://")
+	host, _, _ = strings.Cut(host, "/")
+	switch host {
+	case "index.docker.io", "registry-1.docker.io":
+		return "docker.io"
+	}
+	return host
 }

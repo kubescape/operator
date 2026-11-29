@@ -23,6 +23,7 @@ import (
 	exporters "github.com/kubescape/operator/admission/exporter"
 	"github.com/kubescape/operator/config"
 	cs "github.com/kubescape/operator/continuousscanning"
+	"github.com/kubescape/operator/mainhandler/remediators"
 	"github.com/kubescape/operator/telemetry"
 	"github.com/kubescape/operator/utils"
 	"github.com/kubescape/operator/watcher"
@@ -47,6 +48,7 @@ type MainHandler struct {
 }
 
 type ActionHandler struct {
+	scanStatusHandled      bool
 	sessionObj             *utils.SessionObj
 	config                 config.IConfig
 	k8sAPI                 *k8sinterface.KubernetesApi
@@ -54,6 +56,10 @@ type ActionHandler struct {
 	commandResponseChannel *commandResponseChannelData
 	wlid                   string
 	exporter               exporters.Exporter
+	// actionResults collects the results of a multi-target operator action
+	// while it runs, so its command status is written once, at the end.
+	// It is nil otherwise.
+	actionResults *[]remediators.Result
 }
 
 type waitFunc func(clusterConfig config.IConfig)
@@ -141,6 +147,9 @@ func (mainHandler *MainHandler) SetupContinuousScanning(ctx context.Context) err
 	return nil
 }
 
+// HandleWatchers starts the watchers the enabled components need: commands,
+// SBOMs or pods for image scans and the SBOM export, container profiles and
+// security exceptions.
 func (mainHandler *MainHandler) HandleWatchers(ctx context.Context) {
 	defer func() {
 		if err := recover(); err != nil {
@@ -151,17 +160,28 @@ func (mainHandler *MainHandler) HandleWatchers(ctx context.Context) {
 	commandWatchHandler := watcher.NewCommandWatchHandler(mainHandler.k8sAPI, mainHandler.config)
 	operatorCommandsHandler := watcher.NewOperatorCommandsHandler(ctx, mainHandler.eventWorkerPool, mainHandler.k8sAPI, commandWatchHandler, mainHandler.config)
 
-	if mainHandler.config.Components().Kubevuln.Enabled {
+	kubevulnEnabled := mainHandler.config.Components().Kubevuln.Enabled
+	sbomExporter := mainHandler.newSBOMExporter()
+	if kubevulnEnabled || sbomExporter != nil {
 		eventQueue := watcher.NewCooldownQueue()
 		watchHandler := watcher.NewWatchHandler(mainHandler.config, mainHandler.k8sAPI, mainHandler.ksStorageClient, eventQueue)
 
-		registryCommandsHandler := watcher.NewRegistryCommandsHandler(ctx, mainHandler.k8sAPI, commandWatchHandler, mainHandler.config)
-		go registryCommandsHandler.Start()
+		if sbomExporter != nil {
+			watchHandler.SetSBOMObserver(sbomExporter)
+			go sbomExporter.Start(ctx)
+		}
 
-		// wait for the kubevuln component to be ready
-		logger.L().Info("Waiting for vuln scan to be ready")
-		waitFunc := isActionNeedToWait(apis.Command{CommandName: apis.TypeScanImages})
-		waitFunc(mainHandler.config)
+		if kubevulnEnabled {
+			registryCommandsHandler := watcher.NewRegistryCommandsHandler(ctx, mainHandler.k8sAPI, commandWatchHandler, mainHandler.config)
+			go registryCommandsHandler.Start()
+
+			// wait for the kubevuln component to be ready
+			logger.L().Info("Waiting for vuln scan to be ready")
+			waitFunc := isActionNeedToWait(apis.Command{CommandName: apis.TypeScanImages})
+			waitFunc(mainHandler.config)
+		} else {
+			watchHandler.DisableImageScans()
+		}
 
 		// start watching
 		if mainHandler.config.NodeSbomGenerationEnabled() {
@@ -169,17 +189,18 @@ func (mainHandler *MainHandler) HandleWatchers(ctx context.Context) {
 		} else {
 			go watchHandler.PodWatch(ctx, mainHandler.eventWorkerPool)
 		}
-		go watchHandler.ContainerProfileWatch(ctx, mainHandler.eventWorkerPool)
+		if kubevulnEnabled {
+			go watchHandler.ContainerProfileWatch(ctx, mainHandler.eventWorkerPool)
+		}
 	}
 
-	// Watch SecurityException/ClusterSecurityException CRDs and rescan posture on
+	// Watch SecurityException/ClusterSecurityException CRDs and rescan on
 	// change or expiry, so exception edits take effect without waiting for the
 	// next scheduled scan. Gated on the riskAcceptance capability to match the
 	// Helm chart, which only grants the operator get/list/watch on these CRDs when
 	// riskAcceptance is enabled; starting the watcher without that RBAC would just
-	// loop on permission-denied. Kubescape must also be enabled since the rescan
-	// dispatches a posture scan.
-	if mainHandler.config.RiskAcceptanceEnabled() && mainHandler.config.Components().Kubescape.Enabled {
+	// loop on permission-denied. Start when at least one scanner is enabled.
+	if mainHandler.config.RiskAcceptanceEnabled() && (mainHandler.config.Components().Kubescape.Enabled || mainHandler.config.Components().Kubevuln.Enabled) {
 		securityExceptionWatchHandler := watcher.NewSecurityExceptionWatchHandler(mainHandler.config, mainHandler.k8sAPI.GetDynamicClient(), mainHandler.eventWorkerPool)
 		go securityExceptionWatchHandler.SecurityExceptionWatch(ctx)
 	}
@@ -224,11 +245,12 @@ func (mainHandler *MainHandler) handleRequest(j utils.Job) {
 		}
 	} else {
 		// handle requests
-		if err := mainHandler.HandleSingleRequest(ctx, &sessionObj); err != nil {
+		scanStatusHandled, err := mainHandler.handleSingleRequest(ctx, &sessionObj)
+		if err != nil {
 			logger.L().Ctx(ctx).Error("failed to complete action", helpers.String("command", string(sessionObj.Command.CommandName)), helpers.String("wlid", sessionObj.Command.GetID()), helpers.Error(err))
 			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
 		} else {
-			if sessionObj.ParentCommandDetails != nil && (sessionObj.Command.CommandName == apis.TypeRunKubescape || sessionObj.Command.CommandName == apis.TypeRunKubescapeJob) {
+			if scanStatusHandled {
 				logger.L().Info("Kubescape scan accepted; waiting for terminal outcome", helpers.String("command", string(sessionObj.Command.CommandName)))
 			} else {
 				sessionObj.SetOperatorCommandStatus(ctx, utils.WithSuccess())
@@ -239,7 +261,13 @@ func (mainHandler *MainHandler) handleRequest(j utils.Job) {
 	span.End()
 }
 
-func (mainHandler *MainHandler) HandleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) (err error) {
+func (mainHandler *MainHandler) HandleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) error {
+	_, err := mainHandler.handleSingleRequest(ctx, sessionObj)
+	return err
+}
+
+func (mainHandler *MainHandler) handleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) (bool, error) {
+	var err error
 	recorder := mainHandler.workTelemetry
 	if recorder == nil {
 		recorder = telemetry.NewRecorder()
@@ -250,7 +278,8 @@ func (mainHandler *MainHandler) HandleSingleRequest(ctx context.Context, session
 	defer span.End()
 
 	actionHandler := NewActionHandler(mainHandler.config, mainHandler.k8sAPI, mainHandler.ksStorageClient, sessionObj, mainHandler.commandResponseChannel, mainHandler.exporter)
-	return actionHandler.runCommand(ctx)
+	err = actionHandler.runCommand(ctx)
+	return actionHandler.scanStatusHandled, err
 
 }
 
@@ -259,6 +288,12 @@ func (actionHandler *ActionHandler) runCommand(ctx context.Context) error {
 	c := sessionObj.Command
 	if pkgwlid.IsWlid(c.GetID()) {
 		actionHandler.wlid = c.GetID()
+	}
+
+	// A previously accepted scan still needs its outcome reconciled, even if
+	// its namespace has since been excluded from new work.
+	if (c.CommandName == apis.TypeRunKubescape || c.CommandName == apis.TypeRunKubescapeJob) && pendingKubescapeScanID(sessionObj) != "" {
+		return actionHandler.kubescapeScan(ctx)
 	}
 
 	// Namespace-specific work may have been queued before a filter update.
@@ -271,8 +306,9 @@ func (actionHandler *ActionHandler) runCommand(ctx context.Context) error {
 			}
 		}
 		if c.CommandName == utils.CommandScanContainerProfile {
-			if targetNamespace, ok := c.Args[utils.ArgsNamespace].(string); ok && targetNamespace != "" {
-				namespace = targetNamespace
+			targetNamespace, _ := c.Args[utils.ArgsNamespace].(string)
+			if filterNamespace := utils.ContainerProfileFilterNamespace(actionHandler.wlid, targetNamespace); filterNamespace != "" {
+				namespace = filterNamespace
 			}
 		}
 		if namespace != "" && actionHandler.config.SkipNamespace(namespace) {
@@ -521,15 +557,38 @@ func (mainHandler *MainHandler) HandleImageScanningScopedRequest(ctx context.Con
 }
 
 func (mainHandler *MainHandler) getNamespaces(ctx context.Context, sessionObj *utils.SessionObj) ([]string, error) {
-	namespaces := make([]string, 0, 1)
-	namespaces = append(namespaces, pkgwlid.GetNamespaceFromWlid(sessionObj.Command.GetID()))
-	if len(sessionObj.Command.Designators) > 0 {
-		namespaces = make([]string, 0, 3)
-		for desiIdx := range sessionObj.Command.Designators {
-			if ns, ok := sessionObj.Command.Designators[desiIdx].Attributes[identifiers.AttributeNamespace]; ok {
+	var namespaces []string
+	if sessionObj != nil && sessionObj.Command != nil {
+		if len(sessionObj.Command.Designators) > 0 {
+			for desiIdx := range sessionObj.Command.Designators {
+				if ns, ok := sessionObj.Command.Designators[desiIdx].Attributes[identifiers.AttributeNamespace]; ok && ns != "" {
+					namespaces = append(namespaces, ns)
+				}
+			}
+			if len(namespaces) == 0 {
+				if ns := pkgwlid.GetNamespaceFromWlid(sessionObj.Command.Wlid); ns != "" {
+					namespaces = append(namespaces, ns)
+				}
+			}
+		} else {
+			// A cluster-wide request has no namespace in its ID. Leaving the list empty makes every
+			// namespace be listed below, so each one is filtered and looked up on its own instead of
+			// as "".
+			if ns := pkgwlid.GetNamespaceFromWlid(sessionObj.Command.GetID()); ns != "" {
 				namespaces = append(namespaces, ns)
 			}
 		}
+	}
+	if len(namespaces) > 1 {
+		seen := make(map[string]bool, len(namespaces))
+		dedup := make([]string, 0, len(namespaces))
+		for _, ns := range namespaces {
+			if !seen[ns] {
+				seen[ns] = true
+				dedup = append(dedup, ns)
+			}
+		}
+		namespaces = dedup
 	}
 	if len(namespaces) == 0 {
 		namespacesList, err := mainHandler.k8sAPI.KubernetesClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})

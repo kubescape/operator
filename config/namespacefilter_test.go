@@ -41,6 +41,8 @@ func TestNamespaceFilterUpdates(t *testing.T) {
 		{`{"includeNamespaces":[],"excludeNamespaces":[],"includeNamespacesRegex":["^pay.*$"]}`, false, true},
 		{`{"includeNamespaces":[],"excludeNamespaces":[],"excludeNamespacesRegex":"^pay.*$"}`, true, false},
 		{`{"includeNamespaces":"","excludeNamespaces":""}`, false, false},
+		{`{"includeNamespaces":"  payments  ","excludeNamespaces":" payments ,  system , , "}`, false, true},
+		{`{"includeNamespaces":[" payments ", " ", ""],"excludeNamespaces":["  system  ", ""]}`, false, true},
 	} {
 		changed, err := cfg.UpdateNamespaceFilters([]byte(tt.doc))
 		require.NoError(t, err)
@@ -51,6 +53,94 @@ func TestNamespaceFilterUpdates(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, changed)
 	}
+}
+
+func TestUpdateNamespaceFiltersWhitespaceSanitization(t *testing.T) {
+	cfg, err := NewOperatorConfig(CapabilitiesConfig{}, armometadata.ClusterConfig{}, nil, Config{})
+	require.NoError(t, err)
+
+	// Comma-separated strings with irregular whitespace and empty entries
+	docString := `{"includeNamespaces":"default,  kube-system , ,  staging ","excludeNamespaces":"  production  , , test "}`
+	changed, err := cfg.UpdateNamespaceFilters([]byte(docString))
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	require.Equal(t, []string{"default", "kube-system", "staging"}, cfg.IncludeNamespaces())
+	require.Equal(t, []string{"production", "test"}, cfg.ExcludeNamespaces())
+
+	// Verifying that SkipNamespace matches accurately after trimming
+	// Included namespaces should not be skipped
+	require.False(t, cfg.SkipNamespace("default"))
+	require.False(t, cfg.SkipNamespace("kube-system"))
+	require.False(t, cfg.SkipNamespace("staging"))
+	// Non-included namespaces should be skipped
+	require.True(t, cfg.SkipNamespace("production"))
+	require.True(t, cfg.SkipNamespace("other"))
+	require.True(t, cfg.SkipNamespace(""))
+
+	// Slices containing entries with surrounding spaces and empty strings
+	docSlice := `{"includeNamespaces":["  default  ", " ", "  kube-system ", "", "staging  "],"excludeNamespaces":[" production ", "  "]}`
+	changed, err = cfg.UpdateNamespaceFilters([]byte(docSlice))
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	require.Equal(t, []string{"default", "kube-system", "staging"}, cfg.IncludeNamespaces())
+	require.Equal(t, []string{"production"}, cfg.ExcludeNamespaces())
+
+	require.False(t, cfg.SkipNamespace("default"))
+	require.False(t, cfg.SkipNamespace("kube-system"))
+	require.False(t, cfg.SkipNamespace("staging"))
+	require.True(t, cfg.SkipNamespace("production"))
+	require.True(t, cfg.SkipNamespace("other"))
+
+	// Whitespace-only string and array should result in empty slices
+	docEmpty := `{"includeNamespaces":"  ,  ,  ","excludeNamespaces":["  ", ""]}`
+	changed, err = cfg.UpdateNamespaceFilters([]byte(docEmpty))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Empty(t, cfg.IncludeNamespaces())
+	require.Empty(t, cfg.ExcludeNamespaces())
+}
+
+// The startup configuration can hold the lists as comma-separated strings: the Helm
+// chart writes "includeNamespaces": "{{ .Values.includeNamespaces }}" when the live
+// filter is off. viper splits them without trimming, so they need the same cleaning
+// as a live update, or " default" never matches default and a trailing comma adds "",
+// the namespace of every cluster-scoped object.
+func TestLoadConfigNamespaceFiltersWhitespaceSanitization(t *testing.T) {
+	load := func(t *testing.T, doc string) *OperatorConfig {
+		t.Helper()
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(doc), 0600))
+		c, err := LoadConfig(dir)
+		require.NoError(t, err)
+		cfg, err := NewOperatorConfig(CapabilitiesConfig{}, armometadata.ClusterConfig{}, nil, c)
+		require.NoError(t, err)
+		return cfg
+	}
+
+	t.Run("include", func(t *testing.T) {
+		cfg := load(t, `{"includeNamespaces":"kube-system, default ,"}`)
+		require.Equal(t, []string{"kube-system", "default"}, cfg.IncludeNamespaces())
+		require.False(t, cfg.SkipNamespace("default"), "an included namespace is skipped")
+		require.True(t, cfg.SkipNamespace("other"))
+		require.True(t, cfg.SkipNamespace(""), "a trailing comma includes cluster-scoped objects")
+	})
+
+	t.Run("exclude", func(t *testing.T) {
+		cfg := load(t, `{"excludeNamespaces":"kubescape, kube-system,"}`)
+		require.Equal(t, []string{"kubescape", "kube-system"}, cfg.ExcludeNamespaces())
+		require.True(t, cfg.SkipNamespace("kube-system"), "an excluded namespace is scanned and can be remediated")
+		require.False(t, cfg.SkipNamespace(""), "a trailing comma excludes cluster-scoped objects")
+	})
+
+	t.Run("regex", func(t *testing.T) {
+		cfg := load(t, `{"excludeNamespacesRegex":"^temp-.*, ^test-.*,"}`)
+		require.Equal(t, []string{"^temp-.*", "^test-.*"}, cfg.ExcludeNamespacesRegex())
+		require.True(t, cfg.SkipNamespace("test-a"))
+	})
 }
 
 func TestNamespaceFilterRejectsInvalidReplacement(t *testing.T) {

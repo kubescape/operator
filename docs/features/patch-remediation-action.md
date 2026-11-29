@@ -46,9 +46,24 @@ hand-constructed `Plan` cannot skip it):
   `hostIPC`, `serviceAccountName`/`serviceAccount`, `volumes`, `nodeName`,
   `metadata.ownerReferences`, `metadata.finalizers`, a container's
   `securityContext.privileged`/`allowPrivilegeEscalation`/
-  `capabilities.add`, or a container's `image`. This is defense-in-depth
-  against a patch escalating from "fix a workload's config" to node or
-  cluster compromise.
+  `capabilities.add`/an empty or narrowed `capabilities.drop` (dropping fewer
+  capabilities than the container's live configuration, or omitting `ALL` when
+  the live container drops `ALL`)/`runAsUser: 0`/`runAsGroup: 0`/
+  `runAsNonRoot: false`/`seLinuxOptions` (including JSON-Merge
+  null-deletions and strategic-merge directives such as `$patch` or
+  `$retainKeys` on `securityContext`, `container`, or `pod spec`), or a container's
+  `image`. This is defense-in-depth against a patch escalating from "fix a
+  workload's config" to root execution, node, or cluster compromise.
+- **Confinement profiles** — a `seccompProfile` or `appArmorProfile`, in the pod's
+  or a container's `securityContext`, may not be set to `Unconfined` or deleted
+  (`null`). `RuntimeDefault` and `Localhost` profiles are accepted. The same
+  applies to the deprecated per-container AppArmor annotation
+  (`container.apparmor.security.beta.kubernetes.io/<container>`) in the pod
+  template, or a Pod's own annotations: the API server still copies it into a
+  new pod's `appArmorProfile` when that field is unset, so it may not be set to
+  `unconfined` or deleted. Deleting the annotations together (`null` on them,
+  on the template or on its or the Pod's `metadata`, or a `$patch`/`$retainKeys`
+  directive on them or their metadata) is rejected too.
 
 ## Revert
 

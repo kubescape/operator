@@ -48,16 +48,12 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 		FieldSelector: "status.phase=Running", // only when the pod is running
 	}
 
-	// we only need pods if we have a backend
-	if wh.cfg.Components().ServiceDiscovery.Enabled {
-		// list pods and add them to the queue, this is for the pods that were created before the watch started
-		err := wh.listPods(ctx)
-		if err != nil {
-			logger.L().Error("failed to list existing pods", helpers.Error(err))
-		}
-		// start watching pods
-		go wh.watchRetry(ctx, watchOpts)
+	// list pods and add them to the queue, this is for the pods that were created before the watch started
+	if err := wh.listPods(ctx); err != nil {
+		logger.L().Error("failed to list existing pods", helpers.Error(err))
 	}
+	// start watching pods
+	go wh.watchRetry(ctx, watchOpts)
 
 	// start watching SBOMs
 	go wh.HandleSBOMEvents(eventQueue, cmdCh, errorCh)
@@ -93,6 +89,12 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 			// skip non-pod objects
 			pod, ok := event.Object.(*corev1.Pod)
 			if !ok {
+				continue
+			}
+			if wh.sbomObserver != nil {
+				wh.sbomObserver.ObservePod(event.Type, pod)
+			}
+			if wh.imageScansDisabled {
 				continue
 			}
 			wlid, err := utils.GetParentIDForPod(wh.k8sAPI, pod, wh.cfg.ClusterName())
@@ -143,6 +145,8 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 
 }
 
+// HandleSBOMEvents passes SBOMSyft events to the SBOM observer, if any, and,
+// unless image scans are disabled, turns them into vulnerability scan commands.
 func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	defer close(errorCh)
 
@@ -150,6 +154,14 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 		obj, ok := e.Object.(*spdxv1beta1.SBOMSyft)
 		if !ok {
 			errorCh <- ErrUnsupportedObject
+			continue
+		}
+
+		// a re-enqueued event (waiting for its Wlid below) was observed already
+		if wh.sbomObserver != nil && wh.sbomRetryAttempts.Get(obj.Namespace+"/"+obj.Name) == 0 {
+			wh.sbomObserver.ObserveSBOM(e.Type, obj)
+		}
+		if wh.imageScansDisabled {
 			continue
 		}
 

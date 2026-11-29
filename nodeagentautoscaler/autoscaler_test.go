@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,9 +16,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
+// TestSanitizeName checks that node group label values become DNS-safe DaemonSet name suffixes.
 func TestSanitizeName(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -54,6 +57,11 @@ func TestSanitizeName(t *testing.T) {
 			input:    "this-is-a-very-long-instance-type-name-that-exceeds-the-maximum-allowed-length-for-dns-names",
 			expected: "this-is-a-very-long-instance-type-name-that-exceed",
 		},
+		{
+			name:     "very long name cut right after a separator",
+			input:    "gke-prod-cluster-default-pool-highmem-preemptible-v2-west",
+			expected: "gke-prod-cluster-default-pool-highmem-preemptible",
+		},
 	}
 
 	for _, tt := range tests {
@@ -62,6 +70,72 @@ func TestSanitizeName(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// The API server rejects a DaemonSet whose name is not a DNS-1123 subdomain, which
+// must end with an alphanumeric character, so the node group would get no node-agent.
+func TestGenerateDaemonSetNameIsValidForLongLabelValues(t *testing.T) {
+	for _, labelValue := range []string{
+		"m5.large",
+		"Standard_D4s_v3",
+		"this-is-a-very-long-instance-type-name-that-exceeds-the-maximum-allowed-length-for-dns-names",
+		"gke-prod-cluster-default-pool-highmem-preemptible-v2-west",
+	} {
+		t.Run(labelValue, func(t *testing.T) {
+			name := GenerateDaemonSetName(NodeGroup{LabelValue: labelValue, SanitizedName: sanitizeName(labelValue)})
+			assert.Empty(t, validation.IsDNS1123Subdomain(name), "DaemonSet name %q", name)
+		})
+	}
+}
+
+func TestResolveNameCollisions_LongNamesDoNotExceedDNSLimit(t *testing.T) {
+	t.Run("hash suffix disambiguation on long colliding names", func(t *testing.T) {
+		label1 := "gke-prod-cluster-default-pool-highmem-preemptible-v2-west-pool1"
+		label2 := "gke-prod-cluster-default-pool-highmem-preemptible-v2-west-pool2"
+
+		groups := []NodeGroup{
+			{LabelValue: label1, SanitizedName: sanitizeName(label1)},
+			{LabelValue: label2, SanitizedName: sanitizeName(label2)},
+		}
+
+		resolved := resolveNameCollisions(groups)
+		require.Len(t, resolved, 2)
+		assert.NotEqual(t, resolved[0].SanitizedName, resolved[1].SanitizedName)
+
+		for _, g := range resolved {
+			dsName := GenerateDaemonSetName(g)
+			assert.Empty(t, validation.IsDNS1123Subdomain(dsName), "DaemonSet name %q is invalid", dsName)
+			assert.LessOrEqual(t, len(dsName), 63, "DaemonSet name %q exceeds 63 characters (length: %d)", dsName, len(dsName))
+		}
+	})
+
+	t.Run("numeric suffix disambiguation on long assigned names", func(t *testing.T) {
+		longName := "gke-prod-cluster-default-pool-highmem-preemptible"
+		// A third group whose literal SanitizedName matches the hash-suffixed name
+		// generated for pool-a, forcing a collision after the hash pass.
+		hashSuffix := shortHash("pool-a")
+		base := strings.TrimRight(longName[:50-len("-"+hashSuffix)], "-")
+		collidingName := base + "-" + hashSuffix
+
+		groups := []NodeGroup{
+			{LabelValue: "pool-a", SanitizedName: longName},
+			{LabelValue: "pool-b", SanitizedName: longName},
+			{LabelValue: "pool-c", SanitizedName: collidingName},
+		}
+
+		resolved := resolveNameCollisions(groups)
+		require.Len(t, resolved, 3)
+
+		seen := make(map[string]bool)
+		for _, g := range resolved {
+			assert.False(t, seen[g.SanitizedName], "duplicate SanitizedName %q", g.SanitizedName)
+			seen[g.SanitizedName] = true
+			assert.LessOrEqual(t, len(g.SanitizedName), 50, "SanitizedName %q exceeds 50 characters", g.SanitizedName)
+			dsName := GenerateDaemonSetName(g)
+			assert.Empty(t, validation.IsDNS1123Subdomain(dsName), "DaemonSet name %q is invalid", dsName)
+			assert.LessOrEqual(t, len(dsName), 63, "DaemonSet name %q exceeds 63 characters (length: %d)", dsName, len(dsName))
+		}
+	})
 }
 
 func TestCalculatePercentage(t *testing.T) {

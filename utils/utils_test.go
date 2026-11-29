@@ -203,3 +203,168 @@ func TestPodToContainerData_EphemeralContainer(t *testing.T) {
 	assert.Equal(t, "busybox@sha256:33333", debugData.ImageID)
 	assert.Equal(t, "ephemeralContainer", debugData.ContainerType)
 }
+
+func TestPodHasParent(t *testing.T) {
+	trueVal := true
+	falseVal := false
+
+	tests := []struct {
+		name     string
+		pod      *corev1.Pod
+		expected bool
+	}{
+		{
+			name:     "nil pod",
+			pod:      nil,
+			expected: false,
+		},
+		{
+			name: "naked pod without ownerReferences or hash",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "naked-pod",
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "pod with apps/v1 ownerReference at index 0",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "deployment-pod",
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "apps/v1",
+							Kind:       "ReplicaSet",
+							Name:       "my-deploy-rs",
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "pod with batch/v1 ownerReference at index 0",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "job-pod",
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "batch/v1",
+							Kind:       "Job",
+							Name:       "my-job",
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "pod with non-workload ownerReference at index 0 and apps/v1 ownerReference at index 1",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "multi-owner-pod",
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "custom.io/v1",
+							Kind:       "CustomResource",
+							Name:       "custom",
+							Controller: &falseVal,
+						},
+						{
+							APIVersion: "apps/v1",
+							Kind:       "ReplicaSet",
+							Name:       "my-deploy-rs",
+							Controller: &trueVal,
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "pod with owner reference where Controller is true but APIVersion is custom",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "custom-controller-pod",
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "argoproj.io/v1alpha1",
+							Kind:       "Rollout",
+							Name:       "my-rollout",
+							Controller: &trueVal,
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "pod with non-matching owner references and no pod-template-hash",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "other-owner-pod",
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "custom.io/v1",
+							Kind:       "CustomResource",
+							Name:       "custom",
+							Controller: &falseVal,
+						},
+					},
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "pod with non-workload ownerReference at index 0 but has pod-template-hash label",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "custom-owner-with-hash",
+					Labels: map[string]string{
+						"pod-template-hash": "5d5885c7b4",
+					},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "custom.io/v1",
+							Kind:       "CustomResource",
+							Name:       "custom",
+							Controller: &falseVal,
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "pod without ownerReferences but has pod-template-hash label",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "hash-pod",
+					Labels: map[string]string{
+						"pod-template-hash": "5d5885c7b4",
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "pod with empty pod-template-hash label and no owner references",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "empty-hash-pod",
+					Labels: map[string]string{
+						"pod-template-hash": "",
+					},
+				},
+			},
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, PodHasParent(tt.pod))
+		})
+	}
+}

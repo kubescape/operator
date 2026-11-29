@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -216,7 +217,7 @@ func TestPendingScanRedeliveryPollsSameIDWithoutStartingAnotherScan(t *testing.T
 	cfg, err := config.NewOperatorConfig(
 		config.CapabilitiesConfig{Components: config.Components{Kubescape: config.Component{Enabled: true}}},
 		utilsmetadata.ClusterConfig{KubescapeURL: strings.TrimPrefix(scanner.URL, "http://")},
-		nil, config.Config{Namespace: "kubescape"})
+		nil, config.Config{Namespace: "kubescape", ExcludeNamespaces: []string{"excluded"}})
 	require.NoError(t, err)
 	dynamic := fake.NewSimpleDynamicClient(runtime.NewScheme())
 	var patches []v1alpha1.OperatorCommandStatus
@@ -230,7 +231,7 @@ func TestPendingScanRedeliveryPollsSameIDWithoutStartingAnotherScan(t *testing.T
 		patches = append(patches, body.Status)
 		return true, &unstructured.Unstructured{}, nil
 	})
-	command := &apis.Command{CommandName: apis.TypeRunKubescape, Args: map[string]interface{}{
+	command := &apis.Command{CommandName: apis.TypeRunKubescape, Args: map[string]interface{}{utils.ArgsPod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "excluded"}},
 		utils.KubescapeScanV1: map[string]interface{}{},
 	}}
 	crd := &v1alpha1.OperatorCommand{ObjectMeta: metav1.ObjectMeta{Namespace: "kubescape", Name: "scan-request"},
@@ -576,4 +577,44 @@ func TestTerminalRetryStillPersistsMissingPendingScanID(t *testing.T) {
 	require.Equal(t, []byte(scanID), patches[0].Payload)
 	require.True(t, patches[1].Completed)
 	require.NotNil(t, patches[1].Error)
+}
+
+func TestDeletedScanCommandStopsStatusRetries(t *testing.T) {
+	client := fake.NewSimpleDynamicClient(runtime.NewScheme())
+	session := &utils.SessionObj{ParentCommandDetails: &utils.OperatorCommandDetails{
+		Command: &v1alpha1.OperatorCommand{ObjectMeta: metav1.ObjectMeta{Namespace: "kubescape", Name: "deleted"}},
+		Client:  &k8sinterface.KubernetesApi{DynamicClient: client},
+	}}
+	for _, pending := range []bool{false, true} {
+		data := &kubescapeResponseData{sessionObj: session, scanID: "deleted", pendingWriteNeeded: pending, terminalReady: !pending}
+		retry, delay := HandleKubescapeResponse(t.Context(), nil, data)
+		require.False(t, retry)
+		require.Nil(t, delay)
+	}
+}
+
+func TestFilteredNewScanCompletesCommand(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, nil,
+		config.Config{Namespace: "kubescape", ExcludeNamespaces: []string{"excluded"}})
+	require.NoError(t, err)
+	client := fake.NewSimpleDynamicClient(runtime.NewScheme())
+	session := utils.SessionObj{
+		Command: &apis.Command{CommandName: apis.TypeRunKubescape, Args: map[string]interface{}{utils.ArgsPod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "excluded"}}}},
+		ParentCommandDetails: &utils.OperatorCommandDetails{
+			Command: &v1alpha1.OperatorCommand{ObjectMeta: metav1.ObjectMeta{Namespace: "kubescape", Name: "filtered"}},
+			Client:  &k8sinterface.KubernetesApi{DynamicClient: client},
+		},
+	}
+	job := utils.Job{}
+	job.SetContext(t.Context())
+	job.SetObj(session)
+	h := MainHandler{config: cfg}
+	h.handleRequest(job)
+	require.Len(t, client.Actions(), 1)
+	var patch struct {
+		Status v1alpha1.OperatorCommandStatus
+	}
+	require.NoError(t, json.Unmarshal(client.Actions()[0].(ktesting.PatchAction).GetPatch(), &patch))
+	require.True(t, patch.Status.Completed)
+	require.Nil(t, patch.Status.Error)
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/kubescape/operator/utils"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -49,6 +50,8 @@ func (data *kubescapeResponseData) writeTerminalStatus(ctx context.Context) (boo
 	if data.pendingWriteNeeded {
 		if err := data.sessionObj.SetOperatorCommandStatus(ctx, utils.WithPending(), utils.WithPayload([]byte(data.scanID))); err == nil {
 			data.pendingWriteNeeded = false
+		} else if apierrors.IsNotFound(err) {
+			return false, nil
 		}
 	}
 	var err error
@@ -56,6 +59,9 @@ func (data *kubescapeResponseData) writeTerminalStatus(ctx context.Context) (boo
 		err = data.sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(data.terminalError), utils.WithPayload([]byte(data.scanID)))
 	} else {
 		err = data.sessionObj.SetOperatorCommandStatus(ctx, utils.WithSuccess(), utils.WithPayload([]byte(data.scanID)))
+	}
+	if apierrors.IsNotFound(err) {
+		return false, nil
 	}
 	if err != nil {
 		logger.L().Ctx(ctx).Error("failed to write terminal scan status; retrying", helpers.String("scanID", data.scanID), helpers.Error(err))
@@ -67,6 +73,9 @@ func (data *kubescapeResponseData) writeTerminalStatus(ctx context.Context) (boo
 }
 
 func (data *kubescapeResponseData) statusReadFailed(ctx context.Context, err error) (bool, *time.Duration) {
+	if data.sessionObj.ParentCommandDetails == nil {
+		return false, nil
+	}
 	data.statusFailures++
 	if data.statusFailures < maxKubescapeStatusFailures {
 		logger.L().Ctx(ctx).Info("scan status temporarily unavailable; retrying", helpers.String("scanID", data.scanID), helpers.Error(err))
@@ -87,6 +96,9 @@ func (actionHandler *ActionHandler) deleteKubescapeCronJob(ctx context.Context) 
 	kubescapeJobParams := getKubescapeJobParams(actionHandler.sessionObj.Command)
 	if kubescapeJobParams == nil {
 		return fmt.Errorf("failed to convert kubescapeJobParams list to KubescapeJobParams")
+	}
+	if kubescapeJobParams.JobName == "" {
+		return fmt.Errorf("deleteKubescapeCronJob: jobName not found")
 	}
 
 	if err := actionHandler.k8sAPI.KubernetesClient.BatchV1().CronJobs(actionHandler.config.Namespace()).Delete(context.Background(), kubescapeJobParams.JobName, metav1.DeleteOptions{}); err != nil {
@@ -111,13 +123,20 @@ func (actionHandler *ActionHandler) updateKubescapeCronJob(ctx context.Context) 
 	if jobParams == nil {
 		return fmt.Errorf("failed to convert kubescapeJobParams list to KubescapeJobParams")
 	}
+	if jobParams.JobName == "" {
+		return fmt.Errorf("updateKubescapeCronJob: jobName not found")
+	}
+	schedule := getCronTabSchedule(actionHandler.sessionObj.Command)
+	if schedule == "" {
+		return fmt.Errorf("updateKubescapeCronJob: CronTabSchedule not found")
+	}
 
 	jobTemplateObj, err := actionHandler.k8sAPI.KubernetesClient.BatchV1().CronJobs(actionHandler.config.Namespace()).Get(context.Background(), jobParams.JobName, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
 
-	jobTemplateObj.Spec.Schedule = getCronTabSchedule(actionHandler.sessionObj.Command)
+	jobTemplateObj.Spec.Schedule = schedule
 	if jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations == nil {
 		jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations = make(map[string]string)
 	}
@@ -144,15 +163,15 @@ func (actionHandler *ActionHandler) setKubescapeCronJob(ctx context.Context) err
 	}
 
 	for i := range req.TargetNames {
-		name := fixK8sCronJobNameLimit(fmt.Sprintf("%s-%s-%d", "ks-scheduled-scan", req.TargetNames[i], rand.NewSource(time.Now().UnixNano()).Int63()))
-
-		// create config map
-		if err := createTriggerRequestConfigMap(actionHandler.k8sAPI, actionHandler.config.Namespace(), name, req); err != nil {
-			return err
-		}
+		name := scheduledScanName(req.TargetNames[i], rand.NewSource(time.Now().UnixNano()).Int63())
 
 		jobTemplateObj, err := getCronJobTemplate(actionHandler.k8sAPI, KubescapeCronJobTemplateName, actionHandler.config.Namespace())
 		if err != nil {
+			return err
+		}
+
+		// create config map
+		if err := createTriggerRequestConfigMap(actionHandler.k8sAPI, actionHandler.config.Namespace(), name, req); err != nil {
 			return err
 		}
 
@@ -160,6 +179,7 @@ func (actionHandler *ActionHandler) setKubescapeCronJob(ctx context.Context) err
 
 		// create cronJob
 		if _, err := actionHandler.k8sAPI.KubernetesClient.BatchV1().CronJobs(actionHandler.config.Namespace()).Create(context.Background(), jobTemplateObj, metav1.CreateOptions{}); err != nil {
+			cleanUpRequestConfigMap(actionHandler.k8sAPI, actionHandler.config.Namespace(), name, err)
 			return err
 		}
 	}
@@ -176,10 +196,17 @@ func HandleKubescapeResponse(ctx context.Context, config config.IConfig, payload
 	if data.pendingWriteNeeded {
 		if err := data.sessionObj.SetOperatorCommandStatus(ctx, utils.WithPending(), utils.WithPayload([]byte(data.scanID))); err == nil {
 			data.pendingWriteNeeded = false
+		} else if apierrors.IsNotFound(err) {
+			return false, nil
 		}
 	}
 
 	resp, err := httputils.HttpGetWithContext(ctx, KubescapeHttpClient, getKubescapeV1ScanStatusURL(config, data.scanID).String(), nil)
+	if authErr := utils.AuthRejected(resp, "kubescape"); authErr != nil {
+		resp.Body.Close()
+		logger.L().Ctx(ctx).Error("kubescape rejected the request", helpers.String("scanID", data.scanID), helpers.Error(authErr))
+		return data.complete(ctx, authErr)
+	}
 	if err != nil {
 		logger.L().Ctx(ctx).Error("get scanID job status returned an error", helpers.String("scanID", data.scanID), helpers.Error(err))
 		return data.statusReadFailed(ctx, err)
@@ -221,6 +248,14 @@ func HandleKubescapeResponse(ctx context.Context, config config.IConfig, payload
 	return data.complete(ctx, errors.New(message))
 }
 
+func pendingKubescapeScanID(session *utils.SessionObj) string {
+	details := session.ParentCommandDetails
+	if details == nil || details.Command == nil || !details.Command.Status.Started || details.Command.Status.Completed {
+		return ""
+	}
+	return string(details.Command.Status.Payload)
+}
+
 func (actionHandler *ActionHandler) kubescapeScan(ctx context.Context) error {
 	ctx, span := otel.Tracer("").Start(ctx, "actionHandler.kubescapeScan")
 	defer span.End()
@@ -228,11 +263,12 @@ func (actionHandler *ActionHandler) kubescapeScan(ctx context.Context) error {
 	if !actionHandler.config.Components().Kubescape.Enabled {
 		return errors.New("kubescape is not enabled")
 	}
-	if details := actionHandler.sessionObj.ParentCommandDetails; details != nil && details.Command.Status.Started && !details.Command.Status.Completed && len(details.Command.Status.Payload) > 0 {
+	if scanID := pendingKubescapeScanID(actionHandler.sessionObj); scanID != "" {
+		actionHandler.scanStatusHandled = true
 		// A restarted operator receives unfinished OperatorCommands again. The
 		// pending status carries the scanner's scan ID, so resume its poll instead
 		// of dispatching a second scan.
-		data := &kubescapeResponseData{scanID: string(details.Command.Status.Payload), sessionObj: actionHandler.sessionObj}
+		data := &kubescapeResponseData{scanID: scanID, sessionObj: actionHandler.sessionObj}
 		if retry, delay := HandleKubescapeResponse(ctx, actionHandler.config, data); retry {
 			commandResponseData := createNewCommandResponseData(KubescapeResponse, HandleKubescapeResponse, data, delay)
 			insertNewCommandResponseData(actionHandler.commandResponseChannel, commandResponseData)
@@ -257,6 +293,11 @@ func (actionHandler *ActionHandler) kubescapeScan(ctx context.Context) error {
 	headers := map[string]string{}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.MapCarrier(headers))
 	resp, err := httputils.HttpPostWithContext(ctx, KubescapeHttpClient, getKubescapeV1ScanURL(actionHandler.config).String(), headers, body, -1, func(resp *http.Response) bool { return true })
+	if authErr := utils.AuthRejected(resp, "kubescape"); authErr != nil {
+		resp.Body.Close()
+		logger.L().Ctx(ctx).Error("kubescape rejected the scan request", helpers.Error(authErr))
+		return authErr
+	}
 	if err != nil {
 		return err
 	}
@@ -266,7 +307,7 @@ func (actionHandler *ActionHandler) kubescapeScan(ctx context.Context) error {
 	}
 
 	if response.Type == utilsapisv1.ErrorScanResponseType {
-		err := fmt.Errorf("Kubescape scan rejected: %v", response.Response)
+		err := fmt.Errorf("Kubescape scan rejected: %v", response.Response.Response)
 		logger.L().Info("Kubescape scan returned an error", helpers.String("scanID", response.ID), helpers.Error(err))
 		return err
 	}
@@ -286,11 +327,14 @@ func (actionHandler *ActionHandler) kubescapeScan(ctx context.Context) error {
 	}
 
 	if actionHandler.sessionObj.ParentCommandDetails != nil {
+		actionHandler.scanStatusHandled = true
 		data.pendingWriteNeeded = true
 		for range maxPendingStatusWriteAttempts {
 			if err := actionHandler.sessionObj.SetOperatorCommandStatus(ctx, utils.WithPending(), utils.WithPayload([]byte(response.ID))); err == nil {
 				data.pendingWriteNeeded = false
 				break
+			} else if apierrors.IsNotFound(err) {
+				return nil
 			}
 		}
 		if data.pendingWriteNeeded {
@@ -305,7 +349,10 @@ func (actionHandler *ActionHandler) kubescapeScan(ctx context.Context) error {
 }
 
 func getCronTabSchedule(command *armoapi.Command) string {
-	if kubescapeJobParams := getKubescapeJobParams(command); kubescapeJobParams != nil {
+	if command == nil {
+		return ""
+	}
+	if kubescapeJobParams := getKubescapeJobParams(command); kubescapeJobParams != nil && kubescapeJobParams.CronTabSchedule != "" {
 		return kubescapeJobParams.CronTabSchedule
 	}
 	if schedule, ok := command.Args["cronTabSchedule"]; ok {
@@ -323,9 +370,14 @@ func getCronTabSchedule(command *armoapi.Command) string {
 }
 
 func getKubescapeJobParams(command *armoapi.Command) *armoapi.CronJobParams {
+	if command == nil {
+		return nil
+	}
 
-	if jobParams := command.GetCronJobParams(); jobParams != nil {
-		return jobParams
+	if command.Args["jobParams"] != nil {
+		if jobParams := command.GetCronJobParams(); jobParams != nil {
+			return jobParams
+		}
 	}
 
 	// fallback

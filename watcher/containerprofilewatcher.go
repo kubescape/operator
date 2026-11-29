@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/pager"
@@ -126,45 +127,82 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			continue
 		}
 
-		if wh.cfg != nil && wh.cfg.SkipNamespace(obj.Namespace) {
+		if wh.cfg != nil && wh.cfg.SkipNamespace(utils.ContainerProfileFilterNamespace(obj.Annotations[helpersv1.WlidMetadataKey], obj.Namespace)) {
 			continue
 		}
 
-		// eventually skip processing if there is no matching pod
-		if wh.cfg.SkipProfilesWithoutInstances() && !wh.hasMatchingPod(obj) {
+		// The host profile has no pod: its instance is the Node it was learned on.
+		if node, ok := hostProfileNode(obj); ok {
+			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(node) {
+				continue
+			}
+			wh.sendContainerProfileCommand(obj, nil, producedCommands)
 			continue
 		}
 
-		// assemble command arguments
-		args := map[string]interface{}{
-			utils.ArgsName:      obj.Name,
-			utils.ArgsNamespace: obj.Namespace,
-		}
-
-		// load pod spec
-		pod, err := getPod(wh.k8sAPI.KubernetesClient, obj)
+		// load the pod the workload runs as, once: the no-instance filter judges it and
+		// kubevuln takes the registry credentials from it
+		pod, err := wh.podForProfile(obj)
 		if err != nil {
+			if wh.cfg.SkipProfilesWithoutInstances() {
+				logger.L().Debug("skipping container profile without a pod", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
+				continue
+			}
 			logger.L().Error("failed loading pod spec", helpers.String("wlid", obj.Annotations[helpersv1.WlidMetadataKey]), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
 			continue
-		} else if pod != nil {
-			args[utils.ArgsPod] = pod
+		}
+		// eventually skip processing if there is no matching pod
+		if wh.cfg.SkipProfilesWithoutInstances() && !podIsPresent(pod) {
+			continue
 		}
 
-		// create command
-		cmd := &apis.Command{
-			Wlid:        obj.Annotations[helpersv1.WlidMetadataKey],
-			CommandName: utils.CommandScanContainerProfile,
-			Args:        args,
-		}
-		// send command
-		logger.L().Info("scanning container profile", helpers.String("wlid", cmd.Wlid), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace))
-		producedCommands <- cmd
+		wh.sendContainerProfileCommand(obj, pod, producedCommands)
 	}
+}
+
+// sendContainerProfileCommand asks kubevuln to scan the profile, passing the pod when there is one.
+func (wh *WatchHandler) sendContainerProfileCommand(obj *spdxv1beta1.ContainerProfile, pod *corev1.Pod, producedCommands chan<- *apis.Command) {
+	// assemble command arguments
+	args := map[string]interface{}{
+		utils.ArgsName:      obj.Name,
+		utils.ArgsNamespace: obj.Namespace,
+	}
+	if pod != nil {
+		args[utils.ArgsPod] = pod
+	}
+
+	// create command
+	cmd := &apis.Command{
+		Wlid:        obj.Annotations[helpersv1.WlidMetadataKey],
+		CommandName: utils.CommandScanContainerProfile,
+		Args:        args,
+	}
+	// send command
+	logger.L().Info("scanning container profile", helpers.String("wlid", cmd.Wlid), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace))
+	producedCommands <- cmd
+}
+
+// nodeExists reports whether the Node a host profile was learned on is still present.
+func (wh *WatchHandler) nodeExists(node string) bool {
+	_, err := wh.k8sAPI.KubernetesClient.CoreV1().Nodes().Get(context.TODO(), node, metav1.GetOptions{})
+	if err != nil {
+		logger.L().Debug("nodeExists - failed to get node of host profile", helpers.String("node", node), helpers.Error(err))
+	}
+	return err == nil
 }
 
 func (wh *WatchHandler) getContainerProfileWatcher() (watch.Interface, error) {
 	// no need to support ExcludeNamespaces and IncludeNamespaces since node-agent will respect them as well
 	return wh.storageClient.SpdxV1beta1().ContainerProfiles("").Watch(context.Background(), metav1.ListOptions{})
+}
+
+// hostProfileNode returns the node of a ContainerProfile written by node-agent's host
+// monitoring, which carries a host WLID and the Node workload kind.
+func hostProfileNode(obj *spdxv1beta1.ContainerProfile) (string, bool) {
+	if obj.Labels[helpersv1.RelatedKindMetadataKey] != "Node" {
+		return "", false
+	}
+	return utils.HostNodeFromWlid(obj.Annotations[helpersv1.WlidMetadataKey])
 }
 
 func getPod(client kubernetes.Interface, obj *spdxv1beta1.ContainerProfile) (*corev1.Pod, error) {
@@ -181,13 +219,25 @@ func getPod(client kubernetes.Interface, obj *spdxv1beta1.ContainerProfile) (*co
 	return pod, err
 }
 
-func (wh *WatchHandler) hasMatchingPod(obj *spdxv1beta1.ContainerProfile) bool {
-	labels := obj.Labels
-	if labels[helpersv1.RelatedKindMetadataKey] == "Pod" {
-		pod, err := getPod(wh.k8sAPI.KubernetesClient, obj)
-		return err == nil && podIsPresent(pod)
+// podForProfile returns the pod a profile's workload runs as: the named pod for a bare
+// Pod, otherwise a present pod the workload's selector and revision match, or nil when
+// there is none.
+func (wh *WatchHandler) podForProfile(obj *spdxv1beta1.ContainerProfile) (*corev1.Pod, error) {
+	kind, ok := obj.Labels[helpersv1.RelatedKindMetadataKey]
+	switch {
+	case !ok:
+		return nil, nil // no workload to resolve
+	case kind == "Pod":
+		return getPod(wh.k8sAPI.KubernetesClient, obj)
+	default:
+		return wh.matchingPod(obj), nil
 	}
+}
 
+// matchingPod resolves the workload named by the profile's labels through the dynamic
+// client and returns a present pod matching its selector, revision and ownership.
+func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.Pod {
+	labels := obj.Labels
 	// construct the GroupVersionResource for the workload
 	gvr := schema.GroupVersionResource{
 		Group:    labels[helpersv1.ApiGroupMetadataKey],
@@ -199,32 +249,38 @@ func (wh *WatchHandler) hasMatchingPod(obj *spdxv1beta1.ContainerProfile) bool {
 	// get the unstructured workload object
 	workloadObj, err := wh.k8sAPI.DynamicClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
-		logger.L().Debug("hasMatchingPod - failed to get workload matching labels", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
-		return false
+		logger.L().Debug("matchingPod - failed to get workload matching labels", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
+		return nil
 	}
 	// extract the workload's complete pod selector
 	selectorMap, found, err := unstructured.NestedMap(workloadObj.Object, "spec", "selector")
 	if err != nil || !found {
-		logger.L().Debug("hasMatchingPod - failed to get pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
-		return false
+		logger.L().Debug("matchingPod - failed to get pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
+		return nil
 	}
 	var selector metav1.LabelSelector
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(selectorMap, &selector); err != nil {
-		logger.L().Debug("hasMatchingPod - invalid pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
-		return false
+		logger.L().Debug("matchingPod - invalid pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
+		return nil
 	}
 	labelSelector, err := metav1.LabelSelectorAsSelector(&selector)
 	if err != nil || labelSelector.Empty() {
-		logger.L().Debug("hasMatchingPod - empty pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name))
-		return false
+		logger.L().Debug("matchingPod - empty pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name))
+		return nil
 	}
-	var revisionConstraint string
+	var revisionLabel, revisionConstraint string
 	workloadKind := labels[helpersv1.RelatedKindMetadataKey]
 	switch workloadKind {
+	case "Deployment":
+		// Older profiles without a template hash match at Deployment scope.
+		if revisionConstraint = labels[helpersv1.TemplateHashKey]; revisionConstraint != "" {
+			revisionLabel = appsv1.DefaultDeploymentUniqueLabelKey
+		}
 	case "StatefulSet", "DaemonSet":
+		revisionLabel = appsv1.StatefulSetRevisionLabel
 		instanceID, err := containerinstance.GenerateInstanceIDFromString(obj.Annotations[helpersv1.InstanceIDMetadataKey])
 		if err != nil || instanceID.Kind != workloadKind || instanceID.Namespace != namespace {
-			return false
+			return nil
 		}
 		// StatefulSet: AlternateName is the full controller-revision-hash label value.
 		// DaemonSet: AlternateName is <daemonset-name>-<hash>, while the pod label
@@ -239,34 +295,56 @@ func (wh *WatchHandler) hasMatchingPod(obj *spdxv1beta1.ContainerProfile) bool {
 		LabelSelector: labelSelector.String(),
 	})
 	if err != nil {
-		logger.L().Debug("hasMatchingPod - failed to list pods matching selector", helpers.String("selector", labelSelector.String()), helpers.String("namespace", namespace), helpers.Error(err))
+		logger.L().Debug("matchingPod - failed to list pods matching selector", helpers.String("selector", labelSelector.String()), helpers.String("namespace", namespace), helpers.Error(err))
+		return nil
+	}
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if !podIsPresent(pod) {
+			continue
+		}
+		if revisionLabel != "" && pod.Labels[revisionLabel] != revisionConstraint {
+			continue
+		}
+		if wh.ownsPod(pod, workloadKind, name, namespace, workloadObj.GetUID()) {
+			return pod
+		}
+	}
+	// no pod of this workload found
+	return nil
+}
+
+// ownsPod says whether the workload controls the pod: through an owner reference, or
+// for a Deployment or a CronJob through the ReplicaSet or Job in between. The selector
+// alone is not enough, a Job with a manual selector or a stray pod with the same labels
+// would hand another workload's credentials to the scan.
+func (wh *WatchHandler) ownsPod(pod *corev1.Pod, kind, name, namespace string, uid types.UID) bool {
+	if uid == "" {
 		return false
 	}
-	for _, pod := range podList.Items {
-		if !podIsPresent(&pod) {
-			continue
-		}
-		if workloadKind == "StatefulSet" || workloadKind == "DaemonSet" {
-			if pod.Labels[appsv1.StatefulSetRevisionLabel] != revisionConstraint {
-				continue
-			}
-			for _, owner := range pod.OwnerReferences {
-				if owner.Kind == workloadKind && owner.Name == name && owner.UID == workloadObj.GetUID() && owner.UID != "" {
-					return true
-				}
-			}
-			continue
-		}
-		if workloadKind != "ReplicaSet" {
+	for _, owner := range pod.OwnerReferences {
+		if owner.Kind == kind && owner.Name == name && owner.UID == uid {
 			return true
 		}
-		for _, owner := range pod.OwnerReferences {
-			if owner.Kind == "ReplicaSet" && owner.Name == name && owner.UID == workloadObj.GetUID() && owner.UID != "" {
+		var via schema.GroupVersionResource
+		switch {
+		case kind == "Deployment" && owner.Kind == "ReplicaSet":
+			via = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
+		case kind == "CronJob" && owner.Kind == "Job":
+			via = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
+		default:
+			continue
+		}
+		middle, err := wh.k8sAPI.DynamicClient.Resource(via).Namespace(namespace).Get(context.TODO(), owner.Name, metav1.GetOptions{})
+		if err != nil || middle.GetUID() != owner.UID {
+			continue
+		}
+		for _, grand := range middle.GetOwnerReferences() {
+			if grand.Kind == kind && grand.Name == name && grand.UID == uid {
 				return true
 			}
 		}
 	}
-	// no matching pods found
 	return false
 }
 
