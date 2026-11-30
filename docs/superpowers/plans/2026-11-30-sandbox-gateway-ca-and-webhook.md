@@ -47,7 +47,7 @@ The server certificate is a leaf signed by the current root for the operator Ser
 ## Global constraints
 
 - Root: one year, ECDSA P-256, path length 1, in Secret `sandbox-gateway-root-ca` (type `kubernetes.io/tls`) in the operator's namespace. Only the operator's service account may read it; the chart grants Secret access to that name only.
-- Intermediate: 24 hours, path length 0, no name constraints, never past the root's own expiry. The node controller renews at 12 hours. The key is made by the node controller and never sent.
+- Intermediate: 24 hours, path length 0, excluded DNS domains `svc` and `cluster.local`, never past the root's own expiry. The node controller renews at 12 hours. The key is made by the node controller and never sent.
 - The node comes from the authenticated pod's `spec.nodeName`, never from the request. A token must be pod-bound (TokenReview extras `authentication.kubernetes.io/pod-name` and `pod-uid`); legacy Secret tokens are refused.
 - The operator never restarts customer workloads.
 - Webhook `failurePolicy: Ignore`: a pod the webhook did not prepare is left unbound by node-agent and goes direct; nothing blocks pod creation.
@@ -81,7 +81,7 @@ Files:
 
 - `sandboxgateway/gatewayca/root.go`: `NewRoot`, `EnsureRoot` (load or create the Secret; on `AlreadyExists` read it back, so two operator replicas agree), `Fingerprint`.
 - `sandboxgateway/gatewayca/trust.go`: `PublishTrust` writes `ca.crt` and a steady-state `rotation.json` into `sandbox-gateway-trust`, keeping any other key.
-- `sandboxgateway/gatewayca/issue.go`: `Issuer.Issue(csrPEM, node)`: parses and checks the CSR signature and key type; subject, extensions and lifetime come from the operator, never the CSR.
+- `sandboxgateway/gatewayca/issue.go`: `Issuer.Issue(csrPEM, node)`: parses and checks the CSR signature and key type; subject, extensions and lifetime come from the operator, never the CSR; `svc` and `cluster.local` are excluded names.
 - `sandboxgateway/gatewayca/auth.go`: `Authenticator.Authenticate(ctx, token)`: TokenReview with the gateway audience, service-account user, pod-bound extras, the pod read back by name with matching UID, service account, a controller owner reference to the gateway DaemonSet (UID checked against the live DaemonSet), not terminating, scheduled; when the token carries `node-name` it must match.
 - `sandboxgateway/gatewayca/server.go`: the HTTP handler, a per-node minimum interval between issues, one live intermediate per node recorded (serial, pod, expiry), TLS with a serving leaf from the root renewed at half.
 - `sandboxgateway/gatewayca/run.go`: `Run` ensures the root (retrying while RBAC or the API is missing), publishes trust and serves.
@@ -101,6 +101,7 @@ Tests:
 ## PR 2. Node controller signing client (sandbox-gateway)
 
 - [ ] `internal/ca.OperatorIssuer` beside `SelfSigned`, same `Issue`/`Run` shape: P-256 key in memory, CSR, token from the projected volume (re-read on change), TLS verified against the mounted `ca.crt`, renew at half, retry every minute on failure, `Authority.Replace` on success.
+- [ ] The client requires the issuer's chain to be exactly one certificate, signed directly by a root in `ca.crt`. A chain through any intermediate is refused, so a node intermediate can never pass as the issuer.
 - [ ] `cmd/node-controller`: `-issuer-url`, `-issuer-token`, `-trust-bundle`; the stand-in stays the default when `-issuer-url` is empty.
 - [ ] Tests: compose stack with the operator image in a test mode (static TokenReview stub) issuing 2-minute intermediates; stop it and `/healthz/certs` turns `canDecrypt:false` within one leaf lifetime of expiry; a new root (operator restarted on a new Secret) moves `rootFingerprint`.
 

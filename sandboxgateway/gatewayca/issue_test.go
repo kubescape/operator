@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,7 +135,7 @@ func TestIssueProfile(t *testing.T) {
 	assert.True(t, inter.MaxPathLenZero)
 	assert.Equal(t, x509.KeyUsageCertSign|x509.KeyUsageCRLSign, inter.KeyUsage)
 	assert.Empty(t, inter.DNSNames)
-	assert.Equal(t, "Kubescape Sandbox Gateway node intermediate node-a", inter.Subject.CommonName)
+	assert.Equal(t, "node-a", inter.Subject.CommonName)
 	assert.WithinDuration(t, now.Add(24*time.Hour), inter.NotAfter, time.Second)
 	assert.True(t, key.Public().(*ecdsa.PublicKey).Equal(inter.PublicKey), "intermediate must carry the CSR's key")
 	require.NoError(t, inter.CheckSignatureFrom(root.Cert))
@@ -185,4 +186,34 @@ func TestIssueRefusesBadRequests(t *testing.T) {
 			assert.ErrorIs(t, err, ErrBadRequest)
 		})
 	}
+}
+
+// A compromised node cannot mint in-cluster names, such as the issuer's own service.
+func TestIntermediateCannotMintClusterNames(t *testing.T) {
+	root := newTestRoot(t, 365*24*time.Hour)
+	csr, key := newCSR(t, nil)
+	inter, err := NewIssuer(root, 24*time.Hour, nil).Issue(csr, "node-a")
+	require.NoError(t, err)
+	assert.False(t, inter.PermittedDNSDomainsCritical)
+	for _, name := range []string{"operator.kubescape.svc", "operator.kubescape.svc.cluster.local", "kubernetes.default.svc"} {
+		leaf := mintLeaf(t, inter, key, name, time.Hour)
+		assert.Error(t, verifyLeaf(leaf, inter, root.Cert, time.Now()), name)
+	}
+	require.NoError(t, verifyLeaf(mintLeaf(t, inter, key, "bedrock-runtime.us-east-1.amazonaws.com", time.Hour), inter, root.Cert, time.Now()))
+}
+
+func TestIntermediateCommonNameFitsLongNodeNames(t *testing.T) {
+	root := newTestRoot(t, 365*24*time.Hour)
+	issuer := NewIssuer(root, 24*time.Hour, nil)
+	node63 := "ip-10-100-200-250.eu-central-1.compute.internal-abcdefghijklmno"
+	require.Len(t, node63, 63)
+	csr, _ := newCSR(t, nil)
+	inter, err := issuer.Issue(csr, node63)
+	require.NoError(t, err)
+	assert.Equal(t, node63, inter.Subject.CommonName)
+
+	long := strings.Repeat("n", 100)
+	inter, err = issuer.Issue(csr, long)
+	require.NoError(t, err)
+	assert.Len(t, inter.Subject.CommonName, 64)
 }

@@ -191,10 +191,10 @@ func TestIntegrationIntermediatesAndRootSecret(t *testing.T) {
 	t.Run("each node gets its own intermediate", func(t *testing.T) {
 		code, a := issue(token(t, ctx, admin, podA, Audience))
 		require.Equal(t, http.StatusOK, code)
-		assert.Equal(t, "Kubescape Sandbox Gateway node intermediate node-a", a.Subject.CommonName)
+		assert.Equal(t, "node-a", a.Subject.CommonName)
 		code, b := issue(token(t, ctx, admin, podB, Audience))
 		require.Equal(t, http.StatusOK, code)
-		assert.Equal(t, "Kubescape Sandbox Gateway node intermediate node-b", b.Subject.CommonName, "node-b's token must never yield node-a")
+		assert.Equal(t, "node-b", b.Subject.CommonName, "node-b's token must never yield node-a")
 	})
 
 	t.Run("refusals", func(t *testing.T) {

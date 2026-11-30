@@ -73,8 +73,11 @@ Who gets one:
    the token carries `authentication.kubernetes.io/node-name`, it must match.
 
 The intermediate takes only the key from the CSR. It lives 24 hours
-(`sandboxGateway.intermediateTTL`), never past the root, has path length 0 and no
-name constraints, and is named after the node. The node controller renews at
+(`sandboxGateway.intermediateTTL`), never past the root, and has path length 0.
+Its common name is the node name (cut at 64 characters). It carries one name
+constraint: it may not sign names under `svc` or `cluster.local`. The issuer's
+own serving certificate is for such a name and is signed by the root, so a
+leaked node key cannot impersonate the issuer. The node controller renews at
 half its life. Every issue is logged with the node, pod and serial, and the one
 it replaces.
 

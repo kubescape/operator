@@ -187,7 +187,7 @@ func TestHandlerIssuesForTheCallersNode(t *testing.T) {
 	require.NotNil(t, block)
 	inter, err := x509.ParseCertificate(block.Bytes)
 	require.NoError(t, err)
-	assert.Equal(t, "Kubescape Sandbox Gateway node intermediate node-b", inter.Subject.CommonName)
+	assert.Equal(t, "node-b", inter.Subject.CommonName)
 	assert.Equal(t, Fingerprint(root.Cert), resp.RootFingerprint)
 	assert.Equal(t, string(encodeCert(root.Cert)), resp.Root)
 	assert.True(t, inter.NotAfter.Equal(resp.NotAfter))

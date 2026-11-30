@@ -15,6 +15,12 @@ import (
 // ErrBadRequest marks a signing request the issuer refuses.
 var ErrBadRequest = errors.New("bad signing request")
 
+// excludedDomains keeps intermediates from minting in-cluster names, such as the issuer's own service.
+var excludedDomains = []string{"svc", "cluster.local"}
+
+// maxCNLength is the X.520 upper bound on a common name.
+const maxCNLength = 64
+
 // Issuer signs node intermediates with the root.
 type Issuer struct {
 	root Root
@@ -37,9 +43,7 @@ func NewIssuer(root Root, ttl time.Duration, now func() time.Time) *Issuer {
 // Root returns the root the issuer signs with.
 func (i *Issuer) Root() Root { return i.root }
 
-// Issue signs an intermediate (path length 0) for node over the CSR's key.
-// Only the key is taken from the CSR; subject, extensions and lifetime are the
-// issuer's. Errors wrap ErrBadRequest when the CSR is refused.
+// Issue signs a node intermediate over the CSR's key only; errors wrap ErrBadRequest for a refused CSR.
 func (i *Issuer) Issue(csrPEM []byte, node string) (*x509.Certificate, error) {
 	if node == "" {
 		return nil, fmt.Errorf("%w: no node", ErrBadRequest)
@@ -70,7 +74,7 @@ func (i *Issuer) Issue(csrPEM []byte, node string) (*x509.Certificate, error) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "Kubescape Sandbox Gateway node intermediate " + node, Organization: []string{organization}},
+		Subject:               pkix.Name{CommonName: node[:min(len(node), maxCNLength)], OrganizationalUnit: []string{"node intermediate"}, Organization: []string{organization}},
 		NotBefore:             now.Add(-clockSkew),
 		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -78,6 +82,7 @@ func (i *Issuer) Issue(csrPEM []byte, node string) (*x509.Certificate, error) {
 		IsCA:                  true,
 		MaxPathLen:            0,
 		MaxPathLenZero:        true,
+		ExcludedDNSDomains:    excludedDomains,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, i.root.Cert, pub, i.root.Key)
 	if err != nil {
