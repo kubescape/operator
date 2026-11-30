@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -131,4 +132,147 @@ func TestStartAndStop(t *testing.T) {
 	listLater, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, countAfterStop, len(listLater.Items), "updater should stop creating commands after Stop()")
+}
+
+func seedOperatorCommand(t *testing.T, dynClient *dynamicfake.FakeDynamicClient, name, cmdType string, labels map[string]string, completed bool) {
+	t.Helper()
+	cmd := &v1alpha1.OperatorCommand{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "kubescape.io/v1alpha1",
+			Kind:       "OperatorCommand",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "kubescape",
+			Labels:    labels,
+		},
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:           name + "-guid",
+			CommandType:    cmdType,
+			CommandVersion: "v1",
+		},
+		Status: v1alpha1.OperatorCommandStatus{
+			Completed: completed,
+		},
+	}
+	un, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cmd)
+	require.NoError(t, err)
+	_, err = dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").Create(
+		context.Background(),
+		&unstructured.Unstructured{Object: un},
+		metav1.CreateOptions{},
+	)
+	require.NoError(t, err)
+}
+
+func TestRulesUpdater_CleansUpCompletedUpdateCommands(t *testing.T) {
+	dynClient := newFakeDynamicClient()
+	nodeAgentLabels := map[string]string{
+		"kubescape.io/app-name":  "node-agent",
+		"kubescape.io/node-name": "operator",
+	}
+	// Completed update-rules commands from prior ticks should be deleted.
+	seedOperatorCommand(t, dynClient, "update-rules-old1", OperatorCommandTypeRuntimeUpdateRules, nodeAgentLabels, true)
+	seedOperatorCommand(t, dynClient, "update-rules-old2", OperatorCommandTypeRuntimeUpdateRules, nodeAgentLabels, true)
+	// Pending update-rules command must be preserved.
+	seedOperatorCommand(t, dynClient, "update-rules-pending", OperatorCommandTypeRuntimeUpdateRules, nodeAgentLabels, false)
+	// Unrelated OperatorCommand must be preserved even if completed.
+	seedOperatorCommand(t, dynClient, "other-cmd-1", "scan", map[string]string{"kubescape.io/app-name": "operator"}, true)
+
+	k8sClient := &k8sinterface.KubernetesApi{DynamicClient: dynClient}
+	updater := NewRulesUpdator(context.Background(), k8sClient, RulesUpdaterConfig{
+		Interval:  time.Minute,
+		Namespace: "kubescape",
+	})
+	defer updater.Stop()
+
+	require.NoError(t, updater.SendUpdateRulesCommand())
+
+	list, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+
+	names := make([]string, 0, len(list.Items))
+	for _, item := range list.Items {
+		names = append(names, item.GetName())
+	}
+
+	assert.NotContains(t, names, "update-rules-old1")
+	assert.NotContains(t, names, "update-rules-old2")
+	assert.Contains(t, names, "update-rules-pending")
+	assert.Contains(t, names, "other-cmd-1")
+	// Remaining items: update-rules-pending, other-cmd-1, and the newly created update-rules-* command.
+	assert.Len(t, names, 3)
+}
+
+func TestRulesUpdater_CleanupFailureDoesNotBlockNewCommand(t *testing.T) {
+	dynClient := newFakeDynamicClient()
+	dynClient.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("temporary list failure")
+	})
+
+	k8sClient := &k8sinterface.KubernetesApi{DynamicClient: dynClient}
+	updater := NewRulesUpdator(context.Background(), k8sClient, RulesUpdaterConfig{
+		Interval:  time.Minute,
+		Namespace: "kubescape",
+	})
+	defer updater.Stop()
+
+	require.NoError(t, updater.SendUpdateRulesCommand())
+
+	// Remove the failing list reactor to inspect created objects.
+	dynClient.ReactionChain = dynClient.ReactionChain[1:]
+	list, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, list.Items, 1)
+}
+
+func TestRulesUpdater_StartIsIdempotentAndStopWaits(t *testing.T) {
+	dynClient := newFakeDynamicClient()
+	createStarted := make(chan struct{}, 4)
+	releaseCreate := make(chan struct{})
+	dynClient.PrependReactor("create", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		createStarted <- struct{}{}
+		<-releaseCreate
+		return false, nil, nil
+	})
+
+	k8sClient := &k8sinterface.KubernetesApi{DynamicClient: dynClient}
+	updater := NewRulesUpdator(context.Background(), k8sClient, RulesUpdaterConfig{
+		Interval:  time.Minute,
+		Namespace: "kubescape",
+	})
+
+	// Calling Start twice must only launch a single worker goroutine.
+	updater.Start()
+	updater.Start()
+
+	select {
+	case <-createStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial SendUpdateRulesCommand")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		updater.Stop()
+		close(stopDone)
+	}()
+
+	// Stop must wait for the in-flight SendUpdateRulesCommand to finish.
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned before in-flight SendUpdateRulesCommand completed")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseCreate)
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return after in-flight SendUpdateRulesCommand finished")
+	}
+
+	// Only 1 create should have been triggered across both Start() calls.
+	assert.Empty(t, createStarted)
 }

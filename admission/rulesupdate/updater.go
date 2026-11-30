@@ -3,6 +3,8 @@ package rulesupdate
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -10,6 +12,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -18,14 +21,21 @@ import (
 const (
 	OperatorCommandTypeRuntimeUpdateRules = "RuntimeUpdateRules"
 	defaultUpdateInterval                 = 24 * time.Hour
+	defaultCommandTimeout                 = 30 * time.Second
+	updateRulesNamePrefix                 = "update-rules-"
+	updateRulesLabelSelector              = "kubescape.io/app-name=node-agent,kubescape.io/node-name=operator"
 )
 
 type RulesUpdater struct {
-	k8sClient *k8sinterface.KubernetesApi
-	interval  time.Duration
-	namespace string
-	ctx       context.Context
-	cancel    context.CancelFunc
+	k8sClient      *k8sinterface.KubernetesApi
+	interval       time.Duration
+	commandTimeout time.Duration
+	namespace      string
+	ctx            context.Context
+	cancel         context.CancelFunc
+	mu             sync.Mutex
+	started        bool
+	wg             sync.WaitGroup
 }
 
 type RulesUpdaterConfig struct {
@@ -45,27 +55,43 @@ func NewRulesUpdator(ctx context.Context, k8sClient *k8sinterface.KubernetesApi,
 		interval = defaultUpdateInterval
 	}
 	updater := &RulesUpdater{
-		k8sClient: k8sClient,
-		interval:  interval,
-		namespace: config.Namespace,
-		ctx:       ctx,
-		cancel:    cancel,
+		k8sClient:      k8sClient,
+		interval:       interval,
+		commandTimeout: defaultCommandTimeout,
+		namespace:      config.Namespace,
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 
 	return updater
 }
 
+// Stop cancels the updater context and waits for the background loop (including
+// any in-flight SendUpdateRulesCommand call) to exit.
 func (ru *RulesUpdater) Stop() {
 	ru.cancel()
+	ru.wg.Wait()
 }
 
+// Start launches the periodic rules-update loop once. Subsequent calls or calls
+// after Stop are no-ops.
 func (ru *RulesUpdater) Start() {
+	ru.mu.Lock()
+	if ru.started || ru.ctx.Err() != nil {
+		ru.mu.Unlock()
+		return
+	}
+	ru.started = true
+	ru.wg.Add(1)
+	ru.mu.Unlock()
+
 	logger.L().Info("rules updater started")
 	interval := ru.interval
 	if interval <= 0 {
 		interval = defaultUpdateInterval
 	}
 	go func() {
+		defer ru.wg.Done()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -83,10 +109,23 @@ func (ru *RulesUpdater) Start() {
 	}()
 }
 
+// SendUpdateRulesCommand cleans up completed update-rules OperatorCommands from
+// previous cycles (best-effort) and creates a new RuntimeUpdateRules command
+// with a bounded per-call timeout.
 func (ru *RulesUpdater) SendUpdateRulesCommand() error {
 	if ru.k8sClient == nil || ru.k8sClient.GetDynamicClient() == nil {
 		return fmt.Errorf("kubernetes dynamic client is not initialized")
 	}
+
+	timeout := ru.commandTimeout
+	if timeout <= 0 {
+		timeout = defaultCommandTimeout
+	}
+	ctx, cancel := context.WithTimeout(ru.ctx, timeout)
+	defer cancel()
+
+	ru.cleanupCompletedCommands(ctx)
+
 	logger.L().Debug("sending update rules command")
 	cmd := &v1alpha1.OperatorCommand{
 		TypeMeta: metav1.TypeMeta{
@@ -94,7 +133,7 @@ func (ru *RulesUpdater) SendUpdateRulesCommand() error {
 			Kind:       "OperatorCommand",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("update-rules-%s", uuid.New().String()[:8]),
+			Name:      fmt.Sprintf("%s%s", updateRulesNamePrefix, uuid.New().String()[:8]),
 			Namespace: ru.namespace,
 			Labels: map[string]string{
 				"kubescape.io/app-name":  "node-agent",
@@ -114,7 +153,7 @@ func (ru *RulesUpdater) SendUpdateRulesCommand() error {
 	}
 
 	_, err = ru.k8sClient.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(ru.namespace).Create(
-		ru.ctx,
+		ctx,
 		&unstructured.Unstructured{Object: un},
 		metav1.CreateOptions{},
 	)
@@ -124,4 +163,35 @@ func (ru *RulesUpdater) SendUpdateRulesCommand() error {
 
 	logger.L().Debug("update rules command sent")
 	return nil
+}
+
+// cleanupCompletedCommands removes completed RuntimeUpdateRules OperatorCommands
+// created by RulesUpdater so periodic ticks do not accumulate stale CRDs.
+// Errors are logged and ignored so cleanup never blocks issuing a new update.
+func (ru *RulesUpdater) cleanupCompletedCommands(ctx context.Context) {
+	client := ru.k8sClient.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(ru.namespace)
+	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: updateRulesLabelSelector})
+	if err != nil {
+		logger.L().Warning("failed to list completed update-rules commands for cleanup", helpers.Error(err))
+		return
+	}
+
+	for i := range list.Items {
+		item := &list.Items[i]
+		if !strings.HasPrefix(item.GetName(), updateRulesNamePrefix) {
+			continue
+		}
+		var existing v1alpha1.OperatorCommand
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &existing); err != nil {
+			continue
+		}
+		if existing.Spec.CommandType != OperatorCommandTypeRuntimeUpdateRules || !existing.Status.Completed {
+			continue
+		}
+		if err := client.Delete(ctx, item.GetName(), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			logger.L().Warning("failed to delete completed update-rules command",
+				helpers.String("name", item.GetName()),
+				helpers.Error(err))
+		}
+	}
 }
