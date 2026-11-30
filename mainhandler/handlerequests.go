@@ -48,6 +48,7 @@ type MainHandler struct {
 }
 
 type ActionHandler struct {
+	scanStatusHandled      bool
 	sessionObj             *utils.SessionObj
 	config                 config.IConfig
 	k8sAPI                 *k8sinterface.KubernetesApi
@@ -244,18 +245,29 @@ func (mainHandler *MainHandler) handleRequest(j utils.Job) {
 		}
 	} else {
 		// handle requests
-		if err := mainHandler.HandleSingleRequest(ctx, &sessionObj); err != nil {
+		scanStatusHandled, err := mainHandler.handleSingleRequest(ctx, &sessionObj)
+		if err != nil {
 			logger.L().Ctx(ctx).Error("failed to complete action", helpers.String("command", string(sessionObj.Command.CommandName)), helpers.String("wlid", sessionObj.Command.GetID()), helpers.Error(err))
 			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
 		} else {
-			sessionObj.SetOperatorCommandStatus(ctx, utils.WithSuccess())
-			logger.L().Info("action completed successfully", helpers.String("command", string(sessionObj.Command.CommandName)), helpers.String("wlid", sessionObj.Command.GetID()))
+			if scanStatusHandled {
+				logger.L().Info("Kubescape scan accepted; waiting for terminal outcome", helpers.String("command", string(sessionObj.Command.CommandName)))
+			} else {
+				sessionObj.SetOperatorCommandStatus(ctx, utils.WithSuccess())
+				logger.L().Info("action completed successfully", helpers.String("command", string(sessionObj.Command.CommandName)), helpers.String("wlid", sessionObj.Command.GetID()))
+			}
 		}
 	}
 	span.End()
 }
 
-func (mainHandler *MainHandler) HandleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) (err error) {
+func (mainHandler *MainHandler) HandleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) error {
+	_, err := mainHandler.handleSingleRequest(ctx, sessionObj)
+	return err
+}
+
+func (mainHandler *MainHandler) handleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) (bool, error) {
+	var err error
 	recorder := mainHandler.workTelemetry
 	if recorder == nil {
 		recorder = telemetry.NewRecorder()
@@ -266,7 +278,8 @@ func (mainHandler *MainHandler) HandleSingleRequest(ctx context.Context, session
 	defer span.End()
 
 	actionHandler := NewActionHandler(mainHandler.config, mainHandler.k8sAPI, mainHandler.ksStorageClient, sessionObj, mainHandler.commandResponseChannel, mainHandler.exporter)
-	return actionHandler.runCommand(ctx)
+	err = actionHandler.runCommand(ctx)
+	return actionHandler.scanStatusHandled, err
 
 }
 
@@ -275,6 +288,12 @@ func (actionHandler *ActionHandler) runCommand(ctx context.Context) error {
 	c := sessionObj.Command
 	if pkgwlid.IsWlid(c.GetID()) {
 		actionHandler.wlid = c.GetID()
+	}
+
+	// A previously accepted scan still needs its outcome reconciled, even if
+	// its namespace has since been excluded from new work.
+	if (c.CommandName == apis.TypeRunKubescape || c.CommandName == apis.TypeRunKubescapeJob) && pendingKubescapeScanID(sessionObj) != "" {
+		return actionHandler.kubescapeScan(ctx)
 	}
 
 	// Namespace-specific work may have been queued before a filter update.
