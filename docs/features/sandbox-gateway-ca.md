@@ -40,7 +40,9 @@ The operator writes `sandbox-gateway-trust` in its namespace:
 | `rotation.json` | `{"currentRoot": "<sha256>", "nextRoot": null, "windowEnds": null, "emergency": false}` | node-agent |
 
 A fingerprint is the SHA-256 of the certificate's DER, in lower-case hex. Other
-keys in the ConfigMap are kept.
+keys in the ConfigMap are kept. If `rotation.json` already names a `nextRoot`, the operator
+leaves both keys as they are, so a restart or a rollback during a rotation does
+not undo it.
 
 ## Intermediates
 

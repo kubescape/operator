@@ -26,8 +26,7 @@ type Rotation struct {
 	Emergency   bool    `json:"emergency"`
 }
 
-// PublishTrust writes the root bundle and a rotation state with no rotation
-// under way into the trust ConfigMap, keeping any other key.
+// PublishTrust writes the root bundle and a no-rotation state, keeping other keys and leaving a rotation in progress untouched.
 func PublishTrust(ctx context.Context, client kubernetes.Interface, namespace string, root Root) error {
 	rotation, err := json.Marshal(Rotation{CurrentRoot: Fingerprint(root.Cert)})
 	if err != nil {
@@ -47,6 +46,9 @@ func PublishTrust(ctx context.Context, client kubernetes.Interface, namespace st
 	if err != nil {
 		return fmt.Errorf("read %s/%s: %w", namespace, TrustConfigMapName, err)
 	}
+	if rotationInProgress(cm.Data[RotationKey]) {
+		return nil
+	}
 	changed := false
 	if cm.Data == nil {
 		cm.Data = map[string]string{}
@@ -64,4 +66,10 @@ func PublishTrust(ctx context.Context, client kubernetes.Interface, namespace st
 		return fmt.Errorf("update %s/%s: %w", namespace, TrustConfigMapName, err)
 	}
 	return nil
+}
+
+// rotationInProgress reports whether a published rotation.json names a next root.
+func rotationInProgress(data string) bool {
+	var r Rotation
+	return data != "" && json.Unmarshal([]byte(data), &r) == nil && r.NextRoot != nil && *r.NextRoot != ""
 }

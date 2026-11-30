@@ -119,3 +119,23 @@ func TestPublishTrustCreatesAndSkipsNoop(t *testing.T) {
 	require.NoError(t, PublishTrust(ctx, client, ns, root))
 	assert.Zero(t, updates, "an unchanged ConfigMap must not be rewritten")
 }
+
+// A restart or rollback during a rotation must not wipe the published next root.
+func TestPublishTrustKeepsRotationInProgress(t *testing.T) {
+	ctx := context.Background()
+	root := newTestRoot(t, time.Hour)
+	rotation := `{"currentRoot":"aa","nextRoot":"bb","windowEnds":"2027-03-01T00:00:00Z","emergency":false}`
+	client := fake.NewClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: TrustConfigMapName, Namespace: ns},
+		Data:       map[string]string{TrustBundleKey: "both roots", RotationKey: rotation},
+	})
+	require.NoError(t, PublishTrust(ctx, client, ns, root))
+	cm, err := client.CoreV1().ConfigMaps(ns).Get(ctx, TrustConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "both roots", cm.Data[TrustBundleKey])
+	assert.Equal(t, rotation, cm.Data[RotationKey])
+
+	for _, idle := range []string{`{"currentRoot":"aa","nextRoot":null,"windowEnds":null,"emergency":false}`, `not json`} {
+		assert.False(t, rotationInProgress(idle), idle)
+	}
+}
