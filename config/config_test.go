@@ -193,6 +193,11 @@ func TestLoadConfig(t *testing.T) {
 						},
 					},
 				},
+				SandboxGateway: SandboxGatewayConfig{TrustWebhook: SandboxTrustWebhookConfig{
+					BundleConfigMap: "sandbox-gateway-trust",
+					BundleKey:       "ca.crt",
+					GatewayPort:     18443,
+				}},
 			},
 		},
 	}
@@ -709,4 +714,25 @@ func TestLoadConfigSBOMExport(t *testing.T) {
 			},
 		},
 	}, cfg.SBOMExport, "unset fields keep their defaults")
+}
+
+func TestSandboxGatewayEnabled(t *testing.T) {
+	for value, want := range map[string]bool{"enable": true, "disable": false, "": false} {
+		cfg, err := NewOperatorConfig(CapabilitiesConfig{Capabilities: Capabilities{SandboxGateway: value}},
+			armometadata.ClusterConfig{}, &utils.Credentials{}, Config{})
+		require.NoError(t, err)
+		assert.Equal(t, want, cfg.SandboxGatewayEnabled(), value)
+	}
+}
+
+func TestLoadConfigSandboxTrustWebhook(t *testing.T) {
+	viper.Reset()
+	defer viper.Reset()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(
+		`{"sandboxGateway":{"trustWebhook":{"bundleConfigMap":"gw-bundle","initImage":"quay.io/kubescape/operator:v1"}}}`), 0600))
+	cfg, err := LoadConfig(dir)
+	require.NoError(t, err)
+	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", GatewayPort: 18443},
+		cfg.SandboxGateway.TrustWebhook)
 }

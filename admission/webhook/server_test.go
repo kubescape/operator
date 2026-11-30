@@ -182,7 +182,8 @@ func TestHandleWebhookValidate_TypedObject(t *testing.T) {
 }
 
 func TestRun(t *testing.T) {
-	admissionController := New(":8443", "testdata/cert.pem", "testdata/key.pem", runtime.NewScheme(), &MockValidator{}, watcher.NewWatcherMock())
+	extra := Route{Path: "/extra", Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "extra") })}
+	admissionController := New(":8443", "testdata/cert.pem", "testdata/key.pem", runtime.NewScheme(), &MockValidator{}, watcher.NewWatcherMock(), extra)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -210,6 +211,14 @@ func TestRun(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	assert.Equal(t, "OK", string(body))
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	extraResp, err := client.Get("https://localhost:8443/extra")
+	if err != nil {
+		t.Fatalf("failed to get the extra route: %v", err)
+	}
+	defer extraResp.Body.Close()
+	extraBody, _ := io.ReadAll(extraResp.Body)
+	assert.Equal(t, "extra", string(extraBody), "extra routes are served beside /validate")
 
 	// Cancel the context to stop the server
 	cancel()

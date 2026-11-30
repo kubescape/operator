@@ -33,6 +33,7 @@ import (
 	"github.com/kubescape/operator/nodeagentautoscaler"
 	"github.com/kubescape/operator/objectcache"
 	"github.com/kubescape/operator/restapihandler"
+	"github.com/kubescape/operator/sandboxgateway/trustwebhook"
 	"github.com/kubescape/operator/servicehandler"
 	"github.com/kubescape/operator/telemetry"
 	"github.com/kubescape/operator/utils"
@@ -239,6 +240,10 @@ func main() {
 		go autoscaler.Start(ctx)
 	}
 
+	if operatorConfig.SandboxGatewayEnabled() && !operatorConfig.AdmissionControllerEnabled() {
+		logger.L().Ctx(ctx).Warning("the sandbox trust webhook is served by the admission server; enable the admissionController capability")
+	}
+
 	if operatorConfig.AdmissionControllerEnabled() {
 		serverContext, serverCancel := context.WithCancel(ctx)
 
@@ -271,7 +276,8 @@ func main() {
 		admissionValidator.SetKindAcceptor(celRuleCreator)
 		admissionValidator.Start(serverContext)
 
-		admissionController := webhook.New(addr, "/etc/certs/tls.crt", "/etc/certs/tls.key", runtime.NewScheme(), admissionValidator, ruleBindingCache)
+		trustRoutes := sandboxTrustRoutes(serverContext, k8sApi, operatorConfig)
+		admissionController := webhook.New(addr, "/etc/certs/tls.crt", "/etc/certs/tls.key", runtime.NewScheme(), admissionValidator, ruleBindingCache, trustRoutes...)
 		go func() {
 			defer func() {
 				serverCancel()
@@ -307,6 +313,23 @@ func displayBuildTag() {
 func initHttpHandlers(config config.IConfig) {
 	mainhandler.KubescapeHttpClient = utils.InitHttpClient(config.KubescapeURL())
 	mainhandler.VulnScanHttpClient = utils.InitHttpClient(config.KubevulnURL())
+}
+
+// sandboxTrustRoutes starts the trust webhook's caches and returns its route, or none when the capability is off.
+func sandboxTrustRoutes(ctx context.Context, k8sApi *k8sinterface.KubernetesApi, operatorConfig *config.OperatorConfig) []webhook.Route {
+	if !operatorConfig.SandboxGatewayEnabled() {
+		return nil
+	}
+	tw := operatorConfig.SandboxGatewayConfig().TrustWebhook
+	if tw.InitImage == "" || tw.BundleConfigMap == "" || tw.BundleKey == "" || tw.GatewayPort < 1 || tw.GatewayPort > 65535 {
+		logger.L().Ctx(ctx).Error("sandbox trust webhook not served: initImage, bundleConfigMap, bundleKey and a valid gatewayPort are required")
+		return nil
+	}
+	settings := trustwebhook.Settings{BundleConfigMap: tw.BundleConfigMap, BundleKey: tw.BundleKey, InitImage: tw.InitImage, GatewayPort: tw.GatewayPort}
+	source := trustwebhook.NewClusterSource(k8sApi.KubernetesClient, k8sApi.DynamicClient, tw.BundleConfigMap, tw.BundleKey, 10*time.Minute)
+	source.Start(ctx)
+	trustwebhook.LogStartup(settings)
+	return []webhook.Route{{Path: trustwebhook.Path, Handler: trustwebhook.NewHandler(settings, source)}}
 }
 
 // Runtime server failure cancels main so deferred provider flushing can run.

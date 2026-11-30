@@ -35,6 +35,7 @@ type Capabilities struct {
 	AdmissionController  string `json:"admissionController"`
 	RiskAcceptance       string `json:"riskAcceptance"`
 	SBOMExport           string `json:"sbomExport"`
+	SandboxGateway       string `json:"sandboxGateway"`
 }
 
 type Components struct {
@@ -158,6 +159,25 @@ type Config struct {
 	SkipProfilesWithoutInstances  bool                           `mapstructure:"skipProfilesWithoutInstances"`
 	NodeAgentAutoscaler           NodeAgentAutoscalerConfig      `mapstructure:"nodeAgentAutoscaler"`
 	SBOMExport                    SBOMExportConfig               `mapstructure:"sbomExport"`
+	SandboxGateway                SandboxGatewayConfig           `mapstructure:"sandboxGateway"`
+}
+
+// SandboxGatewayConfig configures the sandbox gateway, turned on by the
+// sandboxGateway capability.
+type SandboxGatewayConfig struct {
+	TrustWebhook SandboxTrustWebhookConfig `mapstructure:"trustWebhook"`
+}
+
+// SandboxTrustWebhookConfig configures the webhook that prepares sandboxed pods
+// to trust the gateway.
+type SandboxTrustWebhookConfig struct {
+	// BundleConfigMap and BundleKey name the trust bundle in each workload namespace.
+	BundleConfigMap string `mapstructure:"bundleConfigMap"`
+	BundleKey       string `mapstructure:"bundleKey"`
+	// InitImage holds sandbox-trust-init and the system root bundle.
+	InitImage string `mapstructure:"initImage"`
+	// GatewayPort is the gateway listener, excluded from mesh sidecars.
+	GatewayPort int `mapstructure:"gatewayPort"`
 }
 
 // SBOMExportConfig configures the export of node SBOMs to Dependency-Track,
@@ -306,6 +326,16 @@ func (c *OperatorConfig) SBOMExportEnabled() bool {
 // SBOMExportConfig returns where and how often to export SBOMs.
 func (c *OperatorConfig) SBOMExportConfig() SBOMExportConfig {
 	return c.serviceConfig.SBOMExport
+}
+
+// SandboxGatewayEnabled reports whether the sandboxGateway capability is on.
+func (c *OperatorConfig) SandboxGatewayEnabled() bool {
+	return c.components.Capabilities.SandboxGateway == "enable"
+}
+
+// SandboxGatewayConfig returns the sandbox gateway settings.
+func (c *OperatorConfig) SandboxGatewayConfig() SandboxGatewayConfig {
+	return c.serviceConfig.SandboxGateway
 }
 
 // RiskAcceptanceEnabled reports whether the riskAcceptance capability is on. The
@@ -504,6 +534,11 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.name", "{{ .Cluster }}/{{ .Namespace }}")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.version", "current")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.create", true)
+
+	viper.SetDefault("sandboxGateway.trustWebhook.bundleConfigMap", "sandbox-gateway-trust")
+	viper.SetDefault("sandboxGateway.trustWebhook.bundleKey", "ca.crt")
+	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")
+	viper.SetDefault("sandboxGateway.trustWebhook.gatewayPort", 18443)
 
 	viper.AutomaticEnv()
 
