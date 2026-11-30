@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/registryx/interfaces"
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/kubescape/backend/pkg/command"
 	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
@@ -20,6 +22,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -82,7 +86,7 @@ func TestDeleteRegistryRemovesEverythingTheRegistryHad(t *testing.T) {
 			objects := append(registryObjects("registry-a", withSchedule), registryObjects("registry-b", true)...)
 			h, client := newRegistryHandler(t, objects...)
 
-			require.NoError(t, h.deleteRegistry(deleteRegistryCommand(t, "registry-a")))
+			require.NoError(t, h.deleteRegistry(context.Background(), deleteRegistryCommand(t, "registry-a")))
 
 			assert.Equal(t, map[string]bool{"secret": false, "configmap": false, "job": false, "cronjob": false}, remaining(t, client, "registry-a"))
 			assert.Equal(t, map[string]bool{"secret": true, "configmap": true, "job": true, "cronjob": true}, remaining(t, client, "registry-b"), "another registry's objects stay")
@@ -93,7 +97,7 @@ func TestDeleteRegistryRemovesEverythingTheRegistryHad(t *testing.T) {
 func TestDeleteRegistryDeletesJobsWithTheirPods(t *testing.T) {
 	h, client := newRegistryHandler(t, registryObjects("registry-a", true)...)
 
-	require.NoError(t, h.deleteRegistry(deleteRegistryCommand(t, "registry-a")))
+	require.NoError(t, h.deleteRegistry(context.Background(), deleteRegistryCommand(t, "registry-a")))
 
 	policies := map[string]*metav1.DeletionPropagation{}
 	for _, action := range client.Actions() {
@@ -114,8 +118,118 @@ func TestDeleteRegistryReportsTheFirstFailureAfterTryingEverything(t *testing.T)
 		return true, nil, boom
 	})
 
-	err := h.deleteRegistry(deleteRegistryCommand(t, "registry-a"))
+	err := h.deleteRegistry(context.Background(), deleteRegistryCommand(t, "registry-a"))
 
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, map[string]bool{"secret": true, "configmap": false, "job": false, "cronjob": false}, remaining(t, client, "registry-a"), "the rest is still removed")
+}
+
+func checkRegistryCommand(t *testing.T, name string) v1alpha1.OperatorCommand {
+	t.Helper()
+	registry := armotypes.AWSImageRegistry{
+		BaseContainerImageRegistry: armotypes.BaseContainerImageRegistry{
+			Provider:     armotypes.AWS,
+			ResourceName: name,
+		},
+		RegistryURI: "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+	}
+	body, err := json.Marshal(registry)
+	require.NoError(t, err)
+	return v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{Name: "check-" + name, Namespace: "kubescape"},
+		Spec: v1alpha1.OperatorCommandSpec{
+			CommandType: string(command.OperatorCommandTypeCheckRegistry),
+			Body:        body,
+		},
+	}
+}
+
+func TestRegistryCommandsHandler_CommandTimeoutUnblocksSubsequentCommands(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	k8sClient := fake.NewSimpleClientset(registryObjects("registry-a", true)...)
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			v1alpha1.SchemaGroupVersionResource: "OperatorCommandList",
+		},
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmdWatcher := NewCommandWatchHandler(&k8sinterface.KubernetesApi{KubernetesClient: k8sClient, DynamicClient: dynClient}, cfg)
+	h := NewRegistryCommandsHandler(ctx, &k8sinterface.KubernetesApi{KubernetesClient: k8sClient, DynamicClient: dynClient}, cmdWatcher, cfg)
+	h.commandTimeout = 50 * time.Millisecond
+	h.listRepositories = func(cmdCtx context.Context, _ interfaces.RegistryClient, _ armotypes.ContainerImageRegistry) ([]string, error) {
+		// Simulate a hung external registry that only unblocks when cmdCtx is canceled.
+		<-cmdCtx.Done()
+		return nil, cmdCtx.Err()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.Start()
+	}()
+
+	// Queue a hung checkRegistry followed by a deleteRegistry for registry-a.
+	h.commands <- checkRegistryCommand(t, "hung-ecr")
+	delCmd := deleteRegistryCommand(t, "registry-a")
+	delCmd.Name = "delete-registry-a"
+	delCmd.Namespace = "kubescape"
+	h.commands <- delCmd
+
+	// Once checkRegistry times out, deleteRegistry must run and remove registry-a.
+	require.Eventually(t, func() bool {
+		rem := remaining(t, k8sClient, "registry-a")
+		return !rem["secret"] && !rem["configmap"] && !rem["job"] && !rem["cronjob"]
+	}, 2*time.Second, 10*time.Millisecond, "subsequent deleteRegistry must proceed after checkRegistry times out")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RegistryCommandsHandler.Start did not exit on context cancel")
+	}
+}
+
+func TestRegistryCommandsHandler_StopsOnClosedCommandsChannel(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	k8sClient := fake.NewSimpleClientset()
+	cmdWatcher := NewCommandWatchHandler(&k8sinterface.KubernetesApi{KubernetesClient: k8sClient}, cfg)
+	h := NewRegistryCommandsHandler(context.Background(), &k8sinterface.KubernetesApi{KubernetesClient: k8sClient}, cmdWatcher, cfg)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.Start()
+	}()
+
+	close(h.commands)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RegistryCommandsHandler.Start did not exit when commands channel closed")
+	}
+}
+
+func TestDeleteRegistry_RespectsContextCancellation(t *testing.T) {
+	h, client := newRegistryHandler(t, registryObjects("registry-a", true)...)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	client.PrependReactor("delete", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if ctx.Err() != nil {
+			return true, nil, ctx.Err()
+		}
+		return false, nil, nil
+	})
+
+	err := h.deleteRegistry(ctx, deleteRegistryCommand(t, "registry-a"))
+	require.ErrorIs(t, err, context.Canceled)
 }
