@@ -26,7 +26,9 @@ gateway's node controller, which mints leaf certificates with it. The code is
 - If two replicas start together, the one that loses the create reads the
   winner's root back.
 
-Rotation is not built yet.
+Once the root has expired the operator signs nothing, the serving
+certificate included. From 30 days before expiry it logs a warning at start and
+on each issue. Rotation is not built yet.
 
 ## The trust ConfigMap
 
@@ -58,7 +60,7 @@ Authorization: Bearer <projected service-account token, audience sandbox-gateway
 | 401 | no bearer token, or the TokenReview does not accept it for the audience |
 | 403 | the token is not bound to a running pod of the gateway DaemonSet |
 | 429 | this node got an intermediate less than 30 seconds ago (`Retry-After` is set) |
-| 503 | the API server could not be asked |
+| 503 | the API server could not be asked, or the root has expired (body `root CA has expired`) |
 
 Who gets one:
 

@@ -40,6 +40,9 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, retry tim
 	}
 	logger.L().Info("sandbox gateway CA ready", helpers.String("rootFingerprint", Fingerprint(root.Cert)),
 		helpers.String("rootNotAfter", root.Cert.NotAfter.Format(time.RFC3339)), helpers.String("addr", cfg.Addr))
+	if rootExpiring(root.Cert, time.Now()) {
+		logger.L().Warning("sandbox gateway root CA expires soon", helpers.String("notAfter", root.Cert.NotAfter.Format(time.RFC3339)))
+	}
 	issuer := NewIssuer(root, cfg.IntermediateTTL, nil)
 	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, cfg.MinInterval)
 	return Serve(ctx, cfg.Addr, h, cfg.ServiceNames)

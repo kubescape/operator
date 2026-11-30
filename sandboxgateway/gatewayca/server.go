@@ -114,6 +114,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if errors.Is(err, ErrRootExpired) {
+		logger.L().Ctx(r.Context()).Error("sandbox gateway intermediate refused", helpers.Error(err))
+		http.Error(w, "root CA has expired", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		logger.L().Ctx(r.Context()).Error("sandbox gateway intermediate: sign", helpers.Error(err))
 		http.Error(w, "cannot sign now", http.StatusInternalServerError)
@@ -131,6 +136,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	logger.L().Info("sandbox gateway intermediate issued", fields...)
 
 	root := h.issuer.Root().Cert
+	if rootExpiring(root, now) {
+		logger.L().Warning("sandbox gateway root CA expires soon", helpers.String("notAfter", root.NotAfter.Format(time.RFC3339)))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(IssueResponse{
 		Certificate:     string(encodeCert(cert)),
@@ -156,6 +164,9 @@ func (s *servingCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	if !now.Before(s.root.Cert.NotAfter) {
+		return nil, ErrRootExpired
+	}
 	if s.cert != nil && now.Before(s.cert.Leaf.NotAfter.Add(-s.ttl/2)) {
 		return s.cert, nil
 	}

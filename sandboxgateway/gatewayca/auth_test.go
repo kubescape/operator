@@ -229,3 +229,13 @@ func TestHandlerUnavailableWhenAPIServerIsDown(t *testing.T) {
 	h := NewHandler(NewAuthenticator(client, gateway), NewIssuer(root, time.Hour, nil), time.Minute)
 	assert.Equal(t, http.StatusServiceUnavailable, post(t, h, "a", map[string]string{"csr": "x"}).Code)
 }
+
+func TestHandlerUnavailableWhenRootExpired(t *testing.T) {
+	root := newTestRoot(t, time.Hour)
+	client := fakeCluster(map[string]authenticationv1.TokenReviewStatus{"a": ok(boundUser("gw-a", "pa"))}, gatewayPod("gw-a", "pa", "node-a"))
+	h := NewHandler(NewAuthenticator(client, gateway), NewIssuer(root, time.Hour, func() time.Time { return root.Cert.NotAfter.Add(time.Second) }), time.Minute)
+	csr, _ := newCSR(t, nil)
+	w := post(t, h, "a", map[string]string{"csr": string(csr)})
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Contains(t, w.Body.String(), "expired")
+}

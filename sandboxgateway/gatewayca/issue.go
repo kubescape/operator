@@ -15,6 +15,17 @@ import (
 // ErrBadRequest marks a signing request the issuer refuses.
 var ErrBadRequest = errors.New("bad signing request")
 
+// ErrRootExpired marks a root that can no longer sign.
+var ErrRootExpired = errors.New("root CA has expired")
+
+// rootWarnWindow is how long before the root expires a warning is logged.
+const rootWarnWindow = 30 * 24 * time.Hour
+
+// rootExpiring reports whether root expires within rootWarnWindow of now.
+func rootExpiring(root *x509.Certificate, now time.Time) bool {
+	return root.NotAfter.Sub(now) < rootWarnWindow
+}
+
 // excludedDomains keeps intermediates from minting in-cluster names, such as the issuer's own service.
 var excludedDomains = []string{"svc", "cluster.local"}
 
@@ -63,11 +74,14 @@ func (i *Issuer) Issue(csrPEM []byte, node string) (*x509.Certificate, error) {
 	if !ok || (pub.Curve != elliptic.P256() && pub.Curve != elliptic.P384()) {
 		return nil, fmt.Errorf("%w: key must be ECDSA P-256 or P-384", ErrBadRequest)
 	}
+	now := i.now()
+	if !now.Before(i.root.Cert.NotAfter) {
+		return nil, fmt.Errorf("%w on %s", ErrRootExpired, i.root.Cert.NotAfter.Format(time.RFC3339))
+	}
 	serial, err := newSerial()
 	if err != nil {
 		return nil, err
 	}
-	now := i.now()
 	notAfter := now.Add(i.ttl)
 	if notAfter.After(i.root.Cert.NotAfter) {
 		notAfter = i.root.Cert.NotAfter

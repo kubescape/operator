@@ -217,3 +217,20 @@ func TestIntermediateCommonNameFitsLongNodeNames(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, inter.Subject.CommonName, 64)
 }
+
+func TestIssueRefusesExpiredRoot(t *testing.T) {
+	root := newTestRoot(t, time.Hour)
+	csr, _ := newCSR(t, nil)
+	_, err := NewIssuer(root, 24*time.Hour, func() time.Time { return root.Cert.NotAfter }).Issue(csr, "node-a")
+	assert.ErrorIs(t, err, ErrRootExpired)
+	assert.NotErrorIs(t, err, ErrBadRequest)
+	inter, err := NewIssuer(root, 24*time.Hour, func() time.Time { return root.Cert.NotAfter.Add(-time.Minute) }).Issue(csr, "node-a")
+	require.NoError(t, err)
+	assert.True(t, inter.NotAfter.After(inter.NotBefore))
+}
+
+func TestRootExpiring(t *testing.T) {
+	root := newTestRoot(t, 365*24*time.Hour)
+	assert.False(t, rootExpiring(root.Cert, root.Cert.NotAfter.Add(-31*24*time.Hour)))
+	assert.True(t, rootExpiring(root.Cert, root.Cert.NotAfter.Add(-29*24*time.Hour)))
+}

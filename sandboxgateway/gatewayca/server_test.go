@@ -53,3 +53,10 @@ func TestServingCertRenewsAtHalfLife(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotSame(t, first, renewed)
 }
+
+func TestServingCertRefusesExpiredRoot(t *testing.T) {
+	root := newTestRoot(t, time.Hour)
+	sc := &servingCert{root: root, names: []string{"a"}, ttl: time.Hour, now: func() time.Time { return root.Cert.NotAfter }}
+	_, err := sc.get(nil)
+	assert.ErrorIs(t, err, ErrRootExpired)
+}
