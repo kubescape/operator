@@ -34,8 +34,10 @@ import (
 )
 
 const (
-	registryCronjobTemplate = "registry-scan-cronjob-template"
-	cronjobTemplateName     = "cronjobTemplate"
+	registryCronjobTemplate       = "registry-scan-cronjob-template"
+	cronjobTemplateName           = "cronjobTemplate"
+	defaultRegistryCommandTimeout = 2 * time.Minute
+	defaultRegistryStatusTimeout  = 15 * time.Second
 )
 
 var (
@@ -64,21 +66,29 @@ var (
 	}
 )
 
+type listRepositoriesFunc func(ctx context.Context, client interfaces.RegistryClient, registry armotypes.ContainerImageRegistry) ([]string, error)
+
 type RegistryCommandsHandler struct {
-	ctx             context.Context
-	k8sAPI          *k8sinterface.KubernetesApi
-	commands        chan v1alpha1.OperatorCommand
-	commandsWatcher *CommandWatchHandler
-	config          config.IConfig
+	ctx              context.Context
+	k8sAPI           *k8sinterface.KubernetesApi
+	commands         chan v1alpha1.OperatorCommand
+	commandsWatcher  *CommandWatchHandler
+	config           config.IConfig
+	commandTimeout   time.Duration
+	statusTimeout    time.Duration
+	listRepositories listRepositoriesFunc
 }
 
 func NewRegistryCommandsHandler(ctx context.Context, k8sAPI *k8sinterface.KubernetesApi, commandsWatcher *CommandWatchHandler, config config.IConfig) *RegistryCommandsHandler {
 	return &RegistryCommandsHandler{
-		ctx:             ctx,
-		k8sAPI:          k8sAPI,
-		commands:        make(chan v1alpha1.OperatorCommand, 100),
-		commandsWatcher: commandsWatcher,
-		config:          config,
+		ctx:              ctx,
+		k8sAPI:           k8sAPI,
+		commands:         make(chan v1alpha1.OperatorCommand, 100),
+		commandsWatcher:  commandsWatcher,
+		config:           config,
+		commandTimeout:   defaultRegistryCommandTimeout,
+		statusTimeout:    defaultRegistryStatusTimeout,
+		listRepositories: registrylisting.ListAllRepositories,
 	}
 }
 
@@ -88,39 +98,15 @@ func (ch *RegistryCommandsHandler) Start() {
 
 	for {
 		select {
-		case cmd := <-ch.commands:
+		case cmd, ok := <-ch.commands:
+			if !ok {
+				return
+			}
 			if !isRegistryCommand(cmd.Spec.CommandType) {
 				logger.L().Info("not registry command" + cmd.Spec.CommandType)
 				continue
 			}
-			status := v1alpha1.OperatorCommandStatus{
-				Executer:  "operator",
-				Started:   true,
-				StartedAt: &metav1.Time{Time: time.Now()},
-			}
-			var err error
-			var payload []byte
-
-			switch cmd.Spec.CommandType {
-			case string(command.OperatorCommandTypeCreateRegistry):
-				err = ch.upsertRegistry(cmd, true)
-			case string(command.OperatorCommandTypeUpdateRegistry):
-				err = ch.upsertRegistry(cmd, false)
-			case string(command.OperatorCommandTypeDeleteRegistry):
-				err = ch.deleteRegistry(cmd)
-			case string(command.OperatorCommandTypeCheckRegistry):
-				payload, err = ch.checkRegistry(cmd)
-			}
-
-			status.Completed = true
-			status.CompletedAt = &metav1.Time{Time: time.Now()}
-
-			if err != nil {
-				status.Error = &v1alpha1.OperatorCommandStatusError{Message: err.Error()}
-			} else if len(payload) > 0 {
-				status.Payload = payload
-			}
-			ch.patchCommandStatus(&cmd, status)
+			ch.handleCommand(cmd)
 
 		case <-ch.ctx.Done():
 			logger.L().Ctx(ch.ctx).Info("RegistryCommandsHandler: context done")
@@ -129,15 +115,67 @@ func (ch *RegistryCommandsHandler) Start() {
 	}
 }
 
+func (ch *RegistryCommandsHandler) handleCommand(cmd v1alpha1.OperatorCommand) {
+	timeout := ch.commandTimeout
+	if timeout <= 0 {
+		timeout = defaultRegistryCommandTimeout
+	}
+	cmdCtx, cancel := context.WithTimeout(ch.ctx, timeout)
+	defer cancel()
+
+	status := v1alpha1.OperatorCommandStatus{
+		Executer:  "operator",
+		Started:   true,
+		StartedAt: &metav1.Time{Time: time.Now()},
+	}
+	var err error
+	var payload []byte
+
+	switch cmd.Spec.CommandType {
+	case string(command.OperatorCommandTypeCreateRegistry):
+		err = ch.upsertRegistry(cmdCtx, cmd, true)
+	case string(command.OperatorCommandTypeUpdateRegistry):
+		err = ch.upsertRegistry(cmdCtx, cmd, false)
+	case string(command.OperatorCommandTypeDeleteRegistry):
+		err = ch.deleteRegistry(cmdCtx, cmd)
+	case string(command.OperatorCommandTypeCheckRegistry):
+		payload, err = ch.checkRegistry(cmdCtx, cmd)
+	}
+
+	status.Completed = true
+	status.CompletedAt = &metav1.Time{Time: time.Now()}
+
+	if err != nil {
+		status.Error = &v1alpha1.OperatorCommandStatusError{Message: err.Error()}
+	} else if len(payload) > 0 {
+		status.Payload = payload
+	}
+	ch.patchCommandStatus(&cmd, status)
+}
+
 func (ch *RegistryCommandsHandler) patchCommandStatus(command *v1alpha1.OperatorCommand, status v1alpha1.OperatorCommandStatus) {
+	if ch.k8sAPI == nil || ch.k8sAPI.GetDynamicClient() == nil {
+		return
+	}
 	patchBytes, err := json.Marshal(map[string]v1alpha1.OperatorCommandStatus{"status": status})
 	if err != nil {
 		logger.L().Error("patchCommandStatus - failed to marshal status patch", helpers.Error(err))
 		return
 	}
 
+	timeout := ch.statusTimeout
+	if timeout <= 0 {
+		timeout = defaultRegistryStatusTimeout
+	}
+	baseCtx := ch.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	statusCtx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
+
 	_, err = ch.k8sAPI.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(command.Namespace).Patch(
-		ch.ctx,
+		statusCtx,
 		command.Name,
 		types.MergePatchType,
 		patchBytes,
@@ -146,11 +184,12 @@ func (ch *RegistryCommandsHandler) patchCommandStatus(command *v1alpha1.Operator
 	)
 	if err != nil {
 		logger.L().Error("patchCommandStatus - failed to patch command status", helpers.Error(err))
+		return
 	}
 	logger.L().Info("patchCommandStatus: command status patched successfully")
 }
 
-func (ch *RegistryCommandsHandler) checkRegistry(cmd v1alpha1.OperatorCommand) ([]byte, error) {
+func (ch *RegistryCommandsHandler) checkRegistry(ctx context.Context, cmd v1alpha1.OperatorCommand) ([]byte, error) {
 	registry, err := armotypes.UnmarshalRegistry(cmd.Spec.Body)
 	if err != nil {
 		logger.L().Error("checkRegistry - failed to unmarshal command payload", helpers.Error(err))
@@ -172,7 +211,11 @@ func (ch *RegistryCommandsHandler) checkRegistry(cmd v1alpha1.OperatorCommand) (
 		}
 	}
 
-	repositories, err := registrylisting.ListAllRepositories(context.Background(), client, registry)
+	listFn := ch.listRepositories
+	if listFn == nil {
+		listFn = registrylisting.ListAllRepositories
+	}
+	repositories, err := listFn(ctx, client, registry)
 	if err != nil {
 		logger.L().Error("checkRegistry - failed to get registry repositories", helpers.Error(err))
 		return nil, err
@@ -192,7 +235,7 @@ func (ch *RegistryCommandsHandler) checkRegistry(cmd v1alpha1.OperatorCommand) (
 // not an error; everything is attempted and the first other error is returned. The jobs
 // are deleted with background propagation, since the API's default for a Job leaves its
 // pods behind.
-func (ch *RegistryCommandsHandler) deleteRegistry(cmd v1alpha1.OperatorCommand) error {
+func (ch *RegistryCommandsHandler) deleteRegistry(ctx context.Context, cmd v1alpha1.OperatorCommand) error {
 	registry, err := armotypes.UnmarshalRegistry(cmd.Spec.Body)
 	if err != nil {
 		logger.L().Error("deleteRegistry - failed to unmarshal command payload", helpers.Error(err))
@@ -210,10 +253,10 @@ func (ch *RegistryCommandsHandler) deleteRegistry(cmd v1alpha1.OperatorCommand) 
 		}
 	}
 	background := metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationBackground)}
-	attempt("cronjob", ch.k8sAPI.KubernetesClient.BatchV1().CronJobs(namespace).Delete(context.Background(), name, background))
-	attempt("job", ch.k8sAPI.KubernetesClient.BatchV1().Jobs(namespace).Delete(context.Background(), name, background))
-	attempt("secret", ch.k8sAPI.KubernetesClient.CoreV1().Secrets(namespace).Delete(context.Background(), name, metav1.DeleteOptions{}))
-	attempt("configmap", ch.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Delete(context.Background(), name, metav1.DeleteOptions{}))
+	attempt("cronjob", ch.k8sAPI.KubernetesClient.BatchV1().CronJobs(namespace).Delete(ctx, name, background))
+	attempt("job", ch.k8sAPI.KubernetesClient.BatchV1().Jobs(namespace).Delete(ctx, name, background))
+	attempt("secret", ch.k8sAPI.KubernetesClient.CoreV1().Secrets(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	attempt("configmap", ch.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
 	if firstErr != nil {
 		return firstErr
 	}
@@ -222,20 +265,20 @@ func (ch *RegistryCommandsHandler) deleteRegistry(cmd v1alpha1.OperatorCommand) 
 	return nil
 }
 
-func (ch *RegistryCommandsHandler) upsertRegistry(cmd v1alpha1.OperatorCommand, triggerNow bool) error {
+func (ch *RegistryCommandsHandler) upsertRegistry(ctx context.Context, cmd v1alpha1.OperatorCommand, triggerNow bool) error {
 	registry, err := armotypes.UnmarshalRegistry(cmd.Spec.Body)
 	if err != nil {
 		logger.L().Error("upsertRegistry - failed to unmarshal command payload", helpers.Error(err))
 		return err
 	}
-	errGroup := errgroup.Group{}
+	errGroup, groupCtx := errgroup.WithContext(ctx)
 	errGroup.Go(func() error {
 		secret, err := ch.generateSecretObject(registry)
 		if err != nil {
 			logger.L().Error("upsertRegistry - failed to create secret resource", helpers.Error(err))
 			return err
 		}
-		if err = ch.upsertResource(secret, secretGVR, secret.Name); err != nil {
+		if err = ch.upsertResource(groupCtx, secret, secretGVR, secret.Name); err != nil {
 			logger.L().Error("upsertRegistry - failed to upsert secret resource", helpers.Error(err))
 			return err
 		}
@@ -248,7 +291,7 @@ func (ch *RegistryCommandsHandler) upsertRegistry(cmd v1alpha1.OperatorCommand, 
 			logger.L().Error("upsertRegistry - failed to create config map resource", helpers.Error(err))
 			return err
 		}
-		if err = ch.upsertResource(configMap, configMapGVR, configMap.Name); err != nil {
+		if err = ch.upsertResource(groupCtx, configMap, configMapGVR, configMap.Name); err != nil {
 			logger.L().Error("upsertRegistry - failed to upsert config map resource", helpers.Error(err))
 			return err
 		}
@@ -257,24 +300,24 @@ func (ch *RegistryCommandsHandler) upsertRegistry(cmd v1alpha1.OperatorCommand, 
 
 	errGroup.Go(func() error {
 		if triggerNow {
-			job, err := ch.generateJobObject(registry)
+			job, err := ch.generateJobObject(groupCtx, registry)
 			if err != nil {
 				logger.L().Error("upsertRegistry - failed to create job resource", helpers.Error(err))
 				return err
 			}
-			if err = ch.upsertResource(job, jobGVR, registry.GetBase().ResourceName); err != nil {
+			if err = ch.upsertResource(groupCtx, job, jobGVR, registry.GetBase().ResourceName); err != nil {
 				logger.L().Error("upsertRegistry - failed to upsert job resource", helpers.Error(err))
 				return err
 			}
 		}
 		if registry.GetBase().ScanFrequency != "" {
-			cronjob, err := ch.generateCronJobObject(registry)
+			cronjob, err := ch.generateCronJobObject(groupCtx, registry)
 			if err != nil {
 				logger.L().Error("upsertRegistry - failed to create cron job resource", helpers.Error(err))
 				return err
 
 			}
-			if err = ch.upsertResource(cronjob, cronJobGVR, registry.GetBase().ResourceName); err != nil {
+			if err = ch.upsertResource(groupCtx, cronjob, cronJobGVR, registry.GetBase().ResourceName); err != nil {
 				logger.L().Error("upsertRegistry - failed to upsert job resource", helpers.Error(err))
 				return err
 			}
@@ -291,7 +334,7 @@ func (ch *RegistryCommandsHandler) upsertRegistry(cmd v1alpha1.OperatorCommand, 
 	return nil
 }
 
-func (ch *RegistryCommandsHandler) upsertResource(resource interface{}, gvr schema.GroupVersionResource, name string) error {
+func (ch *RegistryCommandsHandler) upsertResource(ctx context.Context, resource interface{}, gvr schema.GroupVersionResource, name string) error {
 	applyOpts := metav1.ApplyOptions{
 		FieldManager: "application/apply-patch",
 		Force:        true,
@@ -300,12 +343,12 @@ func (ch *RegistryCommandsHandler) upsertResource(resource interface{}, gvr sche
 	if err != nil {
 		return err
 	}
-	_, err = ch.k8sAPI.DynamicClient.Resource(gvr).Namespace(ch.config.Namespace()).Apply(ch.ctx, name, &unstructured.Unstructured{Object: unstructuredResource}, applyOpts)
+	_, err = ch.k8sAPI.DynamicClient.Resource(gvr).Namespace(ch.config.Namespace()).Apply(ctx, name, &unstructured.Unstructured{Object: unstructuredResource}, applyOpts)
 	return err
 }
 
-func (ch *RegistryCommandsHandler) generateCronJobObject(registry armotypes.ContainerImageRegistry) (*batchv1.CronJob, error) {
-	template, err := ch.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(ch.config.Namespace()).Get(context.Background(), registryCronjobTemplate, metav1.GetOptions{})
+func (ch *RegistryCommandsHandler) loadRegistryCronJobTemplate(ctx context.Context) (*batchv1.CronJob, error) {
+	template, err := ch.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(ch.config.Namespace()).Get(ctx, registryCronjobTemplate, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -317,52 +360,50 @@ func (ch *RegistryCommandsHandler) generateCronJobObject(registry armotypes.Cont
 	if err := yaml.Unmarshal([]byte(jobTemplateStr), cronjob); err != nil {
 		return nil, err
 	}
-	cronjob.Name = registry.GetBase().ResourceName
-	cronjob.Spec.Schedule = registry.GetBase().ScanFrequency
-	cronjob.Spec.TimeZone = ptr.To("Etc/UTC")
-	for i, v := range cronjob.Spec.JobTemplate.Spec.Template.Spec.Volumes {
-		if v.Name == armotypes.RegistryRequestVolumeName {
-			if cronjob.Spec.JobTemplate.Spec.Template.Spec.Volumes[i].ConfigMap != nil {
-				cronjob.Spec.JobTemplate.Spec.Template.Spec.Volumes[i].ConfigMap.Name = registry.GetBase().ResourceName
-			}
-		}
-	}
-	cronjob.ObjectMeta.Labels = map[string]string{"app": registry.GetBase().ResourceName}
 	return cronjob, nil
 }
 
-func (ch *RegistryCommandsHandler) generateJobObject(registry armotypes.ContainerImageRegistry) (*batchv1.Job, error) {
-	template, err := ch.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(ch.config.Namespace()).Get(context.Background(), registryCronjobTemplate, metav1.GetOptions{})
+func setRegistryRequestVolumeName(volumes []corev1.Volume, resourceName string) {
+	for i, v := range volumes {
+		if v.Name == armotypes.RegistryRequestVolumeName && volumes[i].ConfigMap != nil {
+			volumes[i].ConfigMap.Name = resourceName
+		}
+	}
+}
+
+func (ch *RegistryCommandsHandler) generateCronJobObject(ctx context.Context, registry armotypes.ContainerImageRegistry) (*batchv1.CronJob, error) {
+	cronjob, err := ch.loadRegistryCronJobTemplate(ctx)
 	if err != nil {
 		return nil, err
 	}
-	jobTemplateStr, ok := template.Data[cronjobTemplateName]
-	if !ok {
-		return nil, fmt.Errorf("getJobTemplate: jobTemplate not found")
-	}
-	cronjob := &batchv1.CronJob{}
-	if err := yaml.Unmarshal([]byte(jobTemplateStr), cronjob); err != nil {
+	resourceName := registry.GetBase().ResourceName
+	cronjob.Name = resourceName
+	cronjob.Spec.Schedule = registry.GetBase().ScanFrequency
+	cronjob.Spec.TimeZone = ptr.To("Etc/UTC")
+	setRegistryRequestVolumeName(cronjob.Spec.JobTemplate.Spec.Template.Spec.Volumes, resourceName)
+	cronjob.ObjectMeta.Labels = map[string]string{"app": resourceName}
+	return cronjob, nil
+}
+
+func (ch *RegistryCommandsHandler) generateJobObject(ctx context.Context, registry armotypes.ContainerImageRegistry) (*batchv1.Job, error) {
+	cronjob, err := ch.loadRegistryCronJobTemplate(ctx)
+	if err != nil {
 		return nil, err
 	}
+	resourceName := registry.GetBase().ResourceName
 	job := &batchv1.Job{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "batch/v1",
 			Kind:       "Job",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      registry.GetBase().ResourceName,
+			Name:      resourceName,
 			Namespace: cronjob.Namespace,
-			Labels:    map[string]string{"app": registry.GetBase().ResourceName},
+			Labels:    map[string]string{"app": resourceName},
 		},
 		Spec: cronjob.Spec.JobTemplate.Spec,
 	}
-	for i, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == armotypes.RegistryRequestVolumeName {
-			if job.Spec.Template.Spec.Volumes[i].ConfigMap != nil {
-				job.Spec.Template.Spec.Volumes[i].ConfigMap.Name = registry.GetBase().ResourceName
-			}
-		}
-	}
+	setRegistryRequestVolumeName(job.Spec.Template.Spec.Volumes, resourceName)
 
 	return job, nil
 }
