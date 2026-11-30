@@ -20,12 +20,20 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"golang.org/x/time/rate"
 )
 
 // IntermediatesPath is where the node controller posts its signing request.
 const IntermediatesPath = "/v1/sandbox-gateway/intermediates"
 
-const maxRequestBody = 16 << 10
+const (
+	maxRequestBody = 16 << 10
+	maxHeaderBytes = 16 << 10
+	// Global limits checked before any TokenReview is sent.
+	requestsPerSecond = 5
+	requestBurst      = 20
+	maxInFlight       = 16
+)
 
 // IssueRequest is the node controller's request body.
 type IssueRequest struct {
@@ -53,14 +61,20 @@ type Handler struct {
 	minInterval time.Duration
 	now         func() time.Time
 
+	limiter  *rate.Limiter
+	inFlight chan struct{}
+
 	mu   sync.Mutex
-	live map[string]issuance // by node
+	live map[string]issuance // by node, this replica only
 }
 
 // NewHandler returns the signing handler. A node gets at most one
 // intermediate per minInterval.
 func NewHandler(auth *Authenticator, issuer *Issuer, minInterval time.Duration) *Handler {
-	return &Handler{auth: auth, issuer: issuer, minInterval: minInterval, now: issuer.now, live: map[string]issuance{}}
+	return &Handler{
+		auth: auth, issuer: issuer, minInterval: minInterval, now: issuer.now, live: map[string]issuance{},
+		limiter: rate.NewLimiter(requestsPerSecond, requestBurst), inFlight: make(chan struct{}, maxInFlight),
+	}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +85,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	select {
+	case h.inFlight <- struct{}{}:
+		defer func() { <-h.inFlight }()
+	default:
+		tooBusy(w)
+		return
+	}
+	if !h.limiter.Allow() {
+		tooBusy(w)
 		return
 	}
 	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -148,6 +173,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func tooBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "too many requests", http.StatusTooManyRequests)
+}
+
 // servingCert keeps a serving leaf signed by the root for the given names and
 // replaces it at half its life.
 type servingCert struct {
@@ -209,15 +239,7 @@ func Serve(ctx context.Context, addr string, h *Handler, serviceNames []string) 
 	if len(serviceNames) == 0 {
 		return errors.New("no service names for the serving certificate")
 	}
-	sc := &servingCert{root: h.issuer.Root(), names: serviceNames, ttl: 24 * time.Hour, now: h.now}
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           h,
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: sc.get},
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-	}
+	srv := newServer(addr, h, &servingCert{root: h.issuer.Root(), names: serviceNames, ttl: 24 * time.Hour, now: h.now})
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
 	select {
@@ -228,5 +250,17 @@ func Serve(ctx context.Context, addr string, h *Handler, serviceNames []string) 
 		return nil
 	case err := <-errc:
 		return err
+	}
+}
+
+func newServer(addr string, h http.Handler, sc *servingCert) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: sc.get},
+		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
 	}
 }

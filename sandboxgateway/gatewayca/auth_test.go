@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -238,4 +239,38 @@ func TestHandlerUnavailableWhenRootExpired(t *testing.T) {
 	w := post(t, h, "a", map[string]string{"csr": string(csr)})
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Contains(t, w.Body.String(), "expired")
+}
+
+func tokenReviews(client *fake.Clientset) int {
+	n := 0
+	for _, a := range client.Actions() {
+		if a.GetVerb() == "create" && a.GetResource().Resource == "tokenreviews" {
+			n++
+		}
+	}
+	return n
+}
+
+// Requests over the global rate get 429 before any TokenReview is sent.
+func TestHandlerRateLimitsBeforeAuthentication(t *testing.T) {
+	client := fakeCluster(nil)
+	h := NewHandler(NewAuthenticator(client, gateway), NewIssuer(newTestRoot(t, time.Hour), time.Hour, nil), time.Minute)
+	h.limiter = rate.NewLimiter(rate.Every(time.Hour), 3)
+	for range 3 {
+		assert.Equal(t, http.StatusUnauthorized, post(t, h, "bogus", map[string]string{}).Code)
+	}
+	w := post(t, h, "bogus", map[string]string{})
+	assert.Equal(t, http.StatusTooManyRequests, w.Code)
+	assert.Equal(t, 3, tokenReviews(client), "the limited request must not reach the API server")
+}
+
+// With every in-flight slot taken, a new request gets 429 before any TokenReview.
+func TestHandlerConcurrencyLimitBeforeAuthentication(t *testing.T) {
+	client := fakeCluster(nil)
+	h := NewHandler(NewAuthenticator(client, gateway), NewIssuer(newTestRoot(t, time.Hour), time.Hour, nil), time.Minute)
+	for range cap(h.inFlight) {
+		h.inFlight <- struct{}{}
+	}
+	assert.Equal(t, http.StatusTooManyRequests, post(t, h, "bogus", map[string]string{}).Code)
+	assert.Zero(t, tokenReviews(client))
 }

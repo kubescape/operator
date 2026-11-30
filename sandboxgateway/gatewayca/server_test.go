@@ -60,3 +60,9 @@ func TestServingCertRefusesExpiredRoot(t *testing.T) {
 	_, err := sc.get(nil)
 	assert.ErrorIs(t, err, ErrRootExpired)
 }
+
+func TestServerLimitsHeaders(t *testing.T) {
+	srv := newServer(":0", http.NotFoundHandler(), &servingCert{})
+	assert.Equal(t, 16<<10, srv.MaxHeaderBytes)
+	assert.NotZero(t, srv.ReadHeaderTimeout)
+}

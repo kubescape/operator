@@ -61,7 +61,7 @@ Authorization: Bearer <projected service-account token, audience sandbox-gateway
 | 400 | not a CSR, bad signature, or a key other than ECDSA P-256 or P-384 |
 | 401 | no bearer token, or the TokenReview does not accept it for the audience |
 | 403 | the token is not bound to a running pod of the gateway DaemonSet |
-| 429 | this node got an intermediate less than 30 seconds ago (`Retry-After` is set) |
+| 429 | this node got an intermediate less than 30 seconds ago, or the endpoint is over its global limit (5 requests a second, burst 20, 16 in flight), checked before any TokenReview; `Retry-After` is set |
 | 503 | the API server could not be asked, or the root has expired (body `root CA has expired`) |
 
 Who gets one:
