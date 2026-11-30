@@ -51,10 +51,7 @@ func NewAuthenticator(client kubernetes.Interface, id GatewayIdentity) *Authenti
 	return &Authenticator{client: client, id: id}
 }
 
-// Authenticate validates token with a TokenReview and checks that it is bound
-// to a running pod of the gateway DaemonSet. The node is that pod's
-// spec.nodeName. Errors wrap ErrUnauthenticated or ErrForbidden when the
-// caller is refused; any other error means the API server could not be asked.
+// Authenticate maps a pod-bound gateway token to its pod's node; refusals wrap ErrUnauthenticated or ErrForbidden.
 func (a *Authenticator) Authenticate(ctx context.Context, token string) (Caller, error) {
 	if token == "" {
 		return Caller{}, fmt.Errorf("%w: empty", ErrUnauthenticated)

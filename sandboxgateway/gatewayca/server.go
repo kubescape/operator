@@ -68,8 +68,7 @@ type Handler struct {
 	live map[string]issuance // by node, this replica only
 }
 
-// NewHandler returns the signing handler. A node gets at most one
-// intermediate per minInterval.
+// NewHandler returns the signing handler; each node gets at most one intermediate per minInterval, per replica.
 func NewHandler(auth *Authenticator, issuer *Issuer, minInterval time.Duration) *Handler {
 	return &Handler{
 		auth: auth, issuer: issuer, minInterval: minInterval, now: issuer.now, live: map[string]issuance{},
@@ -156,7 +155,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		helpers.String("serial", cert.SerialNumber.Text(16)), helpers.String("notAfter", cert.NotAfter.Format(time.RFC3339)),
 	}
 	if replaced {
-		fields = append(fields, helpers.String("replaces", prev.serial), helpers.String("replacesPod", prev.pod))
+		fields = append(fields, helpers.String("previousOnThisReplica", prev.serial), helpers.String("previousPodOnThisReplica", prev.pod))
 	}
 	logger.L().Info("sandbox gateway intermediate issued", fields...)
 
@@ -178,8 +177,7 @@ func tooBusy(w http.ResponseWriter) {
 	http.Error(w, "too many requests", http.StatusTooManyRequests)
 }
 
-// servingCert keeps a serving leaf signed by the root for the given names and
-// replaces it at half its life.
+// servingCert keeps a root-signed serving leaf for names, replaced at half its life.
 type servingCert struct {
 	root  Root
 	names []string
@@ -233,8 +231,7 @@ func (s *servingCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return s.cert, nil
 }
 
-// Serve runs the signing endpoint over TLS on addr until ctx ends. Its
-// certificate is signed by the issuer's root for serviceNames.
+// Serve runs the signing endpoint over TLS on addr, with a root-signed certificate for serviceNames, until ctx ends.
 func Serve(ctx context.Context, addr string, h *Handler, serviceNames []string) error {
 	if len(serviceNames) == 0 {
 		return errors.New("no service names for the serving certificate")

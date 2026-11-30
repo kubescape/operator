@@ -39,8 +39,7 @@ type Issuer struct {
 	now  func() time.Time
 }
 
-// NewIssuer returns an issuer of intermediates that live ttl (24 hours when
-// ttl <= 0). now nil means time.Now.
+// NewIssuer returns an issuer of ttl-long intermediates (24h if ttl <= 0); now nil means time.Now.
 func NewIssuer(root Root, ttl time.Duration, now func() time.Time) *Issuer {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour

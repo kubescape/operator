@@ -82,8 +82,13 @@ Its common name is the node name (cut at 64 characters). It carries one name
 constraint: it may not sign names under `svc` or `cluster.local`. The issuer's
 own serving certificate is for such a name and is signed by the root, so a
 leaked node key cannot impersonate the issuer. The node controller renews at
-half its life. Every issue is logged with the node, pod and serial, and the one
-it replaces.
+half its life. Every issue is logged with the node, pod and serial, and the
+previous one this replica issued for the node.
+
+The record of each node's last intermediate and the 30-second limit are in
+memory and per replica. With two replicas, or after a restart, a node can get
+a second intermediate sooner; nothing is revoked, so the older one stays valid
+until it expires.
 
 The endpoint serves TLS with a leaf signed by the root for
 `<serviceName>.<namespace>.svc` and `.svc.cluster.local`, renewed at half of 24

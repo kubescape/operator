@@ -1,5 +1,4 @@
-// Package gatewayca holds the sandbox gateway's root CA and issues one
-// short-lived intermediate per node to the gateway's node controller.
+// Package gatewayca holds the sandbox gateway's root CA and issues per-node intermediates.
 package gatewayca
 
 import (
@@ -75,8 +74,7 @@ func NewRoot(ttl time.Duration, now time.Time) (Root, error) {
 	return Root{Cert: cert, Key: key}, nil
 }
 
-// EnsureRoot returns the root stored in the namespace's root Secret, creating
-// it when missing. When another replica creates it first, its root is used.
+// EnsureRoot loads the root Secret or creates it; if another replica wins the create, its root is used.
 func EnsureRoot(ctx context.Context, client kubernetes.Interface, namespace string, ttl time.Duration, now time.Time) (Root, error) {
 	secrets := client.CoreV1().Secrets(namespace)
 	s, err := secrets.Get(ctx, RootSecretName, metav1.GetOptions{})

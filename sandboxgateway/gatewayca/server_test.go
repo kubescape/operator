@@ -12,8 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A client that trusts only the root (as the node controller does from the
-// trust ConfigMap) reaches the issuer by its service name, and nothing else.
+// A root-only client reaches the issuer by its service name and by nothing else.
 func TestServingCertVerifiesAgainstRoot(t *testing.T) {
 	root := newTestRoot(t, 365*24*time.Hour)
 	sc := &servingCert{root: root, names: []string{"operator.kubescape.svc"}, ttl: 24 * time.Hour, now: time.Now}

@@ -63,9 +63,7 @@ func verifyLeaf(leaf, inter, root *x509.Certificate, at time.Time) error {
 	return err
 }
 
-// A client trusting only the root verifies a leaf minted from a node's
-// intermediate, a leaf chained to another root does not verify, and the leaf
-// stops verifying once its intermediate expires.
+// A root-only client verifies a node leaf; another root does not, nor does an expired intermediate.
 func TestPerNodeIntermediate(t *testing.T) {
 	root := newTestRoot(t, 365*24*time.Hour)
 	issuer := NewIssuer(root, 24*time.Hour, nil)

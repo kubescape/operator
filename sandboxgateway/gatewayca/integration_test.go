@@ -26,8 +26,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-// The cluster has no DaemonSet, pod GC or node lifecycle controller, so the
-// hand-made gateway pods on node objects without kubelets stay as created.
+// Without the DaemonSet, pod GC and node lifecycle controllers, hand-made pods on kubelet-less nodes stay put.
 func startCluster(t *testing.T, ctx context.Context) *rest.Config {
 	t.Helper()
 	c, err := k3s.Run(ctx, "docker.io/rancher/k3s:v1.31.4-k3s1",

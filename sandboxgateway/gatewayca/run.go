@@ -21,9 +21,7 @@ type Config struct {
 	MinInterval     time.Duration
 }
 
-// Run ensures the root, publishes the trust ConfigMap and serves the signing
-// endpoint until ctx ends. It retries every retry while the root or the
-// ConfigMap cannot be written, for example before the chart grants the RBAC.
+// Run sets up the root and trust ConfigMap, retrying every retry until RBAC allows it, then serves until ctx ends.
 func Run(ctx context.Context, client kubernetes.Interface, cfg Config, retry time.Duration) error {
 	var root Root
 	for {
