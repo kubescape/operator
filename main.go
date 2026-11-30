@@ -243,7 +243,7 @@ func main() {
 	}
 
 	if operatorConfig.SandboxGatewayEnabled() {
-		go runSandboxGatewayCA(ctx, k8sApi.KubernetesClient, operatorConfig)
+		go runSandboxGatewayCA(ctx, k8sApi.KubernetesClient, operatorConfig, stop)
 	}
 
 	if operatorConfig.AdmissionControllerEnabled() {
@@ -284,7 +284,7 @@ func main() {
 				serverCancel()
 			}()
 			err := admissionController.Run(serverContext)
-			handleAdmissionExit(serverContext, err, stop)
+			handleServerExit(serverContext, "admission server", err, stop)
 		}()
 
 		dWatcher.Start(ctx)
@@ -316,8 +316,8 @@ func initHttpHandlers(config config.IConfig) {
 	mainhandler.VulnScanHttpClient = utils.InitHttpClient(config.KubevulnURL())
 }
 
-// runSandboxGatewayCA serves node intermediates to the sandbox gateway; a failure there leaves the rest of the operator running.
-func runSandboxGatewayCA(ctx context.Context, client kubernetes.Interface, operatorConfig *config.OperatorConfig) {
+// runSandboxGatewayCA serves node intermediates to the sandbox gateway; a listener failure stops the operator, like the admission server.
+func runSandboxGatewayCA(ctx context.Context, client kubernetes.Interface, operatorConfig *config.OperatorConfig, stop func()) {
 	gw := operatorConfig.SandboxGatewayConfig()
 	ns := operatorConfig.Namespace()
 	cfg := gatewayca.Config{
@@ -332,17 +332,15 @@ func runSandboxGatewayCA(ctx context.Context, client kubernetes.Interface, opera
 		RootTTL:         gw.RootTTL,
 		MinInterval:     30 * time.Second,
 	}
-	if err := gatewayca.Run(ctx, client, cfg, time.Minute); err != nil {
-		logger.L().Ctx(ctx).Error("sandbox gateway CA stopped", helpers.Error(err))
-	}
+	handleServerExit(ctx, "sandbox gateway CA", gatewayca.Run(ctx, client, cfg, time.Minute), stop)
 }
 
 // Runtime server failure cancels main so deferred provider flushing can run.
 // Cancellation and normal HTTP close are expected shutdown outcomes.
-func handleAdmissionExit(ctx context.Context, err error, stop func()) {
+func handleServerExit(ctx context.Context, server string, err error, stop func()) {
 	if ctx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
 		return
 	}
-	logger.L().Ctx(ctx).Error("admission server stopped", helpers.Error(err))
+	logger.L().Ctx(ctx).Error(server+" stopped", helpers.Error(err))
 	stop()
 }

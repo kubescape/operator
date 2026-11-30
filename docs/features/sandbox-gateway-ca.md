@@ -112,7 +112,10 @@ RBAC the operator needs: `get`, `update` on the Secret `sandbox-gateway-root-ca`
 and `create` on Secrets; `get`, `update` on the ConfigMap `sandbox-gateway-trust`
 and `create` on ConfigMaps; `get` on pods and daemonsets in its namespace;
 `create` on `tokenreviews`. Without them the operator logs the error and retries
-every minute; the rest of the operator keeps running.
+every minute; the rest of the operator keeps running. If the signing listener
+itself fails (for example, the port is taken), the operator stops, as it does
+when the admission server fails, so the pod restarts instead of running with no
+issuer.
 
 ## Tests
 
