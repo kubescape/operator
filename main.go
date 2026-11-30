@@ -8,6 +8,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -33,12 +34,14 @@ import (
 	"github.com/kubescape/operator/nodeagentautoscaler"
 	"github.com/kubescape/operator/objectcache"
 	"github.com/kubescape/operator/restapihandler"
+	"github.com/kubescape/operator/sandboxgateway/gatewayca"
 	"github.com/kubescape/operator/servicehandler"
 	"github.com/kubescape/operator/telemetry"
 	"github.com/kubescape/operator/utils"
 	"github.com/kubescape/operator/watcher"
 	kssc "github.com/kubescape/storage/pkg/generated/clientset/versioned"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 )
 
@@ -239,6 +242,10 @@ func main() {
 		go autoscaler.Start(ctx)
 	}
 
+	if operatorConfig.SandboxGatewayEnabled() {
+		go runSandboxGatewayCA(ctx, k8sApi.KubernetesClient, operatorConfig)
+	}
+
 	if operatorConfig.AdmissionControllerEnabled() {
 		serverContext, serverCancel := context.WithCancel(ctx)
 
@@ -307,6 +314,27 @@ func displayBuildTag() {
 func initHttpHandlers(config config.IConfig) {
 	mainhandler.KubescapeHttpClient = utils.InitHttpClient(config.KubescapeURL())
 	mainhandler.VulnScanHttpClient = utils.InitHttpClient(config.KubevulnURL())
+}
+
+// runSandboxGatewayCA serves node intermediates to the sandbox gateway; a failure there leaves the rest of the operator running.
+func runSandboxGatewayCA(ctx context.Context, client kubernetes.Interface, operatorConfig *config.OperatorConfig) {
+	gw := operatorConfig.SandboxGatewayConfig()
+	ns := operatorConfig.Namespace()
+	cfg := gatewayca.Config{
+		Namespace: ns,
+		Gateway:   gatewayca.GatewayIdentity{Namespace: ns, ServiceAccount: gw.ServiceAccount, DaemonSet: gw.DaemonSet},
+		Addr:      ":" + strconv.Itoa(gw.IssuerPort),
+		ServiceNames: []string{
+			gw.ServiceName + "." + ns + ".svc",
+			gw.ServiceName + "." + ns + ".svc.cluster.local",
+		},
+		IntermediateTTL: gw.IntermediateTTL,
+		RootTTL:         gw.RootTTL,
+		MinInterval:     30 * time.Second,
+	}
+	if err := gatewayca.Run(ctx, client, cfg, time.Minute); err != nil {
+		logger.L().Ctx(ctx).Error("sandbox gateway CA stopped", helpers.Error(err))
+	}
 }
 
 // Runtime server failure cancels main so deferred provider flushing can run.

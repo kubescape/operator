@@ -193,6 +193,14 @@ func TestLoadConfig(t *testing.T) {
 						},
 					},
 				},
+				SandboxGateway: SandboxGatewayConfig{
+					IssuerPort:      8446,
+					ServiceAccount:  "sandbox-gateway",
+					DaemonSet:       "sandbox-gateway",
+					ServiceName:     "operator",
+					IntermediateTTL: 24 * time.Hour,
+					RootTTL:         365 * 24 * time.Hour,
+				},
 			},
 		},
 	}
@@ -656,6 +664,30 @@ func TestSBOMExportEnabled(t *testing.T) {
 			assert.Equal(t, tt.want, cfg.SBOMExportEnabled())
 		})
 	}
+}
+
+// TestSandboxGatewayEnabled checks that only "enable" turns the gateway CA on.
+func TestSandboxGatewayEnabled(t *testing.T) {
+	for value, want := range map[string]bool{"enable": true, "disable": false, "": false} {
+		cfg, err := NewOperatorConfig(CapabilitiesConfig{Capabilities: Capabilities{SandboxGateway: value}},
+			armometadata.ClusterConfig{}, &utils.Credentials{}, Config{})
+		require.NoError(t, err)
+		assert.Equal(t, want, cfg.SandboxGatewayEnabled(), value)
+	}
+}
+
+func TestLoadConfigSandboxGatewayOverride(t *testing.T) {
+	viper.Reset()
+	defer viper.Reset()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"),
+		[]byte(`{"sandboxGateway":{"issuerPort":9000,"daemonSet":"gw","intermediateTTL":"2h"}}`), 0600))
+	cfg, err := LoadConfig(dir)
+	require.NoError(t, err)
+	assert.Equal(t, 9000, cfg.SandboxGateway.IssuerPort)
+	assert.Equal(t, "gw", cfg.SandboxGateway.DaemonSet)
+	assert.Equal(t, "sandbox-gateway", cfg.SandboxGateway.ServiceAccount)
+	assert.Equal(t, 2*time.Hour, cfg.SandboxGateway.IntermediateTTL)
 }
 
 func TestLoadConfigSBOMExportDefaults(t *testing.T) {
