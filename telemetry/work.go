@@ -10,7 +10,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	otellog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
@@ -126,7 +125,7 @@ func (r *Recorder) beginAt(ctx context.Context, command string, start time.Time)
 			record.SetSeverity(otellog.SeverityError)
 			record.SetBody(attribute.StringValue("operator work failed"))
 			record.AddAttributes(attribute.String("kind", kind), attribute.String("outcome", outcome))
-			global.GetLoggerProvider().Logger(Scope).Emit(ctx, record)
+			otel.GetLoggerProvider().Logger(Scope).Emit(ctx, record)
 		}
 	}
 }

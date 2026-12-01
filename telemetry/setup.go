@@ -14,7 +14,6 @@ import (
 	v3 "github.com/kubescape/backend/pkg/servicediscovery/v3"
 	"github.com/kubescape/go-logger/otelsetup"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
@@ -150,9 +149,9 @@ func Init(ctx context.Context, cfg otelsetup.ProviderConfig, enabled bool) (func
 	if os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") == "" && os.Getenv(endpointEnv) == "" {
 		// Shared setup leaves the initial delegating provider untouched when
 		// logs are unconfigured. Wrapping it would make it delegate to itself.
-		global.SetLoggerProvider(lognoop.NewLoggerProvider())
+		otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 	} else {
-		global.SetLoggerProvider(safeLogs{LoggerProvider: global.GetLoggerProvider()})
+		otel.SetLoggerProvider(safeLogs{LoggerProvider: otel.GetLoggerProvider()})
 	}
 	return shutdown, nil
 }
@@ -169,7 +168,7 @@ func (p safeTraces) Tracer(name string, opts ...trace.TracerOption) trace.Tracer
 func resetProviders() {
 	otel.SetTracerProvider(noop.NewTracerProvider())
 	otel.SetMeterProvider(metricnoop.NewMeterProvider())
-	global.SetLoggerProvider(lognoop.NewLoggerProvider())
+	otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 }
 

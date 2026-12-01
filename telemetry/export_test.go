@@ -12,7 +12,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	logpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -120,7 +119,7 @@ func TestNormalAndBurstExports(t *testing.T) {
 			r := otellog.Record{}
 			r.SetSeverity(otellog.SeverityError)
 			r.SetBody(attribute.StringValue("credential secret"))
-			global.GetLoggerProvider().Logger("slog").Emit(ctx, r)
+			otel.GetLoggerProvider().Logger("slog").Emit(ctx, r)
 			_, span := otel.Tracer("").Start(ctx, "attacker span")
 			span.End()
 			if err := shutdown(ctx); err != nil {
