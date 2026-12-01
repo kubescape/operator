@@ -401,10 +401,6 @@ replace github.com/inspektor-gadget/inspektor-gadget => github.com/kubescape/ins
 
 // Carried over from the inspektor-gadget fork go.mod (replaces do not
 // propagate to dependents); keep in sync with node-agent's go.mod.
-replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3
-
-replace go.opentelemetry.io/ebpf-profiler => github.com/inspektor-gadget/opentelemetry-ebpf-profiler v0.0.202611-0.20260715114040-ef6cf29492c8
-
 replace github.com/cilium/ebpf => github.com/matthyx/ebpf v0.0.0-20261031204108-354976c37b37
 
 replace github.com/project-copacetic/copacetic => github.com/anubhav06/copacetic v0.0.0-20230821175613-0a7915a62e10
