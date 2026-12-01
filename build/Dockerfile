@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM golang:1.26-trixie AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-trixie AS builder
 
 WORKDIR /work
 ARG TARGETOS TARGETARCH
