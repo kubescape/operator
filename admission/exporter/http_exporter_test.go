@@ -3,11 +3,13 @@ package exporters
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -250,12 +252,24 @@ func TestHTTPExporter_ConnectionReuseOnConsecutiveFailures(t *testing.T) {
 	logger.L().SetWriter(logFile)
 	defer logger.L().SetWriter(os.Stderr)
 
+	largeErrorBody := strings.Repeat("x", 8192)
 	requestCount := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var mu sync.Mutex
+	newConns := 0
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"bad_request"}`))
+		_, _ = w.Write([]byte(largeErrorBody))
 	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			mu.Lock()
+			newConns++
+			mu.Unlock()
+		}
+	}
+	srv.Start()
 	defer srv.Close()
 
 	exporter, err := InitHTTPExporter(HTTPExporterConfig{URL: srv.URL, Method: "POST"}, "test-cluster", nil, "test-cluster-uid")
@@ -269,6 +283,9 @@ func TestHTTPExporter_ConnectionReuseOnConsecutiveFailures(t *testing.T) {
 	}
 
 	assert.Equal(t, 3, requestCount)
+	mu.Lock()
+	assert.Equal(t, 1, newConns, "expected all 3 requests to reuse a single TCP connection")
+	mu.Unlock()
 }
 
 func TestHTTPExporterConfig_Validate_DefaultContentType(t *testing.T) {
