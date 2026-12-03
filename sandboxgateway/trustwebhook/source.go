@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -125,8 +127,14 @@ func NewClusterSource(client kubernetes.Interface, dyn dynamic.Interface, bundle
 		cluster bool
 	}{{SandboxPolicyResource, false}, {ClusterSandboxPolicyResource, true}} {
 		inf := dynFactory.ForResource(r.gvr).Informer()
-		_, _ = inf.AddEventHandler(s.policyHandler(r.gvr.Resource, r.cluster))
-		s.synced = append(s.synced, inf.HasSynced)
+		// The handler's own sync, not the informer's: Select reads what the handler stored.
+		reg, err := inf.AddEventHandler(s.policyHandler(r.gvr.Resource, r.cluster))
+		if err != nil {
+			logger.L().Error("sandbox trust webhook: policy handler not registered", helpers.String("resource", r.gvr.Resource), helpers.Error(err))
+			s.synced = append(s.synced, func() bool { return false })
+			continue
+		}
+		s.synced = append(s.synced, reg.HasSynced)
 	}
 	s.start = func(ctx context.Context) {
 		nsFactory.Start(ctx.Done())

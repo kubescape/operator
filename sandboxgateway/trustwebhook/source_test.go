@@ -2,6 +2,7 @@ package trustwebhook
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -97,4 +98,32 @@ func TestClusterSourceBundle(t *testing.T) {
 	_, found, err = s.Bundle(context.Background(), "other")
 	require.NoError(t, err)
 	assert.False(t, found)
+}
+
+// Synced waits for the policy handler, not only the informer, so the first Select after it sees every policy.
+func TestClusterSourceSyncedWaitsForThePolicyHandler(t *testing.T) {
+	t.Parallel()
+	http := map[string]any{"decrypt": map[string]any{}}
+	const n = 2000
+	var objs []runtime.Object
+	for i := range n {
+		objs = append(objs, policy("SandboxPolicy", "team", fmt.Sprintf("p%d", i),
+			map[string]any{"selector": map[string]any{"podSelector": labelSel("app", "agent")}, "containers": []any{"*"}, "mode": "audit", "http": http}))
+	}
+	client := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team"}})
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		SandboxPolicyResource: "SandboxPolicyList", ClusterSandboxPolicyResource: "ClusterSandboxPolicyList",
+	}, objs...)
+	s := NewClusterSource(client, dyn, "sandbox-gateway-trust", "ca.crt", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.Start(ctx)
+	deadline := time.Now().Add(10 * time.Second)
+	for !s.Synced() {
+		require.True(t, time.Now().Before(deadline), "never synced")
+	}
+	s.mu.RLock()
+	got := len(s.policies)
+	s.mu.RUnlock()
+	assert.Equal(t, n, got)
 }
