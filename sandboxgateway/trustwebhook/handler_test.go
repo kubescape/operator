@@ -88,6 +88,23 @@ func TestHandlerPatchesSelectedPod(t *testing.T) {
 	assert.Equal(t, fingerprint, got.Annotations[PreparedAnnotation])
 }
 
+// The report label reaches the pod, with and without labels of its own, so the fallback reporter sees it.
+func TestHandlerPatchesTheReportLabel(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular(), bundle: bundle, found: true})
+	for name, podLabels := range map[string]map[string]string{"no labels": nil, "own labels": {"app": "agent"}} {
+		pod := testPod(corev1.Container{Name: "app", Image: "agent:1", Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/etc/own.pem"}}})
+		pod.Labels = podLabels
+		got := applyPatch(t, pod, review(t, h, "Pod", admissionv1.Create, pod).Patch)
+		assert.Equal(t, Prepare(pod, allRegular(), bundle, nil, testSettings).Pod, got, name)
+		assert.Equal(t, "true", got.Labels[ReportLabel], name)
+		if podLabels != nil {
+			assert.Equal(t, "agent", got.Labels["app"], name)
+		}
+	}
+}
+
 func TestHandlerPatchesExistingFields(t *testing.T) {
 	t.Parallel()
 	bundle, _ := bundleFor(t)

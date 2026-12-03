@@ -158,6 +158,7 @@ func jsonPatch(before, after *corev1.Pod) ([]byte, error) {
 		}
 		ops = append(ops, patchOp{Op: op, Path: path, Value: updated})
 	}
+	field("/metadata/labels", before.Labels == nil, before.Labels, after.Labels)
 	field("/metadata/annotations", before.Annotations == nil, before.Annotations, after.Annotations)
 	field("/spec/volumes", before.Spec.Volumes == nil, before.Spec.Volumes, after.Spec.Volumes)
 	field("/spec/initContainers", before.Spec.InitContainers == nil, before.Spec.InitContainers, after.Spec.InitContainers)
