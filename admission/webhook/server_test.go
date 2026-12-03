@@ -216,7 +216,7 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to get the extra route: %v", err)
 	}
-	defer extraResp.Body.Close()
+	defer func() { _ = extraResp.Body.Close() }()
 	extraBody, _ := io.ReadAll(extraResp.Body)
 	assert.Equal(t, "extra", string(extraBody), "extra routes are served beside /validate")
 
