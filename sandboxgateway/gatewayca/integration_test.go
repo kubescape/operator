@@ -177,7 +177,8 @@ func TestIntegrationIntermediatesAndRootSecret(t *testing.T) {
 	})
 
 	auth := NewAuthenticator(operator, GatewayIdentity{Namespace: ns, ServiceAccount: "sandbox-gateway", DaemonSet: "sandbox-gateway"})
-	h := NewHandler(auth, NewIssuer(24*time.Hour, nil), store, PodsCarry(operator), 0)
+	// Every request here comes from one address.
+	h := NewHandler(auth, NewIssuer(24*time.Hour, nil), store, PodsCarry(operator), 0).LimitSources(SourceLimit{PerSecond: 1000, Burst: 1000})
 	issue := func(tok, node string) (int, *x509.Certificate) {
 		csr, _ := newCSR(t, nil)
 		w := post(t, h, tok, map[string]string{"csr": string(csr), "node": node})

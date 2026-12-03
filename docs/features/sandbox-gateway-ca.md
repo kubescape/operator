@@ -60,7 +60,9 @@ change is logged with the fingerprints involved.
   do not hold a node back. When the window ends the next root signs
   everywhere, and the old root stays in the bundle as `previous.crt` until it
   expires. Pods that did not restart by then fail to verify the gateway's
-  certificates.
+  certificates. node-agent refuses to bind a pod whose prepared annotation
+  lacks the root that signed its node's intermediate, which covers pending
+  pods the webhook admitted before a rotation.
 - **On request.** `kubectl annotate secret sandbox-gateway-root-ca
   sandbox.kubescape.io/rotate-root=planned` starts a planned rotation now. The
   operator removes the annotation once it acts on it.
@@ -115,7 +117,7 @@ Content-Type: application/json
 | 400 | the body is not JSON; not a CSR, bad signature, or a key other than ECDSA P-256 or P-384 |
 | 401 | no bearer token, or the TokenReview does not authenticate it for the audience (expired, revoked, another audience) |
 | 403 | the token is not bound to a running pod of the gateway DaemonSet, or `node` is not that pod's node |
-| 429 | this node got an intermediate less than 30 seconds ago, or the endpoint is over its global limit (5 requests a second, burst 20, 16 in flight), checked before any TokenReview; `Retry-After` is set |
+| 429 | this node got an intermediate less than 30 seconds ago; the request's source address is over its own limit (`issuerSourceRate`, `issuerSourceBurst`); or the endpoint is over its global limit (5 requests a second, burst 20, 16 in flight). The source limit is checked first, then the global one, both before any TokenReview; `Retry-After` is set |
 | 503 | the CA is not ready, the API server could not be asked, or the root has expired |
 
 Who gets one:
@@ -142,8 +144,15 @@ impersonate the issuer. The node controller renews at half its life. Every
 issue is logged with the node, pod, serial and root, and the previous one this
 replica issued for the node.
 
-The record of each node's last intermediate and the 30-second limit are in
-memory and per replica. Nothing is revoked: an older intermediate stays valid
+The source limit keys on the connection's peer address, never a forwarded
+header, so one source flooding the endpoint uses up only its own bucket and
+leaves the global budget to the others. At most `issuerMaxSources` addresses
+are tracked; past that the least recently seen one is forgotten, and comes
+back with a full bucket. It slows a flood from a few addresses; it does not
+stop one from many, which is what the NetworkPolicy below is for.
+
+The record of each node's last intermediate, the 30-second limit and the
+rate limits are in memory and per replica. Nothing is revoked: an older intermediate stays valid
 until it expires.
 
 What this does not bound: an intermediate has no name constraints beyond the
@@ -172,6 +181,9 @@ hours and whenever the signing root changes. The node controller trusts
 | `rootTTL` | `8760h` |
 | `rootRotateBefore` | `2880h` |
 | `rootOverlap` | `2160h` |
+| `issuerSourceRate` | `1` (requests a second from one source address) |
+| `issuerSourceBurst` | `5` |
+| `issuerMaxSources` | `4096` |
 
 RBAC the operator needs:
 
@@ -187,6 +199,17 @@ the operator keeps running. If the signing listener itself fails (for example,
 the port is taken), the operator stops, as it does when the admission server
 fails, so the pod restarts instead of running with no issuer.
 
+## What the chart needs
+
+- The chart must ship a NetworkPolicy on the operator pods that admits to
+  `issuerPort` only the gateway DaemonSet's pods. The endpoint takes
+  unauthenticated requests, and each one that passes the rate limits costs a
+  TokenReview, so without the policy any pod in the cluster can spend the
+  budget the gateway pods share. Kubernetes leaves the policy for host-network
+  sources to the CNI; if the gateway pods use the host network, admit the
+  node addresses instead.
+- The Service `serviceName` with `issuerPort`, and the RBAC listed above.
+
 ## Tests
 
 `go test ./sandboxgateway/gatewayca/` covers the certificate profile, the
@@ -194,7 +217,8 @@ per-node chain (`TestPerNodeIntermediate`), each TokenReview refusal (expired,
 wrong audience, wrong service account, unbound, wrong pod, wrong node) against
 a fake API server, the root chosen per node during a rotation, the schedule
 over five years (`TestPlanOverYears`), the emergency path and the Secret round
-trip. `go test -tags=integration ./sandboxgateway/gatewayca/` runs k3s: real
+trip, and the per-source limit (`TestHandlerLimitsEachSource`).
+`go test -tags=integration ./sandboxgateway/gatewayca/` runs k3s: real
 TokenReviews of pod-bound tokens, node-b's token never yields node-a's
 intermediate, the gateway's service account cannot read the root Secret, and a
 planned rotation keeps a node with an old-root pod on the current root while a

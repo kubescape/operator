@@ -177,8 +177,12 @@ type SandboxGatewayConfig struct {
 	// RootRotateBefore starts a planned rotation this long before the root expires.
 	RootRotateBefore time.Duration `mapstructure:"rootRotateBefore"`
 	// RootOverlap is how long the next root is trusted before it signs.
-	RootOverlap  time.Duration             `mapstructure:"rootOverlap"`
-	TrustWebhook SandboxTrustWebhookConfig `mapstructure:"trustWebhook"`
+	RootOverlap time.Duration `mapstructure:"rootOverlap"`
+	// IssuerSourceRate and IssuerSourceBurst bound the signing requests of one source address; IssuerMaxSources caps the addresses tracked.
+	IssuerSourceRate  float64                   `mapstructure:"issuerSourceRate"`
+	IssuerSourceBurst int                       `mapstructure:"issuerSourceBurst"`
+	IssuerMaxSources  int                       `mapstructure:"issuerMaxSources"`
+	TrustWebhook      SandboxTrustWebhookConfig `mapstructure:"trustWebhook"`
 }
 
 // SandboxTrustWebhookConfig configures the webhook that prepares sandboxed pods
@@ -558,6 +562,9 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sandboxGateway.rootTTL", 365*24*time.Hour)
 	viper.SetDefault("sandboxGateway.rootRotateBefore", 120*24*time.Hour)
 	viper.SetDefault("sandboxGateway.rootOverlap", 90*24*time.Hour)
+	viper.SetDefault("sandboxGateway.issuerSourceRate", 1.0)
+	viper.SetDefault("sandboxGateway.issuerSourceBurst", 5)
+	viper.SetDefault("sandboxGateway.issuerMaxSources", 4096)
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleConfigMap", "sandbox-gateway-trust")
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleKey", "ca.crt")
 	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")

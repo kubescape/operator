@@ -202,6 +202,7 @@ func TestLoadConfig(t *testing.T) {
 					RootTTL:          365 * 24 * time.Hour,
 					RootRotateBefore: 120 * 24 * time.Hour,
 					RootOverlap:      90 * 24 * time.Hour,
+					IssuerSourceRate: 1, IssuerSourceBurst: 5, IssuerMaxSources: 4096,
 					TrustWebhook: SandboxTrustWebhookConfig{
 						BundleConfigMap: "sandbox-gateway-trust",
 						BundleKey:       "ca.crt",
@@ -740,7 +741,7 @@ func TestLoadConfigSandboxGatewayOverride(t *testing.T) {
 	defer viper.Reset()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"),
-		[]byte(`{"sandboxGateway":{"issuerPort":9000,"daemonSet":"gw","intermediateTTL":"2h","rootOverlap":"720h"}}`), 0600))
+		[]byte(`{"sandboxGateway":{"issuerPort":9000,"daemonSet":"gw","intermediateTTL":"2h","rootOverlap":"720h","issuerSourceRate":0.5,"issuerSourceBurst":2}}`), 0600))
 	cfg, err := LoadConfig(dir)
 	require.NoError(t, err)
 	assert.Equal(t, 9000, cfg.SandboxGateway.IssuerPort)
@@ -749,6 +750,9 @@ func TestLoadConfigSandboxGatewayOverride(t *testing.T) {
 	assert.Equal(t, 2*time.Hour, cfg.SandboxGateway.IntermediateTTL)
 	assert.Equal(t, 720*time.Hour, cfg.SandboxGateway.RootOverlap)
 	assert.Equal(t, 120*24*time.Hour, cfg.SandboxGateway.RootRotateBefore)
+	assert.Equal(t, 0.5, cfg.SandboxGateway.IssuerSourceRate)
+	assert.Equal(t, 2, cfg.SandboxGateway.IssuerSourceBurst)
+	assert.Equal(t, 4096, cfg.SandboxGateway.IssuerMaxSources)
 }
 
 func TestLoadConfigSandboxTrustWebhook(t *testing.T) {

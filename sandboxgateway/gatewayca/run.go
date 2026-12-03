@@ -19,6 +19,7 @@ type Config struct {
 	IntermediateTTL time.Duration
 	Policy          Policy
 	MinInterval     time.Duration
+	SourceLimit     SourceLimit
 	Refresh         time.Duration // how often the root Secret is re-read and the schedule applied
 }
 
@@ -54,7 +55,7 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 		}
 	}()
 	issuer := NewIssuer(cfg.IntermediateTTL, nil)
-	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval)
+	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval).LimitSources(cfg.SourceLimit)
 	return Serve(ctx, cfg.Addr, h, cfg.ServiceNames)
 }
 

@@ -29,7 +29,7 @@ const IntermediatesPath = "/v1/sandbox-gateway/intermediates"
 const (
 	maxRequestBody = 16 << 10
 	maxHeaderBytes = 16 << 10
-	// Global limits checked before any TokenReview is sent.
+	// Global limits checked before any TokenReview is sent, after the per-source one.
 	requestsPerSecond = 5
 	requestBurst      = 20
 	maxInFlight       = 16
@@ -65,6 +65,7 @@ type Handler struct {
 	minInterval time.Duration
 	now         func() time.Time
 
+	sources  *sourceLimiter
 	limiter  *rate.Limiter
 	inFlight chan struct{}
 
@@ -76,8 +77,14 @@ type Handler struct {
 func NewHandler(auth *Authenticator, issuer *Issuer, store *Store, ready NodeReadiness, minInterval time.Duration) *Handler {
 	return &Handler{
 		auth: auth, issuer: issuer, store: store, ready: ready, minInterval: minInterval, now: issuer.now, live: map[string]issuance{},
-		limiter: rate.NewLimiter(requestsPerSecond, requestBurst), inFlight: make(chan struct{}, maxInFlight),
+		sources: newSourceLimiter(DefaultSourceLimit), limiter: rate.NewLimiter(requestsPerSecond, requestBurst), inFlight: make(chan struct{}, maxInFlight),
 	}
+}
+
+// LimitSources replaces the per-source limit; call it before serving.
+func (h *Handler) LimitSources(l SourceLimit) *Handler {
+	h.sources = newSourceLimiter(l)
+	return h
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -88,6 +95,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// One source flooding must not use up the global budget the gateway pods share.
+	if !h.sources.allow(r.RemoteAddr) {
+		tooBusy(w)
 		return
 	}
 	select {

@@ -173,7 +173,9 @@ func newHandler(client *fake.Clientset, root Root, ready NodeReadiness, now func
 func newRotatingHandler(client *fake.Clientset, st State, ready NodeReadiness, now func() time.Time) *Handler {
 	store := NewStore(now)
 	store.Set(st)
-	return NewHandler(NewAuthenticator(client, gateway), NewIssuer(24*time.Hour, now), store, ready, time.Minute)
+	// Every test request comes from one address; the per-source limit has its own test.
+	return NewHandler(NewAuthenticator(client, gateway), NewIssuer(24*time.Hour, now), store, ready, time.Minute).
+		LimitSources(SourceLimit{PerSecond: 1000, Burst: 1000})
 }
 
 func post(t *testing.T, h http.Handler, token string, body any) *httptest.ResponseRecorder {
@@ -282,6 +284,48 @@ func TestHandlerRateLimitsBeforeAuthentication(t *testing.T) {
 	w := post(t, h, "bogus", map[string]string{})
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 	assert.Equal(t, 3, tokenReviews(client), "the limited request must not reach the API server")
+}
+
+func postFrom(t *testing.T, h http.Handler, source string) int {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, IntermediatesPath, bytes.NewReader([]byte("{}")))
+	r.RemoteAddr = source
+	r.Header.Set("Authorization", "Bearer bogus")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Code
+}
+
+// One source flooding is stopped by its own bucket, before the global one and any TokenReview, and leaves other sources their budget.
+func TestHandlerLimitsEachSource(t *testing.T) {
+	client := fakeCluster(nil)
+	h := newHandler(client, newTestRoot(t, time.Hour), nil, nil).LimitSources(SourceLimit{PerSecond: 0.001, Burst: 2, MaxSources: 8})
+	h.limiter = rate.NewLimiter(rate.Every(time.Hour), requestBurst)
+	for range 2 {
+		assert.Equal(t, http.StatusUnauthorized, postFrom(t, h, "10.0.0.1:4000"))
+	}
+	for range 50 {
+		assert.Equal(t, http.StatusTooManyRequests, postFrom(t, h, "10.0.0.1:4001"), "another port of the same address shares its bucket")
+	}
+	assert.Equal(t, 2, tokenReviews(client))
+	assert.Equal(t, http.StatusUnauthorized, postFrom(t, h, "10.0.0.2:4000"), "the flood left the other source its budget")
+	assert.Equal(t, http.StatusUnauthorized, postFrom(t, h, "[fd00::2]:4000"))
+	assert.Equal(t, requestBurst-4, int(h.limiter.Tokens()), "the flood's refused requests took nothing from the global budget")
+}
+
+// The source buckets are capped; the least recently seen source is forgotten first.
+func TestSourceLimiterIsBounded(t *testing.T) {
+	s := newSourceLimiter(SourceLimit{PerSecond: 0.001, Burst: 1, MaxSources: 2})
+	assert.True(t, s.allow("10.0.0.1:1"))
+	assert.False(t, s.allow("10.0.0.1:2"))
+	assert.True(t, s.allow("10.0.0.2:1"))
+	assert.True(t, s.allow("10.0.0.3:1"))
+	assert.Equal(t, 2, s.buckets.Len())
+	assert.True(t, s.allow("10.0.0.1:3"), "the oldest source was forgotten")
+
+	d := newSourceLimiter(SourceLimit{})
+	assert.Equal(t, rate.Limit(DefaultSourceLimit.PerSecond), d.limit)
+	assert.Equal(t, DefaultSourceLimit.Burst, d.burst)
 }
 
 // With every in-flight slot taken, a new request gets 429 before any TokenReview.
