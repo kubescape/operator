@@ -11,6 +11,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/operator/sandboxgateway/trustbundle"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -39,11 +40,18 @@ type Source interface {
 type Handler struct {
 	settings Settings
 	source   Source
+	required func() ([]string, bool)
 }
 
 // NewHandler returns the webhook handler.
 func NewHandler(settings Settings, source Source) *Handler {
 	return &Handler{settings: settings, source: source}
+}
+
+// RequireRoots makes the handler prepare a pod only when its namespace's bundle holds every root required returns.
+func (h *Handler) RequireRoots(required func() (fingerprints []string, ready bool)) *Handler {
+	h.required = required
+	return h
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -129,7 +137,35 @@ func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod
 	if !found {
 		return Result{}, fmt.Errorf("no ConfigMap %s with key %s in namespace %s", h.settings.BundleConfigMap, h.settings.BundleKey, namespace)
 	}
+	if err := h.checkRoots(bundle); err != nil {
+		return Result{}, fmt.Errorf("ConfigMap %s in namespace %s: %w", h.settings.BundleConfigMap, namespace, err)
+	}
 	return Prepare(pod, sel, bundle, nsAnnotations, h.settings), nil
+}
+
+// checkRoots refuses a bundle that lacks a root the gateway signs with or will sign with.
+func (h *Handler) checkRoots(bundle []byte) error {
+	if h.required == nil {
+		return nil
+	}
+	want, ready := h.required()
+	if !ready {
+		return errors.New("the gateway CA is not ready")
+	}
+	roots, err := trustbundle.ParseRoots(bundle)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, r := range roots {
+		have[trustbundle.Fingerprint(r)] = true
+	}
+	for _, fp := range want {
+		if !have[fp] {
+			return fmt.Errorf("bundle lacks the gateway root %s; it is refreshed within a minute", fp[:16])
+		}
+	}
+	return nil
 }
 
 func podName(pod *corev1.Pod) string {

@@ -8,6 +8,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/kubescape/operator/nodeagentautoscaler"
 	"github.com/kubescape/operator/objectcache"
 	"github.com/kubescape/operator/restapihandler"
+	"github.com/kubescape/operator/sandboxgateway/gatewayca"
 	"github.com/kubescape/operator/sandboxgateway/trustwebhook"
 	"github.com/kubescape/operator/servicehandler"
 	"github.com/kubescape/operator/telemetry"
@@ -40,6 +42,7 @@ import (
 	"github.com/kubescape/operator/watcher"
 	kssc "github.com/kubescape/storage/pkg/generated/clientset/versioned"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 )
 
@@ -240,8 +243,13 @@ func main() {
 		go autoscaler.Start(ctx)
 	}
 
-	if operatorConfig.SandboxGatewayEnabled() && !operatorConfig.AdmissionControllerEnabled() {
-		logger.L().Ctx(ctx).Warning("the sandbox trust webhook is served by the admission server; enable the admissionController capability")
+	var gatewayCA *gatewayca.Store
+	if operatorConfig.SandboxGatewayEnabled() {
+		gatewayCA = gatewayca.NewStore(nil)
+		go runSandboxGatewayCA(ctx, k8sApi.KubernetesClient, operatorConfig, gatewayCA, stop)
+		if !operatorConfig.AdmissionControllerEnabled() {
+			logger.L().Ctx(ctx).Warning("the sandbox trust webhook is served by the admission server; enable the admissionController capability")
+		}
 	}
 
 	if operatorConfig.AdmissionControllerEnabled() {
@@ -276,14 +284,14 @@ func main() {
 		admissionValidator.SetKindAcceptor(celRuleCreator)
 		admissionValidator.Start(serverContext)
 
-		trustRoutes := sandboxTrustRoutes(serverContext, k8sApi, operatorConfig)
+		trustRoutes := sandboxTrustRoutes(serverContext, k8sApi, operatorConfig, gatewayCA)
 		admissionController := webhook.New(addr, "/etc/certs/tls.crt", "/etc/certs/tls.key", runtime.NewScheme(), admissionValidator, ruleBindingCache, trustRoutes...)
 		go func() {
 			defer func() {
 				serverCancel()
 			}()
 			err := admissionController.Run(serverContext)
-			handleAdmissionExit(serverContext, err, stop)
+			handleServerExit(serverContext, "admission server", err, stop)
 		}()
 
 		dWatcher.Start(ctx)
@@ -316,8 +324,8 @@ func initHttpHandlers(config config.IConfig) {
 }
 
 // sandboxTrustRoutes starts the trust webhook's caches and returns its route, or none when the capability is off.
-func sandboxTrustRoutes(ctx context.Context, k8sApi *k8sinterface.KubernetesApi, operatorConfig *config.OperatorConfig) []webhook.Route {
-	if !operatorConfig.SandboxGatewayEnabled() {
+func sandboxTrustRoutes(ctx context.Context, k8sApi *k8sinterface.KubernetesApi, operatorConfig *config.OperatorConfig, ca *gatewayca.Store) []webhook.Route {
+	if !operatorConfig.SandboxGatewayEnabled() || ca == nil {
 		return nil
 	}
 	tw := operatorConfig.SandboxGatewayConfig().TrustWebhook
@@ -328,17 +336,38 @@ func sandboxTrustRoutes(ctx context.Context, k8sApi *k8sinterface.KubernetesApi,
 	settings := trustwebhook.Settings{BundleConfigMap: tw.BundleConfigMap, BundleKey: tw.BundleKey, InitImage: tw.InitImage, NSSInitImage: tw.NSSInitImage, GatewayPort: tw.GatewayPort}
 	source := trustwebhook.NewClusterSource(k8sApi.KubernetesClient, k8sApi.DynamicClient, tw.BundleConfigMap, tw.BundleKey, 10*time.Minute)
 	source.Start(ctx)
+	source.SyncBundles(ctx, ca.Bundle, 30*time.Second)
 	trustwebhook.StartReporter(ctx, k8sApi.KubernetesClient, 10*time.Minute)
 	trustwebhook.LogStartup(settings)
-	return []webhook.Route{{Path: trustwebhook.Path, Handler: trustwebhook.NewHandler(settings, source)}}
+	return []webhook.Route{{Path: trustwebhook.Path, Handler: trustwebhook.NewHandler(settings, source).RequireRoots(ca.RequiredRoots)}}
+}
+
+// runSandboxGatewayCA serves node intermediates to the sandbox gateway; a listener failure stops the operator, like the admission server.
+func runSandboxGatewayCA(ctx context.Context, client kubernetes.Interface, operatorConfig *config.OperatorConfig, store *gatewayca.Store, stop func()) {
+	gw := operatorConfig.SandboxGatewayConfig()
+	ns := operatorConfig.Namespace()
+	cfg := gatewayca.Config{
+		Namespace: ns,
+		Gateway:   gatewayca.GatewayIdentity{Namespace: ns, ServiceAccount: gw.ServiceAccount, DaemonSet: gw.DaemonSet},
+		Addr:      ":" + strconv.Itoa(gw.IssuerPort),
+		ServiceNames: []string{
+			gw.ServiceName + "." + ns + ".svc",
+			gw.ServiceName + "." + ns + ".svc.cluster.local",
+		},
+		IntermediateTTL: gw.IntermediateTTL,
+		Policy:          gatewayca.Policy{RootTTL: gw.RootTTL, RotateBefore: gw.RootRotateBefore, Overlap: gw.RootOverlap},
+		MinInterval:     30 * time.Second,
+		Refresh:         time.Minute,
+	}
+	handleServerExit(ctx, "sandbox gateway CA", gatewayca.Run(ctx, client, cfg, store, time.Minute), stop)
 }
 
 // Runtime server failure cancels main so deferred provider flushing can run.
 // Cancellation and normal HTTP close are expected shutdown outcomes.
-func handleAdmissionExit(ctx context.Context, err error, stop func()) {
+func handleServerExit(ctx context.Context, server string, err error, stop func()) {
 	if ctx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
 		return
 	}
-	logger.L().Ctx(ctx).Error("admission server stopped", helpers.Error(err))
+	logger.L().Ctx(ctx).Error(server+" stopped", helpers.Error(err))
 	stop()
 }

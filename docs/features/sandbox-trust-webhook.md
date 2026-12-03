@@ -37,8 +37,11 @@ and reports them as needing a restart.
 
 The trust bundle is read from a ConfigMap in the pod's own namespace, named by
 `sandboxGateway.trustWebhook.bundleConfigMap` (default `sandbox-gateway-trust`)
-with the PEM bundle under `bundleKey` (default `ca.crt`). The webhook does not
-create that ConfigMap; when it is missing, the pod is left unprepared and its
+with the PEM bundle under `bundleKey` (default `ca.crt`). The operator's
+gateway CA writes it into every namespace an active policy with an `http`
+section covers, every 30 seconds (see `sandbox-gateway-ca.md`). When it is
+missing, or lacks the root the gateway signs with or, during a rotation, the
+next root, or the CA is not ready yet, the pod is left unprepared and its
 creator gets an admission warning.
 
 On a prepared pod the webhook adds:
@@ -171,8 +174,8 @@ cannot write its files at all.
 RBAC the operator needs: get, list and watch on `sandboxpolicies` and
 `clustersandboxpolicies` (`kubescape.io`), on namespaces and on pods, and on
 ConfigMaps restricted to the bundle's name (the operator lists them with a
-`metadata.name` field selector, which RBAC authorizes by name); create on
-events.
+`metadata.name` field selector, which RBAC authorizes by name); update on that
+name and create on ConfigMaps (the bundle sync); create on events.
 
 ## Testing
 

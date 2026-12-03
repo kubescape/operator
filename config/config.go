@@ -165,6 +165,19 @@ type Config struct {
 // SandboxGatewayConfig configures the sandbox gateway, turned on by the
 // sandboxGateway capability.
 type SandboxGatewayConfig struct {
+	// IssuerPort is the HTTPS port node controllers request intermediates on.
+	IssuerPort int `mapstructure:"issuerPort"`
+	// ServiceAccount and DaemonSet name the gateway, in the operator's namespace.
+	ServiceAccount string `mapstructure:"serviceAccount"`
+	DaemonSet      string `mapstructure:"daemonSet"`
+	// ServiceName is the operator Service node controllers reach the issuer through.
+	ServiceName     string        `mapstructure:"serviceName"`
+	IntermediateTTL time.Duration `mapstructure:"intermediateTTL"`
+	RootTTL         time.Duration `mapstructure:"rootTTL"`
+	// RootRotateBefore starts a planned rotation this long before the root expires.
+	RootRotateBefore time.Duration `mapstructure:"rootRotateBefore"`
+	// RootOverlap is how long the next root is trusted before it signs.
+	RootOverlap  time.Duration             `mapstructure:"rootOverlap"`
 	TrustWebhook SandboxTrustWebhookConfig `mapstructure:"trustWebhook"`
 }
 
@@ -537,6 +550,14 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.version", "current")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.create", true)
 
+	viper.SetDefault("sandboxGateway.issuerPort", 8446)
+	viper.SetDefault("sandboxGateway.serviceAccount", "sandbox-gateway")
+	viper.SetDefault("sandboxGateway.daemonSet", "sandbox-gateway")
+	viper.SetDefault("sandboxGateway.serviceName", "operator")
+	viper.SetDefault("sandboxGateway.intermediateTTL", 24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootTTL", 365*24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootRotateBefore", 120*24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootOverlap", 90*24*time.Hour)
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleConfigMap", "sandbox-gateway-trust")
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleKey", "ca.crt")
 	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")

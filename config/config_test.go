@@ -193,11 +193,21 @@ func TestLoadConfig(t *testing.T) {
 						},
 					},
 				},
-				SandboxGateway: SandboxGatewayConfig{TrustWebhook: SandboxTrustWebhookConfig{
-					BundleConfigMap: "sandbox-gateway-trust",
-					BundleKey:       "ca.crt",
-					GatewayPort:     18443,
-				}},
+				SandboxGateway: SandboxGatewayConfig{
+					IssuerPort:       8446,
+					ServiceAccount:   "sandbox-gateway",
+					DaemonSet:        "sandbox-gateway",
+					ServiceName:      "operator",
+					IntermediateTTL:  24 * time.Hour,
+					RootTTL:          365 * 24 * time.Hour,
+					RootRotateBefore: 120 * 24 * time.Hour,
+					RootOverlap:      90 * 24 * time.Hour,
+					TrustWebhook: SandboxTrustWebhookConfig{
+						BundleConfigMap: "sandbox-gateway-trust",
+						BundleKey:       "ca.crt",
+						GatewayPort:     18443,
+					},
+				},
 			},
 		},
 	}
@@ -723,6 +733,22 @@ func TestSandboxGatewayEnabled(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, cfg.SandboxGatewayEnabled(), value)
 	}
+}
+
+func TestLoadConfigSandboxGatewayOverride(t *testing.T) {
+	viper.Reset()
+	defer viper.Reset()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"),
+		[]byte(`{"sandboxGateway":{"issuerPort":9000,"daemonSet":"gw","intermediateTTL":"2h","rootOverlap":"720h"}}`), 0600))
+	cfg, err := LoadConfig(dir)
+	require.NoError(t, err)
+	assert.Equal(t, 9000, cfg.SandboxGateway.IssuerPort)
+	assert.Equal(t, "gw", cfg.SandboxGateway.DaemonSet)
+	assert.Equal(t, "sandbox-gateway", cfg.SandboxGateway.ServiceAccount)
+	assert.Equal(t, 2*time.Hour, cfg.SandboxGateway.IntermediateTTL)
+	assert.Equal(t, 720*time.Hour, cfg.SandboxGateway.RootOverlap)
+	assert.Equal(t, 120*24*time.Hour, cfg.SandboxGateway.RootRotateBefore)
 }
 
 func TestLoadConfigSandboxTrustWebhook(t *testing.T) {

@@ -1,0 +1,83 @@
+package gatewayca
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	"k8s.io/client-go/kubernetes"
+)
+
+// Config configures Run.
+type Config struct {
+	Namespace       string
+	Gateway         GatewayIdentity
+	Addr            string
+	ServiceNames    []string
+	IntermediateTTL time.Duration
+	Policy          Policy
+	MinInterval     time.Duration
+	Refresh         time.Duration // how often the root Secret is re-read and the schedule applied
+}
+
+// Run sets up the roots, retrying every retry until RBAC allows it, then serves and refreshes until ctx ends.
+func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *Store, retry time.Duration) error {
+	for {
+		err := refresh(ctx, client, cfg, store)
+		if err == nil {
+			break
+		}
+		logger.L().Ctx(ctx).Error("sandbox gateway CA not ready, retrying", helpers.Error(err), helpers.String("retry", retry.String()))
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(retry):
+		}
+	}
+	st, _ := store.Get()
+	logger.L().Info("sandbox gateway CA ready", helpers.String("rootFingerprint", Fingerprint(st.Current.Cert)),
+		helpers.String("rootNotAfter", st.Current.Cert.NotAfter.Format(time.RFC3339)), helpers.String("addr", cfg.Addr))
+	go func() {
+		t := time.NewTicker(cfg.Refresh)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := refresh(ctx, client, cfg, store); err != nil {
+					logger.L().Ctx(ctx).Warning("sandbox gateway CA: refresh failed; keeping the last roots", helpers.Error(err))
+				}
+			}
+		}
+	}()
+	issuer := NewIssuer(cfg.IntermediateTTL, nil)
+	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval)
+	return Serve(ctx, cfg.Addr, h, cfg.ServiceNames)
+}
+
+// refresh applies the rotation schedule to the root Secret, publishes the trust ConfigMap and updates store.
+func refresh(ctx context.Context, client kubernetes.Interface, cfg Config, store *Store) error {
+	now := time.Now()
+	st, reasons, err := Reconcile(ctx, client, cfg.Namespace, cfg.Policy, now)
+	if err != nil {
+		return err
+	}
+	for _, r := range reasons {
+		fields := []helpers.IDetails{helpers.String("currentRoot", Fingerprint(st.Current.Cert)), helpers.String("emergency", fmt.Sprint(st.Emergency))}
+		if st.Next != nil {
+			fields = append(fields, helpers.String("nextRoot", Fingerprint(st.Next.Cert)), helpers.String("windowEnds", st.WindowEnds.Format(time.RFC3339)))
+		}
+		logger.L().Info("sandbox gateway CA: "+r, fields...)
+	}
+	if st.Next == nil && rootExpiring(st.Current.Cert, now) {
+		logger.L().Warning("sandbox gateway root CA expires soon", helpers.String("notAfter", st.Current.Cert.NotAfter.Format(time.RFC3339)))
+	}
+	if err := PublishTrust(ctx, client, cfg.Namespace, st, now); err != nil {
+		return fmt.Errorf("publish trust: %w", err)
+	}
+	store.Set(st)
+	return nil
+}
