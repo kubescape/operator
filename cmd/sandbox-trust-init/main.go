@@ -17,7 +17,7 @@ const terminationLog = "/dev/termination-log"
 const usage = `usage:
   sandbox-trust-init build --ca FILE --system FILE --out DIR [--helper FILE] [--expect-roots SHA256,...]
   sandbox-trust-init extend --trust DIR --out DIR
-  sandbox-trust-init nss --home DIR --db DIR --ca FILE`
+  sandbox-trust-init nss --home DIR --db DIR --ca FILE [--readable]`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -52,8 +52,9 @@ func main() {
 		home := fs.String("home", "", "home directory of the browser user")
 		db := fs.String("db", "", "directory mounted over the user's NSS store")
 		ca := fs.String("ca", trustbundle.CAFile, "PEM file with the gateway roots")
+		readable := fs.Bool("readable", false, "leave the store readable by the browser's user, which may differ from this step's")
 		_ = fs.Parse(os.Args[2:])
-		fallback, err := trustinit.NSS(*home, *db, *ca, exec.LookPath)
+		fallback, err := trustinit.NSS(*home, *db, *ca, *readable, exec.LookPath)
 		finish(nonEmpty(fallback), err)
 	default:
 		fmt.Fprintln(os.Stderr, usage)

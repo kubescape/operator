@@ -22,9 +22,9 @@ func isJKS(data []byte) bool {
 	return m == jksMagic || m == jceksMagic
 }
 
-// decodeJKS returns the trusted certificates of a JKS or JCEKS store, and the first
-// certificate of each key entry, which Java also trusts. The integrity hash is not
-// checked: only public certificates are read.
+// decodeJKS returns the trusted certificate entries of a JKS or JCEKS store; key entries
+// are skipped, as Java does not trust them. The integrity hash is not checked: only
+// public certificates are read.
 func decodeJKS(data []byte) ([]*x509.Certificate, error) {
 	r := bytes.NewReader(data)
 	var head struct{ Magic, Version, Count uint32 }
@@ -47,7 +47,7 @@ func decodeJKS(data []byte) ([]*x509.Certificate, error) {
 			return nil, err
 		}
 		switch tag {
-		case 1: // private key and its chain
+		case 1: // private key and its chain: read past it, as Java trusts only certificate entries
 			if _, err := readBlock(r); err != nil {
 				return nil, err
 			}
@@ -56,12 +56,8 @@ func decodeJKS(data []byte) ([]*x509.Certificate, error) {
 				return nil, err
 			}
 			for j := uint32(0); j < n; j++ {
-				cert, err := readCert(r, head.Version)
-				if err != nil {
+				if _, err := readCert(r, head.Version); err != nil {
 					return nil, err
-				}
-				if j == 0 && cert != nil {
-					certs = append(certs, cert)
 				}
 			}
 		case 2: // trusted certificate

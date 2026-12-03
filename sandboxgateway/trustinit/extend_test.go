@@ -1,6 +1,8 @@
 package trustinit
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
+
+// mismatchedStorePass is not the test store's password.
+const mismatchedStorePass = "not-the-store-pass"
 
 // sharedDir is what the build step leaves: the gateway root, the shared bundle and store.
 func sharedDir(t *testing.T) (dir string, gw, public testca.Cert) {
@@ -101,7 +106,7 @@ func TestExtendJavaFallback(t *testing.T) {
 	trust, _, _ := sharedDir(t)
 	cases := map[string]string{
 		"missing store":  "-Djavax.net.ssl.trustStore=/nope.jks",
-		"wrong password": "-Djavax.net.ssl.trustStore=testdata/own-jdk21.p12 -Djavax.net.ssl.trustStorePassword=wrong",
+		"wrong password": "-Djavax.net.ssl.trustStore=testdata/own-jdk21.p12 -Djavax.net.ssl.trustStorePassword=" + mismatchedStorePass,
 		"not a store":    "-Djavax.net.ssl.trustStore=testdata/own-root.pem",
 	}
 	for name, opts := range cases {
@@ -129,4 +134,35 @@ func TestDecodeJKSRejectsTruncated(t *testing.T) {
 	require.NoError(t, err)
 	_, err = decodeJKS(data[:len(data)/2])
 	assert.Error(t, err)
+}
+
+// A key entry's certificate is a leaf Java does not trust; only certificate entries count.
+func TestDecodeJKSSkipsKeyEntries(t *testing.T) {
+	t.Parallel()
+	ca := testca.New(t, "trusted-ca")
+	leaf := testca.Leaf(t, ca, "server-leaf")
+	var b bytes.Buffer
+	put := func(v any) { require.NoError(t, binary.Write(&b, binary.BigEndian, v)) }
+	utf := func(s string) { put(uint16(len(s))); b.WriteString(s) }
+	cert := func(der []byte) { utf("X.509"); put(uint32(len(der))); b.Write(der) }
+	put(uint32(jksMagic))
+	put(uint32(2))
+	put(uint32(2))
+	put(uint32(1)) // private key entry
+	utf("server")
+	put(uint64(0))
+	put(uint32(4))
+	b.WriteString("key!")
+	put(uint32(1))
+	cert(leaf.Cert.Raw)
+	put(uint32(2)) // trusted certificate entry
+	utf("ca")
+	put(uint64(0))
+	cert(ca.Cert.Raw)
+	b.Write(make([]byte, 20))
+
+	certs, err := decodeJKS(b.Bytes())
+	require.NoError(t, err)
+	require.Len(t, certs, 1)
+	assert.Equal(t, "trusted-ca", certs[0].Subject.CommonName)
 }
