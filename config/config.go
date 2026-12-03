@@ -165,7 +165,26 @@ type Config struct {
 // SandboxGatewayConfig configures the sandbox gateway, turned on by the
 // sandboxGateway capability.
 type SandboxGatewayConfig struct {
-	TrustWebhook SandboxTrustWebhookConfig `mapstructure:"trustWebhook"`
+	// IssuerPort is the HTTPS port node controllers request intermediates on.
+	IssuerPort int `mapstructure:"issuerPort"`
+	// ServiceAccount and DaemonSet name the gateway, in the operator's namespace.
+	ServiceAccount string `mapstructure:"serviceAccount"`
+	DaemonSet      string `mapstructure:"daemonSet"`
+	// ServiceName is the operator Service node controllers reach the issuer through.
+	ServiceName     string        `mapstructure:"serviceName"`
+	IntermediateTTL time.Duration `mapstructure:"intermediateTTL"`
+	RootTTL         time.Duration `mapstructure:"rootTTL"`
+	// RootRotateBefore starts a planned rotation this long before the root expires.
+	RootRotateBefore time.Duration `mapstructure:"rootRotateBefore"`
+	// RootOverlap is how long the next root is trusted before it signs.
+	RootOverlap time.Duration `mapstructure:"rootOverlap"`
+	// IssuerSourceRate and IssuerSourceBurst bound the signing requests of one source address; IssuerMaxSources caps the addresses tracked.
+	IssuerSourceRate  float64 `mapstructure:"issuerSourceRate"`
+	IssuerSourceBurst int     `mapstructure:"issuerSourceBurst"`
+	IssuerMaxSources  int     `mapstructure:"issuerMaxSources"`
+	// RootNextGrace keeps every node on the current root this long after a next root is made.
+	RootNextGrace time.Duration             `mapstructure:"rootNextGrace"`
+	TrustWebhook  SandboxTrustWebhookConfig `mapstructure:"trustWebhook"`
 }
 
 // SandboxTrustWebhookConfig configures the webhook that prepares sandboxed pods
@@ -537,6 +556,18 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.version", "current")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.create", true)
 
+	viper.SetDefault("sandboxGateway.issuerPort", 8446)
+	viper.SetDefault("sandboxGateway.serviceAccount", "sandbox-gateway")
+	viper.SetDefault("sandboxGateway.daemonSet", "sandbox-gateway")
+	viper.SetDefault("sandboxGateway.serviceName", "operator")
+	viper.SetDefault("sandboxGateway.intermediateTTL", 24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootTTL", 365*24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootRotateBefore", 120*24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootOverlap", 90*24*time.Hour)
+	viper.SetDefault("sandboxGateway.issuerSourceRate", 1.0)
+	viper.SetDefault("sandboxGateway.issuerSourceBurst", 5)
+	viper.SetDefault("sandboxGateway.issuerMaxSources", 4096)
+	viper.SetDefault("sandboxGateway.rootNextGrace", 2*time.Minute)
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleConfigMap", "sandbox-gateway-trust")
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleKey", "ca.crt")
 	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")

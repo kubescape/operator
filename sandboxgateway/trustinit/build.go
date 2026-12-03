@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kubescape/operator/sandboxgateway/trustbundle"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
@@ -17,8 +18,9 @@ import (
 // Build writes ca.crt (the roots), bundle.pem (system roots then the roots) and
 // truststore.p12 (both, for Java) into out, and copies helperSrc to helperDst when
 // both are set. A missing or empty CA file still gets the system roots written, and
-// the problem is returned as a warning.
-func Build(caFile, systemFile, out, helperSrc, helperDst string) (warning string, err error) {
+// the problem is returned as a warning. A CA file that lacks a root of expect
+// (the fingerprints in the pod's prepared annotation) is an error.
+func Build(caFile, systemFile, out, helperSrc, helperDst string, expect []string) (warning string, err error) {
 	system, err := os.ReadFile(systemFile)
 	if err != nil {
 		return "", fmt.Errorf("reading system roots: %w", err)
@@ -32,6 +34,8 @@ func Build(caFile, systemFile, out, helperSrc, helperDst string) (warning string
 		warning = "gateway CA not added: " + err.Error()
 	} else if roots, err = trustbundle.ParseRoots(data); err != nil {
 		warning = "gateway CA not added: " + err.Error()
+	} else if err := checkExpected(roots, expect); err != nil {
+		return "", err
 	}
 	rootsPEM := encode(roots)
 	bundle := append(bytes.TrimRight(system, "\n"), '\n')
@@ -62,6 +66,24 @@ func Build(caFile, systemFile, out, helperSrc, helperDst string) (warning string
 		}
 	}
 	return warning, nil
+}
+
+// checkExpected fails when the mounted roots lack one the annotation lists; extra roots (a rotation's next or previous root) are fine.
+func checkExpected(roots []*x509.Certificate, expect []string) error {
+	have := map[string]bool{}
+	for _, r := range roots {
+		have[trustbundle.Fingerprint(r)] = true
+	}
+	var missing []string
+	for _, fp := range expect {
+		if fp != "" && !have[fp] {
+			missing = append(missing, fp)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("gateway CA lacks root(s) %s that the pod's prepared annotation lists", strings.Join(missing, ","))
+	}
+	return nil
 }
 
 func parseCerts(data []byte) []*x509.Certificate {

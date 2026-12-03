@@ -80,7 +80,7 @@ func (r *Reporter) Observe(obj any) {
 			continue
 		}
 		if len(msg) > maxEventMessage {
-			msg = msg[:maxEventMessage]
+			msg = strings.ToValidUTF8(msg[:maxEventMessage], "")
 		}
 		r.recorder.Event(pod, corev1.EventTypeWarning, FallbackReason, "init container "+st.Name+": "+msg)
 	}

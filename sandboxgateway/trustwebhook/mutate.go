@@ -1,6 +1,7 @@
 package trustwebhook
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -32,7 +33,6 @@ const (
 	trustVolumeName   = "kubescape-sandbox-trust"
 	initBinary        = "/usr/bin/sandbox-trust-init"
 	systemBundle      = "/etc/ssl/certs/ca-certificates.crt"
-	initRunAsID       = int64(65532)
 	nssVolumeName     = "kubescape-sandbox-nssdb"
 	nssInitDir        = "/kubescape-sandbox-nssdb"
 	nssInitName       = InitContainerName + "-nss"
@@ -86,11 +86,12 @@ type Result struct {
 func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[string]string, s Settings) Result {
 	out := pod.DeepCopy()
 	if sel.Empty() {
+		// Unselected pods are never bound, so no annotation survives, even next to the webhook's own init container.
+		if _, ok := out.Annotations[PreparedAnnotation]; ok {
+			delete(out.Annotations, PreparedAnnotation)
+			return Result{Pod: out, Warnings: []string{forgedAnnotationWarning}}
+		}
 		return Result{Pod: out}
-	}
-	if hasInitContainer(out) {
-		// Already prepared: reinvoked after a later webhook, or a copied pod.
-		return Result{Pod: out, Prepared: out.Annotations[PreparedAnnotation] != ""}
 	}
 	if out.Spec.OS != nil && out.Spec.OS.Name == corev1.Windows {
 		return unprepared(out, "the init container runs on Linux only")
@@ -99,11 +100,36 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 	if err != nil {
 		return unprepared(out, fmt.Sprintf("trust bundle ConfigMap %s: %v", s.BundleConfigMap, err))
 	}
-	targets := selectedContainers(out, sel)
-	if len(targets) == 0 {
-		return unprepared(out, "no container of the pod matches the policies' container names")
+	prepared := trustbundle.PreparedValue(roots)
+	found, own := ownInitContainer(out, s, prepared)
+	if own {
+		// Reinvoked after a later webhook, or a copied pod; the annotation is always the bundle's, never the pod's.
+		var warnings []string
+		if out.Annotations[PreparedAnnotation] != prepared {
+			if out.Annotations == nil {
+				out.Annotations = map[string]string{}
+			}
+			out.Annotations[PreparedAnnotation] = prepared
+			warnings = append(warnings, "sandbox gateway: rewrote a "+PreparedAnnotation+" annotation the webhook did not set")
+		}
+		return Result{Pod: out, Prepared: true, Warnings: warnings}
 	}
 	var warnings []string
+	if found {
+		removeForged(out)
+		warnings = append(warnings, "sandbox gateway: replaced a "+InitContainerName+" init container the webhook did not set")
+	}
+	targets := selectedContainers(out, sel)
+	if len(targets) == 0 {
+		res := unprepared(out, "no container of the pod matches the policies' container names")
+		res.Warnings = append(warnings, res.Warnings...)
+		return res
+	}
+	if conflict := reservedConflict(out, targets); conflict != "" {
+		res := unprepared(out, conflict)
+		res.Warnings = append(warnings, res.Warnings...)
+		return res
+	}
 	var inits []corev1.Container
 	for _, c := range targets {
 		dir := ""
@@ -116,9 +142,8 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		}
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: trustVolumeName, MountPath: TrustDir, ReadOnly: true})
 	}
-	report := len(inits) > 0
 	if home, ok := out.Annotations[NSSHomeAnnotation]; ok {
-		if nss, err := nssContainer(home, targets, s); err != nil {
+		if nss, err := nssContainer(home, out, targets, s); err != nil {
 			warnings = append(warnings, "sandbox gateway: Chromium step skipped: "+err.Error())
 		} else {
 			inits = append(inits, nss)
@@ -126,43 +151,143 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 				c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: nssVolumeName, MountPath: path.Join(home, ".pki", "nssdb")})
 			}
 			out.Spec.Volumes = append(out.Spec.Volumes, corev1.Volume{Name: nssVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
-			report = true
 		}
 	}
 	out.Spec.Volumes = append(out.Spec.Volumes, bundleVolumes(s)...)
-	out.Spec.InitContainers = append(append([]corev1.Container{initContainer(s)}, inits...), out.Spec.InitContainers...)
-	if report {
-		if out.Labels == nil {
-			out.Labels = map[string]string{}
-		}
-		out.Labels[ReportLabel] = "true"
+	out.Spec.InitContainers = append(append([]corev1.Container{initContainer(s, prepared)}, inits...), out.Spec.InitContainers...)
+	// Every prepared pod has a build step that may fall back, so the reporter watches them all.
+	if out.Labels == nil {
+		out.Labels = map[string]string{}
 	}
+	out.Labels[ReportLabel] = "true"
 	if out.Annotations == nil {
 		out.Annotations = map[string]string{}
 	}
-	out.Annotations[PreparedAnnotation] = trustbundle.PreparedValue(roots)
+	out.Annotations[PreparedAnnotation] = prepared
 	port := strconv.Itoa(s.GatewayPort)
-	out.Annotations[IstioExcludeOutboundPorts] = mergePorts(out.Annotations[IstioExcludeOutboundPorts], port)
-	linkerd, ok := out.Annotations[LinkerdSkipOutboundPorts]
-	if !ok {
-		// A pod annotation hides the namespace's, so carry the namespace's value over.
-		linkerd = nsAnnotations[LinkerdSkipOutboundPorts]
+	// A pod annotation hides the namespace's and the mesh-wide default, so carry the namespace's value over.
+	for _, key := range []string{IstioExcludeOutboundPorts, LinkerdSkipOutboundPorts} {
+		value, ok := out.Annotations[key]
+		if !ok {
+			value = nsAnnotations[key]
+		}
+		out.Annotations[key] = mergePorts(value, port)
 	}
-	out.Annotations[LinkerdSkipOutboundPorts] = mergePorts(linkerd, port)
 	return Result{Pod: out, Prepared: true, Warnings: warnings}
 }
+
+const forgedAnnotationWarning = "sandbox gateway: removed a " + PreparedAnnotation + " annotation the webhook did not set"
 
 func unprepared(pod *corev1.Pod, reason string) Result {
 	warnings := []string{"sandbox gateway: pod not prepared: " + reason}
 	if _, ok := pod.Annotations[PreparedAnnotation]; ok {
 		delete(pod.Annotations, PreparedAnnotation)
-		warnings = append(warnings, "sandbox gateway: removed a "+PreparedAnnotation+" annotation the webhook did not set")
+		warnings = append(warnings, forgedAnnotationWarning)
 	}
 	return Result{Pod: pod, Warnings: warnings}
 }
 
-func hasInitContainer(pod *corev1.Pod) bool {
-	return slices.ContainsFunc(pod.Spec.InitContainers, func(c corev1.Container) bool { return c.Name == InitContainerName })
+// ownInitContainer reports whether the pod has an init container of the webhook's name, and whether it matches the webhook's own.
+func ownInitContainer(pod *corev1.Pod, s Settings, prepared string) (found, own bool) {
+	i := slices.IndexFunc(pod.Spec.InitContainers, func(c corev1.Container) bool { return c.Name == InitContainerName })
+	if i < 0 {
+		return false, false
+	}
+	// The command must expect the current bundle's roots, which a pod creator cannot choose.
+	c, want := pod.Spec.InitContainers[i], initContainer(s, prepared)
+	if c.Image != want.Image || !slices.Equal(c.Command, want.Command) || len(c.Args) != 0 {
+		return true, false
+	}
+	isOwn := func(m corev1.VolumeMount) bool {
+		return slices.ContainsFunc(want.VolumeMounts, func(w corev1.VolumeMount) bool { return sameMount(m, w) })
+	}
+	for _, w := range want.VolumeMounts {
+		if !slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool { return sameMount(m, w) }) {
+			return true, false
+		}
+	}
+	// Another webhook may add mounts (a token, for example), but none may shadow what the helper reads, runs or writes.
+	for _, m := range c.VolumeMounts {
+		if isOwn(m) {
+			continue
+		}
+		for _, p := range []string{path.Dir(initBinary), caDir, TrustDir} {
+			if pathsOverlap(m.MountPath, p) {
+				return true, false
+			}
+		}
+	}
+	return true, ownVolumes(pod, s)
+}
+
+func sameMount(m, w corev1.VolumeMount) bool {
+	return m.Name == w.Name && m.MountPath == w.MountPath && m.ReadOnly == w.ReadOnly && m.SubPath == "" && m.SubPathExpr == "" &&
+		(m.MountPropagation == nil || *m.MountPropagation == corev1.MountPropagationNone)
+}
+
+// ownVolumes reports whether the bundle volumes are the ones the webhook adds.
+func ownVolumes(pod *corev1.Pod, s Settings) bool {
+	var ca, trust bool
+	for _, v := range pod.Spec.Volumes {
+		switch v.Name {
+		case caVolumeName:
+			cm := v.ConfigMap
+			ca = cm != nil && cm.Name == s.BundleConfigMap && len(cm.Items) == 1 && cm.Items[0].Key == s.BundleKey && cm.Items[0].Path == "ca.crt"
+		case trustVolumeName:
+			trust = v.EmptyDir != nil
+		}
+	}
+	return ca && trust
+}
+
+func pathsOverlap(a, b string) bool {
+	a, b = path.Clean("/"+a), path.Clean("/"+b)
+	under := func(x, y string) bool { return x == y || y == "/" || strings.HasPrefix(x, y+"/") }
+	return under(a, b) || under(b, a)
+}
+
+// reservedConflict names a volume, container or mount path of the pod that the webhook would add again ("" when none).
+func reservedConflict(pod *corev1.Pod, targets []*corev1.Container) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == caVolumeName || v.Name == trustVolumeName || v.Name == nssVolumeName {
+			return fmt.Sprintf("the pod already has a volume named %s", v.Name)
+		}
+	}
+	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, c := range cs {
+			if c.Name == InitContainerName || strings.HasPrefix(c.Name, InitContainerName+"-") {
+				return fmt.Sprintf("the pod already has a container named %s", c.Name)
+			}
+		}
+	}
+	for _, c := range targets {
+		for _, m := range c.VolumeMounts {
+			if p := path.Clean(m.MountPath); underDir(p, TrustDir) || underDir(p, caDir) {
+				return fmt.Sprintf("container %s already mounts a volume at %s", c.Name, p)
+			}
+		}
+	}
+	return ""
+}
+
+// underDir reports whether p is dir or inside it.
+func underDir(p, dir string) bool { return p == dir || strings.HasPrefix(p, dir+"/") }
+
+// removeForged drops the init containers, volumes and mounts that use the webhook's names, so it can add its own.
+func removeForged(pod *corev1.Pod) {
+	ours := func(name string) bool {
+		return name == InitContainerName || strings.HasPrefix(name, InitContainerName+"-")
+	}
+	pod.Spec.InitContainers = slices.DeleteFunc(pod.Spec.InitContainers, func(c corev1.Container) bool { return ours(c.Name) })
+	volume := func(name string) bool {
+		return name == caVolumeName || name == trustVolumeName || name == nssVolumeName
+	}
+	pod.Spec.Volumes = slices.DeleteFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return volume(v.Name) })
+	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range cs {
+			cs[i].VolumeMounts = slices.DeleteFunc(cs[i].VolumeMounts, func(m corev1.VolumeMount) bool { return volume(m.Name) })
+		}
+	}
 }
 
 func selectedContainers(pod *corev1.Pod, sel Selection) []*corev1.Container {
@@ -223,7 +348,8 @@ func setTrustEnv(c *corev1.Container, dir string) string {
 		store = dir + "/" + trustbundle.TrustStoreName
 	}
 	opts := javaTrustOptions(store)
-	i := slices.IndexFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == javaToolOptions })
+	// Kubernetes uses the last definition of a duplicated variable.
+	i := lastIndex(c.Env, javaToolOptions)
 	switch {
 	case i < 0 && len(c.EnvFrom) > 0:
 		// A new variable would hide a value envFrom may set, and an undefined self-reference stops the JVM.
@@ -237,6 +363,15 @@ func setTrustEnv(c *corev1.Container, dir string) string {
 		c.Env[i].Value = strings.TrimSpace(c.Env[i].Value + " " + opts)
 	}
 	return ""
+}
+
+func lastIndex(env []corev1.EnvVar, name string) int {
+	for i := len(env) - 1; i >= 0; i-- {
+		if env[i].Name == name {
+			return i
+		}
+	}
+	return -1
 }
 
 // copyContainer runs the workload's own image with its own environment, so the helper
@@ -253,28 +388,51 @@ func copyContainer(c *corev1.Container, n int) corev1.Container {
 	init := helperContainer(fmt.Sprintf("%s-%d", InitContainerName, n), c.Image, c.ImagePullPolicy, c.SecurityContext,
 		trustbundle.HelperFile, "extend", "--trust", TrustDir, "--out", trustbundle.ContainerDir(n))
 	init.Env = env
-	init.EnvFrom = append([]corev1.EnvFromSource(nil), c.EnvFrom...)
-	init.VolumeMounts = []corev1.VolumeMount{{Name: trustVolumeName, MountPath: TrustDir}}
+	init.EnvFrom = slices.Clone(c.EnvFrom)
+	// The workload's own mounts, read-only, so a trust file from a ConfigMap or Secret is readable.
+	for _, m := range c.VolumeMounts {
+		if underDir(path.Clean(m.MountPath), TrustDir) {
+			continue
+		}
+		m.ReadOnly, m.MountPropagation = true, nil
+		init.VolumeMounts = append(init.VolumeMounts, m)
+	}
+	init.VolumeMounts = append(init.VolumeMounts, corev1.VolumeMount{Name: trustVolumeName, MountPath: TrustDir})
 	return init
 }
 
 // nssContainer imports the roots into a copy of the image's NSS store, for Chromium.
-func nssContainer(home string, targets []*corev1.Container, s Settings) (corev1.Container, error) {
+func nssContainer(home string, pod *corev1.Pod, targets []*corev1.Container, s Settings) (corev1.Container, error) {
 	if !path.IsAbs(home) || path.Clean(home) != home || home == "/" {
 		return corev1.Container{}, fmt.Errorf("%s must be a clean absolute path, got %q", NSSHomeAnnotation, home)
 	}
-	first := targets[0]
+	// The browser is a regular container; a selected init container is not it.
+	i := slices.IndexFunc(targets, func(c *corev1.Container) bool {
+		return slices.ContainsFunc(pod.Spec.Containers, func(r corev1.Container) bool { return r.Name == c.Name })
+	})
+	if i < 0 {
+		return corev1.Container{}, errors.New("no regular container of the pod is selected")
+	}
+	browser := targets[i]
+	command := []string{trustbundle.HelperFile, "nss", "--home", home, "--db", nssInitDir, "--ca", CAFile}
 	image, pull := s.NSSInitImage, corev1.PullIfNotPresent
 	if image == "" {
-		image, pull = first.Image, first.ImagePullPolicy
+		image, pull = browser.Image, browser.ImagePullPolicy
+	} else if !hasRunAsUser(pod, browser) {
+		// Another image may run as another user than the browser's, so the store must stay readable to it.
+		command = append(command, "--readable")
 	}
-	init := helperContainer(nssInitName, image, pull, first.SecurityContext,
-		trustbundle.HelperFile, "nss", "--home", home, "--db", nssInitDir, "--ca", CAFile)
+	init := helperContainer(nssInitName, image, pull, browser.SecurityContext, command...)
 	init.VolumeMounts = []corev1.VolumeMount{
 		{Name: trustVolumeName, MountPath: TrustDir, ReadOnly: true},
 		{Name: nssVolumeName, MountPath: nssInitDir},
 	}
 	return init, nil
+}
+
+func hasRunAsUser(pod *corev1.Pod, c *corev1.Container) bool {
+	return (c.SecurityContext != nil && c.SecurityContext.RunAsUser != nil) ||
+		(pod.Spec.SecurityContext != nil && pod.Spec.SecurityContext.RunAsUser != nil)
 }
 
 // helperContainer runs the copied helper as the workload's user, with nothing else.
@@ -305,12 +463,14 @@ func bundleVolumes(s Settings) []corev1.Volume {
 	}
 }
 
-func initContainer(s Settings) corev1.Container {
+// initContainer builds the trust files and fails if the mounted bundle lacks a root of prepared.
+func initContainer(s Settings, prepared string) corev1.Container {
 	return corev1.Container{
 		Name:  InitContainerName,
 		Image: s.InitImage,
 		Command: []string{initBinary, "build",
-			"--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir, "--helper", trustbundle.HelperFile},
+			"--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir, "--helper", trustbundle.HelperFile,
+			"--expect-roots", prepared},
 		ImagePullPolicy:          corev1.PullIfNotPresent,
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts: []corev1.VolumeMount{
@@ -329,12 +489,11 @@ func initResources() corev1.ResourceRequirements {
 	}
 }
 
-// restrictedSecurityContext passes the restricted Pod Security Standard.
+// restrictedSecurityContext passes the restricted Pod Security Standard. The image's numeric
+// user applies, so OpenShift's restricted-v2 SCC can assign one from the namespace's range.
 func restrictedSecurityContext() *corev1.SecurityContext {
 	return &corev1.SecurityContext{
 		RunAsNonRoot:             ptr.To(true),
-		RunAsUser:                ptr.To(initRunAsID),
-		RunAsGroup:               ptr.To(initRunAsID),
 		AllowPrivilegeEscalation: ptr.To(false),
 		ReadOnlyRootFilesystem:   ptr.To(true),
 		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},

@@ -82,7 +82,7 @@ func javaStore(trustDir string, rootsPEM []byte, getenv func(string) (string, bo
 
 // javaTrustStore returns the last trust store and password set in JVM options.
 func javaTrustStore(opts string) (path, password string) {
-	for _, f := range strings.Fields(opts) {
+	for f := range strings.FieldsSeq(opts) {
 		if v, ok := strings.CutPrefix(f, "-Djavax.net.ssl.trustStore="); ok {
 			path = v
 		}
@@ -103,7 +103,12 @@ func loadStore(path, password string) ([]*x509.Certificate, error) {
 		return decodeJKS(data)
 	}
 	var lastErr error
-	for _, p := range slices.Compact([]string{password, trustbundle.TrustStorePassword, ""}) {
+	var tried []string
+	for _, p := range []string{password, trustbundle.TrustStorePassword, ""} {
+		if slices.Contains(tried, p) {
+			continue
+		}
+		tried = append(tried, p)
 		certs, err := pkcs12.DecodeTrustStore(data, p)
 		if err == nil {
 			return certs, nil

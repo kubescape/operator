@@ -78,6 +78,26 @@ func (r *recorder) get(c string) (map[string]string, bool) {
 	return a, ok
 }
 
+// warnings collects the admission warnings the API server returns.
+type warnings struct {
+	mu   sync.Mutex
+	text []string
+}
+
+func (w *warnings) HandleWarningHeaderWithContext(_ context.Context, _ int, _ string, text string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.text = append(w.text, text)
+}
+
+func (w *warnings) take() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.text
+	w.text = nil
+	return out
+}
+
 // buildImages builds the init binary's image and an image with a shell and certutil.
 func buildImages(t *testing.T, ctx context.Context) []string {
 	t.Helper()
@@ -122,6 +142,10 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 	cfg, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
 	require.NoError(t, err)
 	admin := kubernetes.NewForConfigOrDie(cfg)
+	warned := &warnings{}
+	warnedCfg := rest.CopyConfig(cfg)
+	warnedCfg.WarningHandlerWithContext = warned
+	creator := kubernetes.NewForConfigOrDie(warnedCfg)
 
 	installCRDs(t, ctx, cfg)
 	seedRBAC(t, ctx, admin)
@@ -221,7 +245,9 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 	t.Run("the shipped name runs before the injector", func(t *testing.T) {
 		defer register("0-kubescape-sandbox-gateway-trust")()
 
-		pod := createPod(t, ctx, admin, "team", "agent", map[string]string{"app": "agent", "case": "agent"}, marker)
+		warned.take()
+		pod := createPod(t, ctx, creator, "team", "agent", map[string]string{"app": "agent", "case": "agent"}, marker)
+		assert.Empty(t, warned.take(), "reinvocation keeps the webhook's own init container")
 		seen, ok := istio.get("agent")
 		require.True(t, ok)
 		assert.Equal(t, "18443", seen[IstioExcludeOutboundPorts], "the injector sees the exclusion")
@@ -253,6 +279,40 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, early.UID, got.UID)
 		assert.Empty(t, got.Spec.InitContainers, "a pod created before its policy is never changed")
+	})
+
+	t.Run("a forged init container and annotation are replaced", func(t *testing.T) {
+		defer register("0-kubescape-sandbox-gateway-trust")()
+		warned.take()
+		script := `grep -qF "$MARKER" "$SSL_CERT_FILE" && echo gateway root found; sleep 3600`
+		pod, err := creator.CoreV1().Pods("team").Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "forged", Labels: map[string]string{"app": "agent", "case": "forged"},
+				Annotations: map[string]string{PreparedAnnotation: "deadbeef"}},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: InitContainerName, Image: itWorkload, Command: []string{"true"}}},
+				Containers: []corev1.Container{{Name: "app", Image: itWorkload, Command: []string{"sh", "-c", script},
+					Env: []corev1.EnvVar{{Name: "MARKER", Value: marker}}}},
+			},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, warned.take(), "sandbox gateway: replaced a "+InitContainerName+" init container the webhook did not set")
+		assert.Equal(t, trustbundle.PreparedValue(roots), pod.Annotations[PreparedAnnotation])
+		require.Len(t, pod.Spec.InitContainers, 1)
+		assert.Equal(t, itInitImage, pod.Spec.InitContainers[0].Image)
+		logs := waitForLogs(t, ctx, admin, "team", "forged", "app", "gateway root found")
+		assert.Contains(t, logs, "gateway root found")
+
+		// Unselected, the same forgery only loses its annotation.
+		web, err := creator.CoreV1().Pods("team").Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "forged-web", Labels: map[string]string{"app": "web"}, Annotations: map[string]string{PreparedAnnotation: "deadbeef"}},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: InitContainerName, Image: itWorkload, Command: []string{"true"}}},
+				Containers:     []corev1.Container{{Name: "app", Image: itWorkload, Command: []string{"sleep", "3600"}}},
+			},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		assert.NotContains(t, web.Annotations, PreparedAnnotation)
+		assert.Equal(t, itWorkload, web.Spec.InitContainers[0].Image)
 	})
 
 	t.Run("the copy step keeps the image's roots, needs no shell, and reports", func(t *testing.T) {

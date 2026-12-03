@@ -29,7 +29,7 @@ const (
 )
 
 // BundleVars are the trust variables that name a PEM file.
-var BundleVars = []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE"}
+var BundleVars = []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE", "GIT_SSL_CAINFO", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"}
 
 // ContainerDir is where the copy step writes the files of the n-th container that needs one.
 func ContainerDir(n int) string { return TrustDir + "/c" + strconv.Itoa(n) }
