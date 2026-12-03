@@ -53,6 +53,19 @@ func TestServingCertRenewsAtHalfLife(t *testing.T) {
 	assert.NotSame(t, first, renewed)
 }
 
+// A leaf cut short by a near-expiry root is reused for half its actual life, not re-made per handshake.
+func TestServingCertReusesLeafCutByRoot(t *testing.T) {
+	root := newTestRoot(t, time.Hour)
+	now := time.Now()
+	sc := &servingCert{store: storeOf(root), names: []string{"a"}, ttl: 24 * time.Hour, now: func() time.Time { return now }}
+	first, err := sc.get(nil)
+	require.NoError(t, err)
+	now = now.Add(time.Minute)
+	same, err := sc.get(nil)
+	require.NoError(t, err)
+	assert.Same(t, first, same)
+}
+
 func TestServingCertRefusesExpiredRoot(t *testing.T) {
 	root := newTestRoot(t, time.Hour)
 	sc := &servingCert{store: storeOf(root), names: []string{"a"}, ttl: time.Hour, now: func() time.Time { return root.Cert.NotAfter }}

@@ -214,9 +214,10 @@ type servingCert struct {
 	ttl   time.Duration
 	now   func() time.Time
 
-	mu     sync.Mutex
-	cert   *tls.Certificate
-	signer string
+	mu      sync.Mutex
+	cert    *tls.Certificate
+	signer  string
+	renewAt time.Time
 }
 
 func (s *servingCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -232,7 +233,7 @@ func (s *servingCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		return nil, ErrRootExpired
 	}
 	fp := Fingerprint(root.Cert)
-	if s.cert != nil && s.signer == fp && now.Before(s.cert.Leaf.NotAfter.Add(-s.ttl/2)) {
+	if s.cert != nil && s.signer == fp && now.Before(s.renewAt) {
 		return s.cert, nil
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -264,7 +265,8 @@ func (s *servingCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("serving certificate: %w", err)
 	}
-	s.cert, s.signer = &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, fp
+	// Half of the actual life, which a near-expiry root cuts short, so a short leaf is not re-made on every handshake.
+	s.cert, s.signer, s.renewAt = &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, fp, now.Add(notAfter.Sub(now)/2)
 	return s.cert, nil
 }
 

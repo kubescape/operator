@@ -86,9 +86,11 @@ On a prepared pod the webhook adds:
   `traffic.sidecar.istio.io/excludeOutboundPorts` (Istio) and
   `config.linkerd.io/skip-outbound-ports` (Linkerd). Linkerd lets a pod value
   hide the namespace's, so when the pod has none the namespace's value is
-  carried over first. A port already covered, by itself, a range or `*`, is
-  left as it is. The annotations are added to every prepared pod; a pod
-  without a mesh ignores them.
+  carried over first. A pod value also hides Linkerd's install-wide
+  `proxyInit.ignoreOutboundPorts` (default `4567,4568`), which the webhook
+  cannot see; set those ports on the namespace annotation too. A port already
+  covered, by itself, a range or `*`, is left as it is. The annotations are
+  added to every prepared pod; a pod without a mesh ignores them.
 
 ## Values are extended, never replaced
 
@@ -98,8 +100,9 @@ A selected container that sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
 `envFrom` (which may set any of them unseen), or names a Java trust store in
 `JAVA_TOOL_OPTIONS` gets a copy step: an init container
 `kubescape-sandbox-trust-<n>` that runs the container's own image, with its
-own `env` and `envFrom` and its user, group and non-root settings (nothing
-more: no capabilities, no privilege). It runs the copied
+own `env` and `envFrom`, its volume mounts (read-only, so a trust file from a
+ConfigMap or Secret is read) and its user, group and non-root settings
+(nothing more: no capabilities, no privilege). It runs the copied
 `sandbox-trust-init extend`, so the image needs no shell. For each variable it
 writes, into `/etc/kubescape-sandbox-trust/c<n>/`, the file the variable names
 followed by the gateway roots; an unset variable gets the shared files. For

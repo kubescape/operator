@@ -113,6 +113,23 @@ func countEnv(env []corev1.EnvVar, name string) int {
 	return n
 }
 
+// The copy step sees the workload's mounts read-only, so a trust file from a ConfigMap volume is readable.
+func TestPrepareCopyStepMountsWorkloadVolumes(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	bidi := corev1.MountPropagationBidirectional
+	pod := testPod(corev1.Container{Name: "app", Image: "agent:2",
+		Env:          []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/etc/custom/ca.pem"}},
+		VolumeMounts: []corev1.VolumeMount{{Name: "custom-ca", MountPath: "/etc/custom", MountPropagation: &bidi}}})
+
+	res := Prepare(pod, allRegular(), bundle, nil, testSettings)
+	require.True(t, res.Prepared)
+	assert.Equal(t, []corev1.VolumeMount{
+		{Name: "custom-ca", MountPath: "/etc/custom", ReadOnly: true},
+		{Name: trustVolumeName, MountPath: TrustDir},
+	}, res.Pod.Spec.InitContainers[1].VolumeMounts)
+}
+
 func TestPrepareCopyStepExtendsExistingValues(t *testing.T) {
 	t.Parallel()
 	bundle, _ := bundleFor(t)

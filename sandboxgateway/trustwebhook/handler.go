@@ -100,6 +100,7 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 		if !errors.Is(err, errNoSelection) {
 			resp.Warnings = []string{"sandbox gateway: pod not prepared: " + err.Error()}
 		}
+		stripForged(&pod, resp)
 		return resp
 	}
 	resp.Warnings = result.Warnings
@@ -117,6 +118,23 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 		resp.Patch, resp.PatchType = patch, &pt
 	}
 	return resp
+}
+
+// stripForged removes a prepared annotation from a pod the webhook did not prepare, so node-agent never binds it.
+func stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionResponse) {
+	if _, ok := pod.Annotations[PreparedAnnotation]; !ok || hasInitContainer(pod) {
+		return
+	}
+	out := pod.DeepCopy()
+	delete(out.Annotations, PreparedAnnotation)
+	patch, err := jsonPatch(pod, out)
+	if err != nil || patch == nil {
+		logger.L().Error("sandbox trust webhook: building patch", helpers.Error(err))
+		return
+	}
+	pt := admissionv1.PatchTypeJSONPatch
+	resp.Patch, resp.PatchType = patch, &pt
+	resp.Warnings = append(resp.Warnings, "sandbox gateway: removed a "+PreparedAnnotation+" annotation the webhook did not set")
 }
 
 func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod) (Result, error) {

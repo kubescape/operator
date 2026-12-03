@@ -149,6 +149,26 @@ func TestHandlerLeavesPodsAlone(t *testing.T) {
 	}
 }
 
+// A pod the webhook could not prepare loses a prepared annotation it brought, so node-agent never binds it.
+func TestHandlerStripsForgedAnnotationWhenUnprepared(t *testing.T) {
+	t.Parallel()
+	for name, source := range map[string]fakeSource{
+		"no bundle":        {synced: true, sel: allRegular()},
+		"cache not synced": {sel: allRegular()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pod := testPod(corev1.Container{Name: "app"})
+			pod.Annotations = map[string]string{PreparedAnnotation: "deadbeef", "other": "kept"}
+			resp := review(t, NewHandler(testSettings, source), "Pod", admissionv1.Create, pod)
+			require.NotNil(t, resp.Patch)
+			got := applyPatch(t, pod, resp.Patch)
+			assert.NotContains(t, got.Annotations, PreparedAnnotation)
+			assert.Equal(t, "kept", got.Annotations["other"])
+		})
+	}
+}
+
 func TestHandlerRejectsBadBodies(t *testing.T) {
 	t.Parallel()
 	h := NewHandler(testSettings, fakeSource{})

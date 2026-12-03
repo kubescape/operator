@@ -254,7 +254,12 @@ func copyContainer(c *corev1.Container, n int) corev1.Container {
 		trustbundle.HelperFile, "extend", "--trust", TrustDir, "--out", trustbundle.ContainerDir(n))
 	init.Env = env
 	init.EnvFrom = append([]corev1.EnvFromSource(nil), c.EnvFrom...)
-	init.VolumeMounts = []corev1.VolumeMount{{Name: trustVolumeName, MountPath: TrustDir}}
+	// The workload's own mounts, read-only, so a trust file from a ConfigMap or Secret is readable.
+	for _, m := range c.VolumeMounts {
+		m.ReadOnly, m.MountPropagation = true, nil
+		init.VolumeMounts = append(init.VolumeMounts, m)
+	}
+	init.VolumeMounts = append(init.VolumeMounts, corev1.VolumeMount{Name: trustVolumeName, MountPath: TrustDir})
 	return init
 }
 
