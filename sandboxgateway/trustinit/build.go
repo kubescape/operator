@@ -15,9 +15,10 @@ import (
 )
 
 // Build writes ca.crt (the roots), bundle.pem (system roots then the roots) and
-// truststore.p12 (both, for Java) into out. A missing or empty CA file still
-// gets the system roots written, and the problem is returned as a warning.
-func Build(caFile, systemFile, out string) (warning string, err error) {
+// truststore.p12 (both, for Java) into out, and copies helperSrc to helperDst when
+// both are set. A missing or empty CA file still gets the system roots written, and
+// the problem is returned as a warning.
+func Build(caFile, systemFile, out, helperSrc, helperDst string) (warning string, err error) {
 	system, err := os.ReadFile(systemFile)
 	if err != nil {
 		return "", fmt.Errorf("reading system roots: %w", err)
@@ -44,7 +45,19 @@ func Build(caFile, systemFile, out string) (warning string, err error) {
 		filepath.Base(trustbundle.BundleFile):     bundle,
 		filepath.Base(trustbundle.TrustStoreFile): store,
 	} {
-		if err := writeFile(filepath.Join(out, name), data); err != nil {
+		if err := writeFile(filepath.Join(out, name), data, 0o644); err != nil {
+			return "", err
+		}
+	}
+	if helperSrc != "" && helperDst != "" {
+		bin, err := os.ReadFile(helperSrc)
+		if err != nil {
+			return "", fmt.Errorf("reading helper: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(helperDst), 0o755); err != nil {
+			return "", fmt.Errorf("creating helper directory: %w", err)
+		}
+		if err := writeFile(helperDst, bin, 0o755); err != nil {
 			return "", err
 		}
 	}
@@ -76,9 +89,9 @@ func encode(certs []*x509.Certificate) []byte {
 }
 
 // writeFile writes through a temporary file so a reader never sees a partial file.
-func writeFile(path string, data []byte) error {
+func writeFile(path string, data []byte, mode os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, mode); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {

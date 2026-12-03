@@ -27,7 +27,7 @@ func TestBuildWritesEveryFile(t *testing.T) {
 	system := writeTemp(t, dir, "system.pem", sys1.PEM+sys2.PEM)
 	ca := writeTemp(t, dir, "ca.crt", gw.PEM)
 
-	warning, err := Build(ca, system, out)
+	warning, err := Build(ca, system, out, "", "")
 	require.NoError(t, err)
 	assert.Empty(t, warning)
 
@@ -55,7 +55,7 @@ func TestBuildWithoutCAKeepsSystemRoots(t *testing.T) {
 			if caData != nil {
 				writeTemp(t, dir, "ca.crt", *caData)
 			}
-			warning, err := Build(ca, system, out)
+			warning, err := Build(ca, system, out, "", "")
 			require.NoError(t, err)
 			assert.True(t, strings.HasPrefix(warning, "gateway CA not added"), warning)
 			assert.Equal(t, sys.PEM, read(t, out, trustbundle.BundleFile))
@@ -68,9 +68,9 @@ func TestBuildFailsWithoutSystemRoots(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	ca := writeTemp(t, dir, "ca.crt", testca.New(t, "gw").PEM)
-	_, err := Build(ca, filepath.Join(dir, "absent.pem"), t.TempDir())
+	_, err := Build(ca, filepath.Join(dir, "absent.pem"), t.TempDir(), "", "")
 	assert.Error(t, err)
-	_, err = Build(ca, writeTemp(t, dir, "empty.pem", ""), t.TempDir())
+	_, err = Build(ca, writeTemp(t, dir, "empty.pem", ""), t.TempDir(), "", "")
 	assert.Error(t, err)
 }
 

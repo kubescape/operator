@@ -730,9 +730,9 @@ func TestLoadConfigSandboxTrustWebhook(t *testing.T) {
 	defer viper.Reset()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(
-		`{"sandboxGateway":{"trustWebhook":{"bundleConfigMap":"gw-bundle","initImage":"quay.io/kubescape/operator:v1"}}}`), 0600))
+		`{"sandboxGateway":{"trustWebhook":{"bundleConfigMap":"gw-bundle","initImage":"quay.io/kubescape/operator:v1","nssInitImage":"nss:1"}}}`), 0600))
 	cfg, err := LoadConfig(dir)
 	require.NoError(t, err)
-	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", GatewayPort: 18443},
+	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", NSSInitImage: "nss:1", GatewayPort: 18443},
 		cfg.SandboxGateway.TrustWebhook)
 }

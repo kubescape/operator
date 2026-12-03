@@ -52,10 +52,12 @@ On a prepared pod the webhook adds:
     `/etc/ssl/certs/ca-certificates.crt`) followed by the gateway roots;
   - `truststore.p12`: the same certificates as a PKCS#12 trust store for Java.
 
-  The init container runs as uid 65532 with no capabilities and a read-only
-  root file system, so it passes the restricted Pod Security Standard. If the
-  bundle cannot be read it still writes the system roots, and says so in its
-  termination message.
+  It also copies itself to `/etc/kubescape-sandbox-trust/bin/` for the steps
+  below. The `emptyDir` is in memory, so that copy runs even where the node's
+  disk is mounted `noexec`. The init container runs as uid 65532 with no
+  capabilities and a read-only root file system, so it passes the restricted
+  Pod Security Standard. If the bundle cannot be read it still writes the
+  system roots, and reports a fallback (below).
 - on each selected container, the `emptyDir` mounted read-only at
   `/etc/kubescape-sandbox-trust`, and:
 
@@ -85,13 +87,54 @@ On a prepared pod the webhook adds:
 
 ## Values are extended, never replaced
 
-A container that already sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
-`REQUESTS_CA_BUNDLE` or `AWS_CA_BUNDLE`, sets its own Java trust store in
-`JAVA_TOOL_OPTIONS`, takes `JAVA_TOOL_OPTIONS` from a reference, or uses
-`envFrom` (which may set any of them unseen) keeps its settings, and the pod is
-left unprepared with an admission warning: node-agent then leaves it unbound and
-its traffic goes direct. An existing plain `JAVA_TOOL_OPTIONS` without a trust
-store is extended in place.
+A selected container that sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
+`REQUESTS_CA_BUNDLE` or `AWS_CA_BUNDLE` (as a value or a reference), uses
+`envFrom` (which may set any of them unseen), or names a Java trust store in
+`JAVA_TOOL_OPTIONS` gets a copy step: an init container
+`kubescape-sandbox-trust-<n>` that runs the container's own image, with its
+own `env` and `envFrom` and its user, group and non-root settings (nothing
+more: no capabilities, no privilege). It runs the copied
+`sandbox-trust-init extend`, so the image needs no shell. For each variable it
+writes, into `/etc/kubescape-sandbox-trust/c<n>/`, the file the variable names
+followed by the gateway roots; an unset variable gets the shared files. For
+Java it reads the trust store `JAVA_TOOL_OPTIONS` names (PKCS#12, JKS or
+JCEKS, with its `trustStorePassword`) and writes a PKCS#12 store with its
+certificates and the roots. The container's variables then point at its
+directory: a variable it set is replaced by one naming the copy, which holds
+everything the original file did.
+
+`JAVA_TOOL_OPTIONS` is extended in place when it is a value. When it comes
+from a reference, a second definition `$(JAVA_TOOL_OPTIONS) -Djavax…` follows
+it; the kubelet expands it from the first. When the container has `envFrom` and
+no `JAVA_TOOL_OPTIONS` of its own, the webhook leaves Java alone and warns: a
+new variable would hide one `envFrom` may set, and an undefined
+`$(JAVA_TOOL_OPTIONS)` would stop the JVM.
+
+A file the copy step cannot read (missing, unreadable, or a trust store it
+cannot decode) falls back to the system roots plus the gateway roots, and the
+step reports it.
+
+## Chromium
+
+Chromium ignores the variables and reads the NSS store in `$HOME/.pki/nssdb`.
+A pod opts in with the annotation `sandbox.kubescape.io/gateway-nss-home` set
+to the browser user's home (a clean absolute path). The webhook then mounts an
+`emptyDir` at `<home>/.pki/nssdb` in each selected container and adds an init
+container `kubescape-sandbox-trust-nss`. It runs as the first selected
+container's user, from `nssInitImage` or, when that is empty, from that
+container's image. It copies the image's own store into the `emptyDir`, then
+imports the roots with the image's `certutil`. Without `certutil` the store is
+left as the image had it, and the step reports it.
+
+## Fallback reports
+
+Each init container ends with exit code 0 when it falls back, so the pod still
+starts, and writes a termination message that starts with `fallback: `. The
+webhook labels pods with a copy or Chromium step
+`sandbox.kubescape.io/gateway-trust-report: "true"`. The operator watches only
+those pods and records one Warning event `SandboxGatewayTrustFallback` on the
+pod for each such message. An init container exits non-zero only when it
+cannot write its files at all.
 
 ## Failure policy and ordering
 
@@ -122,18 +165,22 @@ store is extended in place.
 | `bundleConfigMap` | `sandbox-gateway-trust` | ConfigMap with the bundle, in each workload namespace |
 | `bundleKey` | `ca.crt` | Key of the PEM bundle in it |
 | `initImage` | (none, required) | Image with `/usr/bin/sandbox-trust-init` and the system roots; the chart sets the operator image |
+| `nssInitImage` | (empty) | Image with `certutil` for the Chromium step; empty uses the selected container's image |
 | `gatewayPort` | `18443` | Gateway listener port excluded from mesh sidecars |
 
 RBAC the operator needs: get, list and watch on `sandboxpolicies` and
-`clustersandboxpolicies` (`kubescape.io`) and on namespaces, and on ConfigMaps
-restricted to the bundle's name (the operator lists them with a `metadata.name`
-field selector, which RBAC authorizes by name).
+`clustersandboxpolicies` (`kubescape.io`), on namespaces and on pods, and on
+ConfigMaps restricted to the bundle's name (the operator lists them with a
+`metadata.name` field selector, which RBAC authorizes by name); create on
+events.
 
 ## Testing
 
 - Unit: `go test ./sandboxgateway/...` covers each runtime's variable, the
-  extend-never-replace cases, selection, reinvocation, the mesh merge, the
-  fingerprint and the patch the handler returns.
+  copy step for each kind of existing value, the Chromium step, selection,
+  reinvocation, the mesh merge, the fingerprint, the patch the handler returns,
+  the fallback events, and `extend` against JKS and PKCS#12 stores made by
+  `keytool` from JDK 8 and 21 (`sandboxgateway/trustinit/testdata`).
 - Integration: `go test -tags=integration ./sandboxgateway/trustwebhook/` runs
   k3s with the chart's RBAC, a stand-in Istio injector and the real
   `sandbox-trust-init` image. It checks that a prepared pod's container finds
@@ -141,3 +188,7 @@ field selector, which RBAC authorizes by name).
   the exclusion with the shipped configuration name and misses it with a name
   that sorts after its own, and that unselected pods, pods in a namespace
   without the bundle and pods created before their policy are left unchanged.
+  A second pod checks that the copy step keeps an image's own roots, that a
+  referenced `JAVA_TOOL_OPTIONS` is expanded, that `certutil` imports the root
+  for Chromium, and that a container whose image has no shell starts, its
+  copy step falls back, and the operator records the event.

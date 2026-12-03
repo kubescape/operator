@@ -2,6 +2,7 @@ package trustwebhook
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,7 +15,11 @@ import (
 
 // Names other components read; changing one needs the reader changed too.
 const (
-	PreparedAnnotation        = "sandbox.kubescape.io/gateway-prepared"
+	PreparedAnnotation = "sandbox.kubescape.io/gateway-prepared"
+	// NSSHomeAnnotation opts a pod into the Chromium step; its value is the browser user's home.
+	NSSHomeAnnotation = "sandbox.kubescape.io/gateway-nss-home"
+	// ReportLabel marks pods whose copy or Chromium step may report a fallback.
+	ReportLabel               = "sandbox.kubescape.io/gateway-trust-report"
 	IstioExcludeOutboundPorts = "traffic.sidecar.istio.io/excludeOutboundPorts"
 	LinkerdSkipOutboundPorts  = "config.linkerd.io/skip-outbound-ports"
 )
@@ -28,6 +33,9 @@ const (
 	initBinary        = "/usr/bin/sandbox-trust-init"
 	systemBundle      = "/etc/ssl/certs/ca-certificates.crt"
 	initRunAsID       = int64(65532)
+	nssVolumeName     = "kubescape-sandbox-nssdb"
+	nssInitDir        = "/kubescape-sandbox-nssdb"
+	nssInitName       = InitContainerName + "-nss"
 )
 
 // Files the init container writes.
@@ -39,9 +47,6 @@ const (
 	TrustStorePassword = trustbundle.TrustStorePassword
 )
 
-// Trust variables a pod may already set. JAVA_TOOL_OPTIONS is handled apart.
-var bundleVars = []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE"}
-
 const javaToolOptions = "JAVA_TOOL_OPTIONS"
 
 // Settings are the webhook's configuration values.
@@ -49,7 +54,9 @@ type Settings struct {
 	BundleConfigMap string
 	BundleKey       string
 	InitImage       string
-	GatewayPort     int
+	// NSSInitImage runs the Chromium step; empty means the first selected container's image.
+	NSSInitImage string
+	GatewayPort  int
 }
 
 // Selection is which containers of a pod the covering policies name.
@@ -71,10 +78,11 @@ type Result struct {
 	Warnings []string
 }
 
-// Prepare returns a prepared copy of pod: the bundle volume and init container, the
+// Prepare returns a prepared copy of pod: the bundle volume and init containers, the
 // trust variables on each selected container, the prepared annotation and the mesh
-// exclusions. A pod it cannot prepare without replacing a value is returned without
-// the annotation, so node-agent never binds it.
+// exclusions. A container that already names a trust file gets a copy step that runs
+// its own image and appends the gateway roots to that file. A pod it cannot prepare
+// is returned without the annotation, so node-agent never binds it.
 func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[string]string, s Settings) Result {
 	out := pod.DeepCopy()
 	if sel.Empty() {
@@ -95,17 +103,40 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 	if len(targets) == 0 {
 		return unprepared(out, "no container of the pod matches the policies' container names")
 	}
+	var warnings []string
+	var inits []corev1.Container
 	for _, c := range targets {
-		if reason := blocker(c); reason != "" {
-			return unprepared(out, fmt.Sprintf("container %s %s", c.Name, reason))
+		dir := ""
+		if needsCopy(c) {
+			dir = trustbundle.ContainerDir(len(inits))
+			inits = append(inits, copyContainer(c, len(inits)))
 		}
-	}
-	for _, c := range targets {
-		addTrustEnv(c)
+		if w := setTrustEnv(c, dir); w != "" {
+			warnings = append(warnings, fmt.Sprintf("sandbox gateway: container %s: %s", c.Name, w))
+		}
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: trustVolumeName, MountPath: TrustDir, ReadOnly: true})
 	}
+	report := len(inits) > 0
+	if home, ok := out.Annotations[NSSHomeAnnotation]; ok {
+		if nss, err := nssContainer(home, targets, s); err != nil {
+			warnings = append(warnings, "sandbox gateway: Chromium step skipped: "+err.Error())
+		} else {
+			inits = append(inits, nss)
+			for _, c := range targets {
+				c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: nssVolumeName, MountPath: path.Join(home, ".pki", "nssdb")})
+			}
+			out.Spec.Volumes = append(out.Spec.Volumes, corev1.Volume{Name: nssVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+			report = true
+		}
+	}
 	out.Spec.Volumes = append(out.Spec.Volumes, bundleVolumes(s)...)
-	out.Spec.InitContainers = append([]corev1.Container{initContainer(s)}, out.Spec.InitContainers...)
+	out.Spec.InitContainers = append(append([]corev1.Container{initContainer(s)}, inits...), out.Spec.InitContainers...)
+	if report {
+		if out.Labels == nil {
+			out.Labels = map[string]string{}
+		}
+		out.Labels[ReportLabel] = "true"
+	}
 	if out.Annotations == nil {
 		out.Annotations = map[string]string{}
 	}
@@ -118,7 +149,7 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		linkerd = nsAnnotations[LinkerdSkipOutboundPorts]
 	}
 	out.Annotations[LinkerdSkipOutboundPorts] = mergePorts(linkerd, port)
-	return Result{Pod: out, Prepared: true}
+	return Result{Pod: out, Prepared: true, Warnings: warnings}
 }
 
 func unprepared(pod *corev1.Pod, reason string) Result {
@@ -149,47 +180,116 @@ func selectedContainers(pod *corev1.Pod, sel Selection) []*corev1.Container {
 	return out
 }
 
-// blocker says why a container's trust settings cannot be extended here ("" when they can).
-func blocker(c *corev1.Container) string {
+// needsCopy reports whether a container may name a trust file the webhook cannot read:
+// set in its env, through envFrom, or a Java trust store in JAVA_TOOL_OPTIONS.
+func needsCopy(c *corev1.Container) bool {
 	if len(c.EnvFrom) > 0 {
-		return "uses envFrom, which may set a trust variable the webhook cannot see"
+		return true
 	}
 	for _, e := range c.Env {
-		if slices.Contains(bundleVars, e.Name) {
-			return "already sets " + e.Name
+		if slices.Contains(trustbundle.BundleVars, e.Name) {
+			return true
 		}
-		if e.Name == javaToolOptions {
-			if e.ValueFrom != nil {
-				return "sets " + javaToolOptions + " from a reference"
-			}
-			if strings.Contains(e.Value, "javax.net.ssl.trustStore") {
-				return "sets its own Java truststore in " + javaToolOptions
-			}
+		if e.Name == javaToolOptions && (e.ValueFrom != nil || strings.Contains(e.Value, "javax.net.ssl.trustStore")) {
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
-func javaTrustOptions() string {
-	return "-Djavax.net.ssl.trustStore=" + TrustStoreFile +
+func javaTrustOptions(store string) string {
+	return "-Djavax.net.ssl.trustStore=" + store +
 		" -Djavax.net.ssl.trustStoreType=PKCS12" +
 		" -Djavax.net.ssl.trustStorePassword=" + TrustStorePassword
 }
 
-func addTrustEnv(c *corev1.Container) {
-	c.Env = append(c.Env,
-		corev1.EnvVar{Name: "NODE_EXTRA_CA_CERTS", Value: CAFile},
-		corev1.EnvVar{Name: "SSL_CERT_FILE", Value: BundleFile},
-		corev1.EnvVar{Name: "REQUESTS_CA_BUNDLE", Value: BundleFile},
-		corev1.EnvVar{Name: "AWS_CA_BUNDLE", Value: BundleFile},
-	)
-	for i := range c.Env {
-		if c.Env[i].Name == javaToolOptions {
-			c.Env[i].Value = strings.TrimSpace(c.Env[i].Value + " " + javaTrustOptions())
-			return
+// setTrustEnv points the trust variables at the shared files, or at the container's
+// own directory when it has a copy step, and returns a warning for what it left unset.
+func setTrustEnv(c *corev1.Container, dir string) string {
+	store := TrustStoreFile
+	for _, name := range trustbundle.BundleVars {
+		value := BundleFile
+		switch {
+		case dir != "":
+			value = trustbundle.VarFile(dir, name)
+		case name == "NODE_EXTRA_CA_CERTS":
+			value = CAFile
 		}
+		// The copy step keeps any original definition and appends the roots to its file.
+		c.Env = slices.DeleteFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == name })
+		c.Env = append(c.Env, corev1.EnvVar{Name: name, Value: value})
 	}
-	c.Env = append(c.Env, corev1.EnvVar{Name: javaToolOptions, Value: javaTrustOptions()})
+	if dir != "" {
+		store = dir + "/" + trustbundle.TrustStoreName
+	}
+	opts := javaTrustOptions(store)
+	i := slices.IndexFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == javaToolOptions })
+	switch {
+	case i < 0 && len(c.EnvFrom) > 0:
+		// A new variable would hide a value envFrom may set, and an undefined self-reference stops the JVM.
+		return javaToolOptions + " may come from envFrom, so the Java trust store was not set"
+	case i < 0:
+		c.Env = append(c.Env, corev1.EnvVar{Name: javaToolOptions, Value: opts})
+	case c.Env[i].ValueFrom != nil:
+		// A later definition can expand the earlier one.
+		c.Env = append(c.Env, corev1.EnvVar{Name: javaToolOptions, Value: "$(" + javaToolOptions + ") " + opts})
+	default:
+		c.Env[i].Value = strings.TrimSpace(c.Env[i].Value + " " + opts)
+	}
+	return ""
+}
+
+// copyContainer runs the workload's own image with its own environment, so the helper
+// reads the trust files the workload would read and appends the gateway roots.
+func copyContainer(c *corev1.Container, n int) corev1.Container {
+	var env []corev1.EnvVar
+	for _, e := range c.Env {
+		e := *e.DeepCopy()
+		if f := e.ValueFrom; f != nil && f.ResourceFieldRef != nil && f.ResourceFieldRef.ContainerName == "" {
+			f.ResourceFieldRef.ContainerName = c.Name
+		}
+		env = append(env, e)
+	}
+	init := helperContainer(fmt.Sprintf("%s-%d", InitContainerName, n), c.Image, c.ImagePullPolicy, c.SecurityContext,
+		trustbundle.HelperFile, "extend", "--trust", TrustDir, "--out", trustbundle.ContainerDir(n))
+	init.Env = env
+	init.EnvFrom = append([]corev1.EnvFromSource(nil), c.EnvFrom...)
+	init.VolumeMounts = []corev1.VolumeMount{{Name: trustVolumeName, MountPath: TrustDir}}
+	return init
+}
+
+// nssContainer imports the roots into a copy of the image's NSS store, for Chromium.
+func nssContainer(home string, targets []*corev1.Container, s Settings) (corev1.Container, error) {
+	if !path.IsAbs(home) || path.Clean(home) != home || home == "/" {
+		return corev1.Container{}, fmt.Errorf("%s must be a clean absolute path, got %q", NSSHomeAnnotation, home)
+	}
+	first := targets[0]
+	image, pull := s.NSSInitImage, corev1.PullIfNotPresent
+	if image == "" {
+		image, pull = first.Image, first.ImagePullPolicy
+	}
+	init := helperContainer(nssInitName, image, pull, first.SecurityContext,
+		trustbundle.HelperFile, "nss", "--home", home, "--db", nssInitDir, "--ca", CAFile)
+	init.VolumeMounts = []corev1.VolumeMount{
+		{Name: trustVolumeName, MountPath: TrustDir, ReadOnly: true},
+		{Name: nssVolumeName, MountPath: nssInitDir},
+	}
+	return init, nil
+}
+
+// helperContainer runs the copied helper as the workload's user, with nothing else.
+func helperContainer(name, image string, pull corev1.PullPolicy, workload *corev1.SecurityContext, command ...string) corev1.Container {
+	sc := restrictedSecurityContext()
+	sc.RunAsUser, sc.RunAsGroup, sc.RunAsNonRoot = nil, nil, nil
+	if workload != nil {
+		sc.RunAsUser, sc.RunAsGroup, sc.RunAsNonRoot = workload.RunAsUser, workload.RunAsGroup, workload.RunAsNonRoot
+	}
+	return corev1.Container{
+		Name: name, Image: image, ImagePullPolicy: pull, Command: command,
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+		Resources:                initResources(),
+		SecurityContext:          sc,
+	}
 }
 
 func bundleVolumes(s Settings) []corev1.Volume {
@@ -198,8 +298,9 @@ func bundleVolumes(s Settings) []corev1.Volume {
 			LocalObjectReference: corev1.LocalObjectReference{Name: s.BundleConfigMap},
 			Items:                []corev1.KeyToPath{{Key: s.BundleKey, Path: "ca.crt"}},
 		}}},
+		// In memory, so the copied helper runs even where the node's disk is mounted noexec.
 		{Name: trustVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
-			SizeLimit: ptr.To(resource.MustParse("16Mi")),
+			Medium: corev1.StorageMediumMemory, SizeLimit: ptr.To(resource.MustParse("32Mi")),
 		}}},
 	}
 }
@@ -209,18 +310,22 @@ func initContainer(s Settings) corev1.Container {
 		Name:  InitContainerName,
 		Image: s.InitImage,
 		Command: []string{initBinary, "build",
-			"--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir},
+			"--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir, "--helper", trustbundle.HelperFile},
 		ImagePullPolicy:          corev1.PullIfNotPresent,
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: caVolumeName, MountPath: caDir, ReadOnly: true},
 			{Name: trustVolumeName, MountPath: TrustDir},
 		},
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("16Mi")},
-			Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
-		},
+		Resources:       initResources(),
 		SecurityContext: restrictedSecurityContext(),
+	}
+}
+
+func initResources() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("16Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
 	}
 }
 

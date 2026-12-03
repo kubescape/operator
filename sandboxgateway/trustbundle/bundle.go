@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -19,7 +20,22 @@ const (
 	TrustStoreFile = TrustDir + "/truststore.p12"
 	// TrustStorePassword protects nothing secret: the store holds public certificates only.
 	TrustStorePassword = "changeit"
+	// HelperFile is the init binary, copied so it can run in images without a shell.
+	HelperFile = TrustDir + "/bin/sandbox-trust-init"
+	// TrustStoreName is the Java trust store's file name in a container's directory.
+	TrustStoreName = "truststore.p12"
+	// FallbackPrefix starts a termination message that reports dropped image roots.
+	FallbackPrefix = "fallback: "
 )
+
+// BundleVars are the trust variables that name a PEM file.
+var BundleVars = []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE"}
+
+// ContainerDir is where the copy step writes the files of the n-th container that needs one.
+func ContainerDir(n int) string { return TrustDir + "/c" + strconv.Itoa(n) }
+
+// VarFile is the file a container's trust variable points at in its directory.
+func VarFile(dir, name string) string { return dir + "/" + name + ".pem" }
 
 // ErrNoRoots is returned when a bundle holds no CA certificate.
 var ErrNoRoots = errors.New("trust bundle holds no CA certificate")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -95,8 +96,8 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 	}
 	resp.Warnings = result.Warnings
 	if len(result.Warnings) > 0 {
-		logger.L().Info("sandbox trust webhook: pod not prepared", helpers.String("namespace", namespace),
-			helpers.String("pod", podName(&pod)), helpers.Interface("reasons", result.Warnings))
+		logger.L().Info("sandbox trust webhook: warnings", helpers.String("namespace", namespace), helpers.String("pod", podName(&pod)),
+			helpers.String("prepared", strconv.FormatBool(result.Prepared)), helpers.Interface("warnings", result.Warnings))
 	}
 	patch, err := jsonPatch(&pod, result.Pod)
 	if err != nil {
@@ -171,5 +172,5 @@ func jsonPatch(before, after *corev1.Pod) ([]byte, error) {
 func LogStartup(s Settings) {
 	logger.L().Info("sandbox trust webhook enabled", helpers.String("path", Path),
 		helpers.String("bundleConfigMap", s.BundleConfigMap), helpers.String("bundleKey", s.BundleKey),
-		helpers.String("initImage", s.InitImage), helpers.Int("gatewayPort", s.GatewayPort))
+		helpers.String("initImage", s.InitImage), helpers.String("nssInitImage", s.NSSInitImage), helpers.Int("gatewayPort", s.GatewayPort))
 }

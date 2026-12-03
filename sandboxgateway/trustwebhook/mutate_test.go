@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 var testSettings = Settings{BundleConfigMap: "sandbox-gateway-trust", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:test", GatewayPort: 18443}
@@ -72,14 +73,17 @@ func TestPrepareSetsEachRuntime(t *testing.T) {
 	init := res.Pod.Spec.InitContainers[0]
 	assert.Equal(t, InitContainerName, init.Name)
 	assert.Equal(t, testSettings.InitImage, init.Image)
-	assert.Equal(t, []string{initBinary, "build", "--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir}, init.Command)
+	assert.Equal(t, []string{initBinary, "build", "--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir,
+		"--helper", TrustDir + "/bin/sandbox-trust-init"}, init.Command)
+	assert.NotContains(t, res.Pod.Labels, ReportLabel, "nothing to report without a copy step")
 
 	require.Len(t, res.Pod.Spec.Volumes, 2)
 	cm := res.Pod.Spec.Volumes[0].ConfigMap
 	require.NotNil(t, cm)
 	assert.Equal(t, "sandbox-gateway-trust", cm.Name)
 	assert.Equal(t, []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}, cm.Items)
-	assert.NotNil(t, res.Pod.Spec.Volumes[1].EmptyDir)
+	require.NotNil(t, res.Pod.Spec.Volumes[1].EmptyDir)
+	assert.Equal(t, corev1.StorageMediumMemory, res.Pod.Spec.Volumes[1].EmptyDir.Medium)
 
 	assert.Empty(t, pod.Spec.InitContainers, "the input pod is not modified")
 }
@@ -93,7 +97,7 @@ func TestPrepareExtendsJavaToolOptions(t *testing.T) {
 	require.True(t, res.Prepared)
 	env := res.Pod.Spec.Containers[0].Env
 	idx := slices.IndexFunc(env, func(e corev1.EnvVar) bool { return e.Name == "JAVA_TOOL_OPTIONS" })
-	assert.Equal(t, "-Xmx1g -Dfoo=bar "+javaTrustOptions(), env[idx].Value)
+	assert.Equal(t, "-Xmx1g -Dfoo=bar "+javaTrustOptions(TrustStoreFile), env[idx].Value)
 	assert.Equal(t, 1, countEnv(env, "JAVA_TOOL_OPTIONS"), "extended in place, not duplicated")
 }
 
@@ -107,27 +111,125 @@ func countEnv(env []corev1.EnvVar, name string) int {
 	return n
 }
 
-func TestPrepareNeverReplacesAValue(t *testing.T) {
+func TestPrepareCopyStepExtendsExistingValues(t *testing.T) {
 	t.Parallel()
 	bundle, _ := bundleFor(t)
-	cases := map[string]corev1.Container{
-		"SSL_CERT_FILE":                {Name: "app", Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/etc/custom.pem"}}},
-		"REQUESTS_CA_BUNDLE":           {Name: "app", Env: []corev1.EnvVar{{Name: "REQUESTS_CA_BUNDLE", Value: "/etc/custom.pem"}}},
-		"NODE_EXTRA_CA_CERTS":          {Name: "app", Env: []corev1.EnvVar{{Name: "NODE_EXTRA_CA_CERTS", Value: "/etc/custom.pem"}}},
-		"AWS_CA_BUNDLE":                {Name: "app", Env: []corev1.EnvVar{{Name: "AWS_CA_BUNDLE", Value: "/etc/custom.pem"}}},
-		"empty SSL_CERT_FILE":          {Name: "app", Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE"}}},
-		"java truststore":              {Name: "app", Env: []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", Value: "-Djavax.net.ssl.trustStore=/etc/own.jks"}}},
-		"JAVA_TOOL_OPTIONS from a ref": {Name: "app", Env: []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "k"}}}}},
-		"envFrom":                      {Name: "app", EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{}}}},
+	ref := &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "k"}}
+	dir := TrustDir + "/c0"
+	cases := map[string]struct {
+		container corev1.Container
+		wantJava  []string // the JAVA_TOOL_OPTIONS entries, in order
+		warns     bool
+	}{
+		"SSL_CERT_FILE":       {container: corev1.Container{Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/etc/custom.pem"}}}, wantJava: []string{javaTrustOptions(dir + "/truststore.p12")}},
+		"REQUESTS_CA_BUNDLE":  {container: corev1.Container{Env: []corev1.EnvVar{{Name: "REQUESTS_CA_BUNDLE", Value: "/etc/custom.pem"}}}, wantJava: []string{javaTrustOptions(dir + "/truststore.p12")}},
+		"NODE_EXTRA_CA_CERTS": {container: corev1.Container{Env: []corev1.EnvVar{{Name: "NODE_EXTRA_CA_CERTS", Value: "/etc/custom.pem"}}}, wantJava: []string{javaTrustOptions(dir + "/truststore.p12")}},
+		"AWS_CA_BUNDLE from a reference": {container: corev1.Container{Env: []corev1.EnvVar{{Name: "AWS_CA_BUNDLE", ValueFrom: ref}}},
+			wantJava: []string{javaTrustOptions(dir + "/truststore.p12")}},
+		"java trust store": {container: corev1.Container{Env: []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", Value: "-Djavax.net.ssl.trustStore=/etc/own.jks"}}},
+			wantJava: []string{"-Djavax.net.ssl.trustStore=/etc/own.jks " + javaTrustOptions(dir+"/truststore.p12")}},
+		"JAVA_TOOL_OPTIONS from a reference": {container: corev1.Container{Env: []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", ValueFrom: ref}}},
+			wantJava: []string{"", "$(JAVA_TOOL_OPTIONS) " + javaTrustOptions(dir+"/truststore.p12")}},
+		"envFrom": {container: corev1.Container{EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{}}}}, warns: true},
+		"envFrom and JAVA_TOOL_OPTIONS": {container: corev1.Container{EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{}}},
+			Env: []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", Value: "-Xmx1g"}}}, wantJava: []string{"-Xmx1g " + javaTrustOptions(dir+"/truststore.p12")}},
 	}
-	for name, c := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			c := tc.container
+			c.Name, c.Image, c.ImagePullPolicy = "app", "agent:2", corev1.PullAlways
+			c.SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(1000)), RunAsNonRoot: ptr.To(true), Privileged: ptr.To(true)}
 			pod := testPod(c)
 			res := Prepare(pod, allRegular(), bundle, nil, testSettings)
-			assert.False(t, res.Prepared)
+			require.True(t, res.Prepared)
+			assert.Equal(t, tc.warns, len(res.Warnings) > 0, "warnings: %v", res.Warnings)
+			assert.Equal(t, "true", res.Pod.Labels[ReportLabel])
+
+			require.Len(t, res.Pod.Spec.InitContainers, 2)
+			cp := res.Pod.Spec.InitContainers[1]
+			assert.Equal(t, InitContainerName+"-0", cp.Name)
+			assert.Equal(t, "agent:2", cp.Image, "runs the workload's own image")
+			assert.Equal(t, corev1.PullAlways, cp.ImagePullPolicy)
+			assert.Equal(t, []string{TrustDir + "/bin/sandbox-trust-init", "extend", "--trust", TrustDir, "--out", dir}, cp.Command, "needs no shell")
+			assert.Equal(t, pod.Spec.Containers[0].Env, cp.Env, "sees the workload's original environment")
+			assert.Equal(t, pod.Spec.Containers[0].EnvFrom, cp.EnvFrom)
+			assert.Equal(t, ptr.To(int64(1000)), cp.SecurityContext.RunAsUser, "reads files as the workload's user")
+			assert.Nil(t, cp.SecurityContext.Privileged, "and nothing more")
+			assert.Equal(t, []corev1.VolumeMount{{Name: trustVolumeName, MountPath: TrustDir}}, cp.VolumeMounts)
+
+			app := res.Pod.Spec.Containers[0]
+			for _, v := range []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE"} {
+				assert.Equal(t, 1, countEnv(app.Env, v), v)
+				assert.Equal(t, dir+"/"+v+".pem", envMap(app)[v])
+			}
+			var java []string
+			for _, e := range app.Env {
+				if e.Name == "JAVA_TOOL_OPTIONS" {
+					java = append(java, e.Value)
+				}
+			}
+			assert.Equal(t, tc.wantJava, java)
+		})
+	}
+}
+
+func TestPrepareCopyStepPerContainer(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	pod := testPod(
+		corev1.Container{Name: "plain", Image: "a"},
+		corev1.Container{Name: "custom", Image: "b", Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/x"}}},
+		corev1.Container{Name: "limits", Image: "c", EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{}}},
+			Env: []corev1.EnvVar{{Name: "MEM", ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.memory"}}}}},
+	)
+	res := Prepare(pod, allRegular(), bundle, nil, testSettings)
+	require.True(t, res.Prepared)
+	names := []string{}
+	for _, c := range res.Pod.Spec.InitContainers {
+		names = append(names, c.Name+"="+c.Image)
+	}
+	assert.Equal(t, []string{InitContainerName + "=" + testSettings.InitImage, InitContainerName + "-0=b", InitContainerName + "-1=c"}, names)
+	assert.Equal(t, BundleFile, envMap(res.Pod.Spec.Containers[0])["SSL_CERT_FILE"])
+	assert.Equal(t, TrustDir+"/c0/SSL_CERT_FILE.pem", envMap(res.Pod.Spec.Containers[1])["SSL_CERT_FILE"])
+	assert.Equal(t, TrustDir+"/c1/SSL_CERT_FILE.pem", envMap(res.Pod.Spec.Containers[2])["SSL_CERT_FILE"])
+	assert.Equal(t, "limits", res.Pod.Spec.InitContainers[2].Env[0].ValueFrom.ResourceFieldRef.ContainerName, "resource references still name the workload")
+	assert.Empty(t, pod.Spec.Containers[2].Env[0].ValueFrom.ResourceFieldRef.ContainerName, "the input pod is not modified")
+}
+
+func TestPrepareChromium(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	newPod := func(home string) *corev1.Pod {
+		p := testPod(corev1.Container{Name: "browser", Image: "chromium:1", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(999))}})
+		p.Annotations = map[string]string{NSSHomeAnnotation: home}
+		return p
+	}
+	t.Run("imports into a copy of the image's store", func(t *testing.T) {
+		res := Prepare(newPod("/home/pptruser"), allRegular(), bundle, nil, testSettings)
+		require.True(t, res.Prepared)
+		assert.Empty(t, res.Warnings)
+		assert.Equal(t, "true", res.Pod.Labels[ReportLabel])
+		require.Len(t, res.Pod.Spec.InitContainers, 2)
+		nss := res.Pod.Spec.InitContainers[1]
+		assert.Equal(t, InitContainerName+"-nss", nss.Name)
+		assert.Equal(t, "chromium:1", nss.Image, "certutil comes from the workload's image by default")
+		assert.Equal(t, []string{TrustDir + "/bin/sandbox-trust-init", "nss", "--home", "/home/pptruser", "--db", nssInitDir, "--ca", CAFile}, nss.Command)
+		assert.Equal(t, ptr.To(int64(999)), nss.SecurityContext.RunAsUser, "the browser's user owns the store")
+		assert.Contains(t, res.Pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: nssVolumeName, MountPath: "/home/pptruser/.pki/nssdb"})
+	})
+	t.Run("a configured image", func(t *testing.T) {
+		s := testSettings
+		s.NSSInitImage = "nss-tools:1"
+		res := Prepare(newPod("/root"), allRegular(), bundle, nil, s)
+		assert.Equal(t, "nss-tools:1", res.Pod.Spec.InitContainers[1].Image)
+	})
+	for _, home := range []string{"relative", "/home/../etc", "/", "/home/x/"} {
+		t.Run("bad home "+home, func(t *testing.T) {
+			res := Prepare(newPod(home), allRegular(), bundle, nil, testSettings)
+			assert.True(t, res.Prepared, "the other runtimes are still prepared")
 			assert.Len(t, res.Warnings, 1)
-			assert.Equal(t, pod, res.Pod, "the pod is left exactly as it was")
+			assert.Len(t, res.Pod.Spec.InitContainers, 1)
 		})
 	}
 }
@@ -135,10 +237,10 @@ func TestPrepareNeverReplacesAValue(t *testing.T) {
 func TestPrepareUnpreparedStripsAForgedAnnotation(t *testing.T) {
 	t.Parallel()
 	bundle, _ := bundleFor(t)
-	pod := testPod(corev1.Container{Name: "app", Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/x"}}})
+	pod := testPod(corev1.Container{Name: "app"})
 	pod.Annotations = map[string]string{PreparedAnnotation: "deadbeef", "other": "kept"}
 
-	res := Prepare(pod, allRegular(), bundle, nil, testSettings)
+	res := Prepare(pod, named("other-container"), bundle, nil, testSettings)
 	assert.False(t, res.Prepared)
 	assert.Equal(t, map[string]string{"other": "kept"}, res.Pod.Annotations)
 }
@@ -187,11 +289,13 @@ func TestPrepareSelection(t *testing.T) {
 		assert.NotEmpty(t, envMap(res.Pod.Spec.Containers[1])["SSL_CERT_FILE"])
 		assert.NotEmpty(t, envMap(res.Pod.Spec.InitContainers[1])["SSL_CERT_FILE"])
 	})
-	t.Run("an unselected container's settings do not block", func(t *testing.T) {
+	t.Run("an unselected container gets no copy step", func(t *testing.T) {
 		p := pod.DeepCopy()
 		p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/x"}}
 		res := Prepare(p, named("sidecar"), bundle, nil, testSettings)
 		assert.True(t, res.Prepared)
+		assert.Len(t, res.Pod.Spec.InitContainers, 2)
+		assert.Equal(t, "/x", envMap(res.Pod.Spec.Containers[0])["SSL_CERT_FILE"])
 	})
 	t.Run("no name matches", func(t *testing.T) {
 		res := Prepare(pod, named("other"), bundle, nil, testSettings)

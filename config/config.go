@@ -176,6 +176,8 @@ type SandboxTrustWebhookConfig struct {
 	BundleKey       string `mapstructure:"bundleKey"`
 	// InitImage holds sandbox-trust-init and the system root bundle.
 	InitImage string `mapstructure:"initImage"`
+	// NSSInitImage runs certutil for Chromium; empty uses the workload's image.
+	NSSInitImage string `mapstructure:"nssInitImage"`
 	// GatewayPort is the gateway listener, excluded from mesh sidecars.
 	GatewayPort int `mapstructure:"gatewayPort"`
 }
@@ -538,6 +540,7 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleConfigMap", "sandbox-gateway-trust")
 	viper.SetDefault("sandboxGateway.trustWebhook.bundleKey", "ca.crt")
 	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")
+	viper.SetDefault("sandboxGateway.trustWebhook.nssInitImage", "")
 	viper.SetDefault("sandboxGateway.trustWebhook.gatewayPort", 18443)
 
 	viper.AutomaticEnv()
