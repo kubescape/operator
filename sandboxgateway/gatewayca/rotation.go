@@ -80,7 +80,7 @@ func replaceNow(now time.Time, p Policy, reasons []string) (State, []string, err
 	return State{Current: root, Emergency: true}, reasons, nil
 }
 
-// Reconcile loads or creates the root Secret, applies Plan and writes back a change; losing a write race is an error.
+// Reconcile loads or creates the root Secret, applies Plan and writes back a change; losing a write race returns the winner's state.
 func Reconcile(ctx context.Context, client kubernetes.Interface, namespace string, p Policy, now time.Time) (State, []string, error) {
 	secrets := client.CoreV1().Secrets(namespace)
 	s, err := secrets.Get(ctx, RootSecretName, metav1.GetOptions{})
@@ -113,7 +113,15 @@ func Reconcile(ctx context.Context, client kubernetes.Interface, namespace strin
 	s = s.DeepCopy()
 	s.Data = data
 	delete(s.Annotations, RotateAnnotation)
-	if _, err := secrets.Update(ctx, s, metav1.UpdateOptions{}); err != nil {
+	if _, err := secrets.Update(ctx, s, metav1.UpdateOptions{}); apierrors.IsConflict(err) {
+		// Another replica wrote first: use what it wrote, at once rather than at the next refresh.
+		got, err := secrets.Get(ctx, RootSecretName, metav1.GetOptions{})
+		if err != nil {
+			return State{}, nil, fmt.Errorf("read root secret %s/%s: %w", namespace, RootSecretName, err)
+		}
+		st, err := stateFromSecret(got)
+		return st, []string{"another replica updated the root; using its state"}, err
+	} else if err != nil {
 		return State{}, nil, fmt.Errorf("update root secret %s/%s: %w", namespace, RootSecretName, err)
 	}
 	return next, reasons, nil

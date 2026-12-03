@@ -65,6 +65,8 @@ type Handler struct {
 	minInterval time.Duration
 	now         func() time.Time
 
+	nextGrace time.Duration
+
 	sources  *sourceLimiter
 	limiter  *rate.Limiter
 	inFlight chan struct{}
@@ -150,34 +152,45 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the CA is not ready", http.StatusServiceUnavailable)
 		return
 	}
+	// Before signingRoot, which may list pods: a throttled retry costs the API server nothing.
+	if retry, limited := h.throttled(caller.Node); limited {
+		recentlyIssued(w, retry)
+		return
+	}
 	root := h.signingRoot(r.Context(), state, caller.Node)
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	now := h.now()
-	if prev, ok := h.live[caller.Node]; ok && now.Sub(prev.at) < h.minInterval {
-		retry := h.minInterval - now.Sub(prev.at)
-		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-		http.Error(w, "an intermediate was issued for this node moments ago", http.StatusTooManyRequests)
+	if retry, limited := h.throttledLocked(caller.Node, now); limited {
+		h.mu.Unlock()
+		recentlyIssued(w, retry)
 		return
 	}
 	cert, err := h.issuer.Issue([]byte(req.CSR), caller.Node, root)
-	if errors.Is(err, ErrBadRequest) {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if errors.Is(err, ErrRootExpired) {
-		logger.L().Ctx(r.Context()).Error("sandbox gateway intermediate refused", helpers.Error(err))
-		http.Error(w, "root CA has expired", http.StatusServiceUnavailable)
-		return
-	}
 	if err != nil {
-		logger.L().Ctx(r.Context()).Error("sandbox gateway intermediate: sign", helpers.Error(err))
-		http.Error(w, "cannot sign now", http.StatusInternalServerError)
+		h.mu.Unlock()
+		switch {
+		case errors.Is(err, ErrBadRequest):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrRootExpired):
+			logger.L().Ctx(r.Context()).Error("sandbox gateway intermediate refused", helpers.Error(err))
+			http.Error(w, "root CA has expired", http.StatusServiceUnavailable)
+		default:
+			logger.L().Ctx(r.Context()).Error("sandbox gateway intermediate: sign", helpers.Error(err))
+			http.Error(w, "cannot sign now", http.StatusInternalServerError)
+		}
 		return
+	}
+	for node, is := range h.live {
+		if !now.Before(is.until) {
+			delete(h.live, node)
+		}
 	}
 	prev, replaced := h.live[caller.Node]
 	h.live[caller.Node] = issuance{pod: caller.Pod, serial: cert.SerialNumber.Text(16), at: now, until: cert.NotAfter}
+	// Unlocked before the response is written, so a slow client holds up no other node.
+	h.mu.Unlock()
+
 	fields := []helpers.IDetails{
 		helpers.String("node", caller.Node), helpers.String("pod", caller.Pod),
 		helpers.String("serial", cert.SerialNumber.Text(16)), helpers.String("notAfter", cert.NotAfter.Format(time.RFC3339)),
@@ -197,9 +210,33 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) throttled(node string) (time.Duration, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.throttledLocked(node, h.now())
+}
+
+// throttledLocked reports how long until node may get another intermediate; h.mu must be held.
+func (h *Handler) throttledLocked(node string, now time.Time) (time.Duration, bool) {
+	prev, ok := h.live[node]
+	if !ok || now.Sub(prev.at) >= h.minInterval {
+		return 0, false
+	}
+	return h.minInterval - now.Sub(prev.at), true
+}
+
+func recentlyIssued(w http.ResponseWriter, retry time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+	http.Error(w, "an intermediate was issued for this node moments ago", http.StatusTooManyRequests)
+}
+
 // signingRoot is the next root once every prepared pod on the node trusts it, else the current one.
+// No node moves to a next root younger than nextGrace, so a replica that has not read it yet signs alike.
 func (h *Handler) signingRoot(ctx context.Context, st State, node string) Root {
 	if st.Next == nil || h.ready == nil {
+		return st.Current
+	}
+	if h.now().Before(st.Next.Cert.NotBefore.Add(clockSkew + h.nextGrace)) {
 		return st.Current
 	}
 	ready, err := h.ready(ctx, node, Fingerprint(st.Next.Cert))

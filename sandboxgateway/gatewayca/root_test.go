@@ -174,3 +174,26 @@ func TestPublishTrustCreatesAndSkipsNoop(t *testing.T) {
 	require.NoError(t, PublishTrust(ctx, client, ns, st, time.Now()))
 	assert.Zero(t, updates, "an unchanged ConfigMap must not be rewritten")
 }
+
+// Losing the create race to another replica reads its ConfigMap back and updates it, instead of failing.
+func TestPublishTrustAfterAnotherReplicaCreatedIt(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: TrustConfigMapName, Namespace: ns},
+		Data:       map[string]string{"other": "kept"},
+	})
+	gets := 0
+	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		gets++
+		if gets == 1 {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, TrustConfigMapName)
+		}
+		return false, nil, nil
+	})
+	cur := newTestRoot(t, time.Hour)
+	require.NoError(t, PublishTrust(ctx, client, ns, State{Current: cur}, time.Now()))
+	cm, err := client.CoreV1().ConfigMaps(ns).Get(ctx, TrustConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, string(encodeCert(cur.Cert)), cm.Data[TrustBundleKey])
+	assert.Equal(t, "kept", cm.Data["other"])
+}

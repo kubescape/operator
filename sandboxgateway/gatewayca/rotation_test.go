@@ -208,16 +208,19 @@ func TestReconcileTriggersAndClearsTheAnnotation(t *testing.T) {
 	assert.NotContains(t, s.Annotations, RotateAnnotation)
 }
 
-// A write that loses to another replica is an error, so the caller keeps its last roots and re-reads.
-func TestReconcileReportsAConflict(t *testing.T) {
+// A write that loses to another replica returns what that replica wrote, read back at once.
+func TestReconcileUsesTheWinnerOnAConflict(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewClientset()
-	_, _, err := Reconcile(ctx, client, ns, testPolicy, time.Now())
+	winner, _, err := Reconcile(ctx, client, ns, testPolicy, time.Now())
 	require.NoError(t, err)
 	setAnnotation(t, client, TriggerPlanned)
 	client.PrependReactor("update", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, RootSecretName, nil)
 	})
-	_, _, err = Reconcile(ctx, client, ns, testPolicy, time.Now())
-	assert.True(t, apierrors.IsConflict(err), "%v", err)
+	got, reasons, err := Reconcile(ctx, client, ns, testPolicy, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, Fingerprint(winner.Current.Cert), Fingerprint(got.Current.Cert))
+	assert.Nil(t, got.Next, "the planned next root this replica made was not written, so it is not used")
+	assert.Contains(t, reasons, "another replica updated the root; using its state")
 }

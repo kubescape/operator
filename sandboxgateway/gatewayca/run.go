@@ -20,11 +20,18 @@ type Config struct {
 	Policy          Policy
 	MinInterval     time.Duration
 	SourceLimit     SourceLimit
-	Refresh         time.Duration // how often the root Secret is re-read and the schedule applied
+	// NextRootGrace keeps every node on the current root this long after the next root is made, so all replicas have read it.
+	NextRootGrace time.Duration
+	Refresh       time.Duration // how often the root Secret is re-read and the schedule applied
 }
+
+const defaultRefresh = time.Minute
 
 // Run sets up the roots, retrying every retry until RBAC allows it, then serves and refreshes until ctx ends.
 func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *Store, retry time.Duration) error {
+	if cfg.Refresh <= 0 {
+		cfg.Refresh = defaultRefresh
+	}
 	for {
 		err := refresh(ctx, client, cfg, store)
 		if err == nil {
@@ -56,6 +63,7 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 	}()
 	issuer := NewIssuer(cfg.IntermediateTTL, nil)
 	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval).LimitSources(cfg.SourceLimit)
+	h.nextGrace = cfg.NextRootGrace
 	return Serve(ctx, cfg.Addr, h, cfg.ServiceNames)
 }
 

@@ -50,10 +50,15 @@ func PublishTrust(ctx context.Context, client kubernetes.Interface, namespace st
 	cm, err := cms.Get(ctx, TrustConfigMapName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: TrustConfigMapName, Namespace: namespace}, Data: want}
-		if _, err = cms.Create(ctx, cm, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("create %s/%s: %w", namespace, TrustConfigMapName, err)
+		_, err = cms.Create(ctx, cm, metav1.CreateOptions{})
+		if !apierrors.IsAlreadyExists(err) {
+			if err != nil {
+				return fmt.Errorf("create %s/%s: %w", namespace, TrustConfigMapName, err)
+			}
+			return nil
 		}
-		return nil
+		// Another replica created it first: read it back and update it below.
+		cm, err = cms.Get(ctx, TrustConfigMapName, metav1.GetOptions{})
 	}
 	if err != nil {
 		return fmt.Errorf("read %s/%s: %w", namespace, TrustConfigMapName, err)

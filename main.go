@@ -358,6 +358,7 @@ func runSandboxGatewayCA(ctx context.Context, client kubernetes.Interface, opera
 		Policy:          gatewayca.Policy{RootTTL: gw.RootTTL, RotateBefore: gw.RootRotateBefore, Overlap: gw.RootOverlap},
 		MinInterval:     30 * time.Second,
 		SourceLimit:     gatewayca.SourceLimit{PerSecond: gw.IssuerSourceRate, Burst: gw.IssuerSourceBurst, MaxSources: gw.IssuerMaxSources},
+		NextRootGrace:   gw.RootNextGrace,
 		Refresh:         time.Minute,
 	}
 	handleServerExit(ctx, "sandbox gateway CA", gatewayca.Run(ctx, client, cfg, store, time.Minute), stop)

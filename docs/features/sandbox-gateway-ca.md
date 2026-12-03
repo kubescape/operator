@@ -47,7 +47,10 @@ can read it too, so turn on envelope encryption of Secrets on the cluster.
 ## Rotation
 
 The operator re-reads the Secret every minute and applies the schedule. Every
-change is logged with the fingerprints involved.
+change is logged with the fingerprints involved. When another replica updated
+the Secret first, the write fails with a conflict and the operator reads the
+Secret back at once and uses that replica's state, instead of keeping its own
+until the next minute.
 
 - **Planned.** When the signing root has less than `rootRotateBefore` (120
   days) left, the operator makes the next root and publishes both. Pods read
@@ -56,7 +59,10 @@ change is logged with the fingerprints involved.
   root's expiry) a node's intermediate is signed by the next root only once
   every prepared pod on the node lists the next root in its
   `sandbox.kubescape.io/gateway-prepared` annotation; until then it stays on
-  the current root. Pods the webhook did not prepare are never bound, so they
+  the current root. No node moves in the first `rootNextGrace` (2 minutes)
+  after the next root was made, so every replica has read it before any node
+  is signed by it; without leader election, replicas read the Secret up to a
+  minute apart. Pods the webhook did not prepare are never bound, so they
   do not hold a node back. When the window ends the next root signs
   everywhere, and the old root stays in the bundle as `previous.crt` until it
   expires. Pods that did not restart by then fail to verify the gateway's
@@ -86,10 +92,12 @@ The operator writes the ConfigMap `sandbox-gateway-trust` in its namespace:
 | `rotation.json` | `{"currentRoot": "<sha256>", "nextRoot": "<sha256>" or null, "windowEnds": "<RFC 3339>" or null, "emergency": false}` | node-agent |
 
 A fingerprint is the SHA-256 of the certificate's DER, in lower-case hex.
-Other keys in the ConfigMap are kept.
+Other keys in the ConfigMap are kept. A replica that loses the race to create
+it reads it back and updates it.
 
 The trust webhook mounts the bundle from a ConfigMap in the pod's own
-namespace. Every 30 seconds the operator writes the same `ca.crt` into the
+namespace. At start, as soon as the caches have synced and the CA is ready,
+and then every 30 seconds, the operator writes the same `ca.crt` into the
 bundle ConfigMap of each namespace that an active `SandboxPolicy` or
 `ClusterSandboxPolicy` with an `http` section covers, creating it (labelled
 `sandbox.kubescape.io/gateway-trust-bundle: "true"`) when missing. The webhook
@@ -151,6 +159,12 @@ are tracked; past that the least recently seen one is forgotten, and comes
 back with a full bucket. It slows a flood from a few addresses; it does not
 stop one from many, which is what the NetworkPolicy below is for.
 
+The 30-second limit is checked before the readiness check (which lists the
+node's pods), so a throttled retry costs the API server nothing, and again
+under the lock before the intermediate is recorded. The lock is released
+before the response is written, so a client that stops reading holds up no
+other node, and records of expired intermediates are dropped on each issue.
+
 The record of each node's last intermediate, the 30-second limit and the
 rate limits are in memory and per replica. Nothing is revoked: an older intermediate stays valid
 until it expires.
@@ -184,6 +198,7 @@ hours and whenever the signing root changes. The node controller trusts
 | `issuerSourceRate` | `1` (requests a second from one source address) |
 | `issuerSourceBurst` | `5` |
 | `issuerMaxSources` | `4096` |
+| `rootNextGrace` | `2m` |
 
 RBAC the operator needs:
 

@@ -202,7 +202,7 @@ func TestLoadConfig(t *testing.T) {
 					RootTTL:          365 * 24 * time.Hour,
 					RootRotateBefore: 120 * 24 * time.Hour,
 					RootOverlap:      90 * 24 * time.Hour,
-					IssuerSourceRate: 1, IssuerSourceBurst: 5, IssuerMaxSources: 4096,
+					IssuerSourceRate: 1, IssuerSourceBurst: 5, IssuerMaxSources: 4096, RootNextGrace: 2 * time.Minute,
 					TrustWebhook: SandboxTrustWebhookConfig{
 						BundleConfigMap: "sandbox-gateway-trust",
 						BundleKey:       "ca.crt",
