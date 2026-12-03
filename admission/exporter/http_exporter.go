@@ -2,6 +2,7 @@ package exporters
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -353,7 +354,7 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		bodyReader := bytes.NewReader(bodyBytes)
-		req, err := http.NewRequest(exporter.config.Method, targetURL, bodyReader)
+		req, err := http.NewRequestWithContext(context.TODO(), exporter.config.Method, targetURL, bodyReader)
 		if err != nil {
 			logger.L().Error("failed to create HTTP request", helpers.Error(err))
 			return
@@ -396,8 +397,11 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 			delay = exporter.computeBackoff(attempt, resp)
 		}
 
-		// Discard and close response body
-		_, _ = io.Copy(io.Discard, resp.Body)
+		// Capture up to 4 KiB of the error response for diagnostics, then drain and close the body
+		errBodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			logger.L().Error("failed to clear response body", helpers.Error(err))
+		}
 		_ = resp.Body.Close()
 
 		if retryable && attempt < maxRetries {
@@ -405,7 +409,8 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 				helpers.Int("status", statusCode),
 				helpers.Int("attempt", attempt+1),
 				helpers.Int("maxRetries", maxRetries),
-				helpers.String("backoff", delay.String()))
+				helpers.String("backoff", delay.String()),
+				helpers.String("response", string(errBodyBytes)))
 			if exporter.sleepFn != nil {
 				exporter.sleepFn(delay)
 			}
@@ -415,10 +420,12 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 		if retryable {
 			logger.L().Error("received transient non-2xx status code, retries exhausted",
 				helpers.Int("status", statusCode),
-				helpers.Int("attempts", attempt+1))
+				helpers.Int("attempts", attempt+1),
+				helpers.String("response", string(errBodyBytes)))
 		} else {
 			logger.L().Error("received non-retryable non-2xx status code",
-				helpers.Int("status", statusCode))
+				helpers.Int("status", statusCode),
+				helpers.String("response", string(errBodyBytes)))
 		}
 		return
 	}
