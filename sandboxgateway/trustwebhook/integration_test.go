@@ -43,7 +43,9 @@ import (
 const (
 	itOperatorNS = "kubescape"
 	itInitImage  = "sandbox-trust-init:it"
+	itNSSImage   = "sandbox-nss:it"
 	itWorkload   = "docker.io/library/busybox:1.37"
+	itNoShell    = "registry.k8s.io/pause:3.10"
 )
 
 // recorder is a stand-in mesh injector: it records the annotations it saw and adds a sidecar.
@@ -76,24 +78,48 @@ func (r *recorder) get(c string) (map[string]string, bool) {
 	return a, ok
 }
 
-// buildInitImage builds the init binary into a local image and returns its name.
-func buildInitImage(t *testing.T, ctx context.Context) string {
+// warnings collects the admission warnings the API server returns.
+type warnings struct {
+	mu   sync.Mutex
+	text []string
+}
+
+func (w *warnings) HandleWarningHeaderWithContext(_ context.Context, _ int, _ string, text string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.text = append(w.text, text)
+}
+
+func (w *warnings) take() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.text
+	w.text = nil
+	return out
+}
+
+// buildImages builds the init binary's image and an image with a shell and certutil.
+func buildImages(t *testing.T, ctx context.Context) []string {
 	t.Helper()
 	dir := t.TempDir()
 	cmd := exec.Command("go", "build", "-o", filepath.Join(dir, "sandbox-trust-init"), "../../cmd/sandbox-trust-init")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
-	dockerfile := "FROM gcr.io/distroless/static-debian13:nonroot\nCOPY sandbox-trust-init /usr/bin/sandbox-trust-init\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0o600))
 	p, err := testcontainers.NewDockerProvider()
 	require.NoError(t, err)
 	defer func() { _ = p.Close() }()
-	repo, tag, _ := strings.Cut(itInitImage, ":")
-	_, err = p.BuildImage(ctx, &testcontainers.ContainerRequest{FromDockerfile: testcontainers.FromDockerfile{
-		Context: dir, Repo: repo, Tag: tag, KeepImage: true}})
-	require.NoError(t, err)
-	return itInitImage
+	for image, dockerfile := range map[string]string{
+		itInitImage: "FROM gcr.io/distroless/static-debian13:nonroot\nCOPY sandbox-trust-init /usr/bin/sandbox-trust-init\n",
+		itNSSImage:  "FROM docker.io/library/alpine:3.20\nRUN apk add --no-cache nss-tools\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0o600))
+		repo, tag, _ := strings.Cut(image, ":")
+		_, err = p.BuildImage(ctx, &testcontainers.ContainerRequest{FromDockerfile: testcontainers.FromDockerfile{
+			Context: dir, Repo: repo, Tag: tag, KeepImage: true}})
+		require.NoError(t, err)
+	}
+	return []string{itInitImage, itNSSImage}
 }
 
 func TestIntegrationTrustWebhook(t *testing.T) {
@@ -110,12 +136,16 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 	k3sC, err := k3s.Run(ctx, "docker.io/rancher/k3s:v1.31.4-k3s1", testcontainers.WithHostPortAccess(port))
 	testcontainers.CleanupContainer(t, k3sC)
 	require.NoError(t, err)
-	require.NoError(t, k3sC.LoadImages(ctx, buildInitImage(t, ctx)))
+	require.NoError(t, k3sC.LoadImages(ctx, buildImages(t, ctx)...))
 	kubeconfig, err := k3sC.GetKubeConfig(ctx)
 	require.NoError(t, err)
 	cfg, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
 	require.NoError(t, err)
 	admin := kubernetes.NewForConfigOrDie(cfg)
+	warned := &warnings{}
+	warnedCfg := rest.CopyConfig(cfg)
+	warnedCfg.WarningHandlerWithContext = warned
+	creator := kubernetes.NewForConfigOrDie(warnedCfg)
 
 	installCRDs(t, ctx, cfg)
 	seedRBAC(t, ctx, admin)
@@ -140,6 +170,7 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 	source := NewClusterSource(kubernetes.NewForConfigOrDie(asOperator), dynamic.NewForConfigOrDie(asOperator), settings.BundleConfigMap, settings.BundleKey, 0)
 	source.Start(ctx)
 	require.Eventually(t, source.Synced, time.Minute, 100*time.Millisecond, "informers sync under the chart's RBAC")
+	StartReporter(ctx, kubernetes.NewForConfigOrDie(asOperator), 0)
 
 	istio := &recorder{seen: map[string]map[string]string{}}
 	mux := http.NewServeMux()
@@ -214,7 +245,9 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 	t.Run("the shipped name runs before the injector", func(t *testing.T) {
 		defer register("0-kubescape-sandbox-gateway-trust")()
 
-		pod := createPod(t, ctx, admin, "team", "agent", map[string]string{"app": "agent", "case": "agent"}, marker)
+		warned.take()
+		pod := createPod(t, ctx, creator, "team", "agent", map[string]string{"app": "agent", "case": "agent"}, marker)
+		assert.Empty(t, warned.take(), "reinvocation keeps the webhook's own init container")
 		seen, ok := istio.get("agent")
 		require.True(t, ok)
 		assert.Equal(t, "18443", seen[IstioExcludeOutboundPorts], "the injector sees the exclusion")
@@ -230,7 +263,7 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 		assert.Empty(t, envMap(pod.Spec.Containers[1]), "the injector's sidecar, added after, is not touched")
 
 		// The init container ran: the workload reads a bundle holding the gateway root.
-		logs := waitForLogs(t, ctx, admin, "team", "agent", "app")
+		logs := waitForLogs(t, ctx, admin, "team", "agent", "app", "truststore present")
 		assert.Contains(t, logs, "gateway root found")
 		assert.Contains(t, logs, "truststore present")
 
@@ -246,6 +279,88 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, early.UID, got.UID)
 		assert.Empty(t, got.Spec.InitContainers, "a pod created before its policy is never changed")
+	})
+
+	t.Run("a forged init container and annotation are replaced", func(t *testing.T) {
+		defer register("0-kubescape-sandbox-gateway-trust")()
+		warned.take()
+		script := `grep -qF "$MARKER" "$SSL_CERT_FILE" && echo gateway root found; sleep 3600`
+		pod, err := creator.CoreV1().Pods("team").Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "forged", Labels: map[string]string{"app": "agent", "case": "forged"},
+				Annotations: map[string]string{PreparedAnnotation: "deadbeef"}},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: InitContainerName, Image: itWorkload, Command: []string{"true"}}},
+				Containers: []corev1.Container{{Name: "app", Image: itWorkload, Command: []string{"sh", "-c", script},
+					Env: []corev1.EnvVar{{Name: "MARKER", Value: marker}}}},
+			},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, warned.take(), "sandbox gateway: replaced a "+InitContainerName+" init container the webhook did not set")
+		assert.Equal(t, trustbundle.PreparedValue(roots), pod.Annotations[PreparedAnnotation])
+		require.Len(t, pod.Spec.InitContainers, 1)
+		assert.Equal(t, itInitImage, pod.Spec.InitContainers[0].Image)
+		logs := waitForLogs(t, ctx, admin, "team", "forged", "app", "gateway root found")
+		assert.Contains(t, logs, "gateway root found")
+
+		// Unselected, the same forgery only loses its annotation.
+		web, err := creator.CoreV1().Pods("team").Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "forged-web", Labels: map[string]string{"app": "web"}, Annotations: map[string]string{PreparedAnnotation: "deadbeef"}},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: InitContainerName, Image: itWorkload, Command: []string{"true"}}},
+				Containers:     []corev1.Container{{Name: "app", Image: itWorkload, Command: []string{"sleep", "3600"}}},
+			},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		assert.NotContains(t, web.Annotations, PreparedAnnotation)
+		assert.Equal(t, itWorkload, web.Spec.InitContainers[0].Image)
+	})
+
+	t.Run("the copy step keeps the image's roots, needs no shell, and reports", func(t *testing.T) {
+		defer register("0-kubescape-sandbox-gateway-trust")()
+		_, err := admin.CoreV1().ConfigMaps("team").Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "java"}, Data: map[string]string{"opts": "-Xmx64m"}}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		script := `orig=$(sed -n 2p /etc/ssl/certs/ca-certificates.crt); grep -qF "$orig" "$SSL_CERT_FILE" && echo image roots kept; ` +
+			`grep -qF "$MARKER" "$SSL_CERT_FILE" && echo gateway root found; echo "java=$JAVA_TOOL_OPTIONS"; ` +
+			`certutil -L -d sql:/home/user/.pki/nssdb | grep -q "kubescape sandbox gateway" && echo nss imported; echo done; sleep 3600`
+		_, err = admin.CoreV1().Pods("team").Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "extend", Labels: map[string]string{"app": "agent", "case": "extend"},
+				Annotations: map[string]string{NSSHomeAnnotation: "/home/user"}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "app", Image: itNSSImage, Command: []string{"sh", "-c", script},
+					SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(1000))},
+					Env: []corev1.EnvVar{{Name: "MARKER", Value: marker}, {Name: "SSL_CERT_FILE", Value: "/etc/ssl/certs/ca-certificates.crt"},
+						{Name: "JAVA_TOOL_OPTIONS", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "java"}, Key: "opts"}}}}},
+				{Name: "noshell", Image: itNoShell, Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/etc/absent.pem"}}},
+			}},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		logs := waitForLogs(t, ctx, admin, "team", "extend", "app", "done")
+		assert.Contains(t, logs, "image roots kept")
+		assert.Contains(t, logs, "gateway root found")
+		assert.Contains(t, logs, "java=-Xmx64m -Djavax.net.ssl.trustStore="+TrustDir+"/c0/truststore.p12", "the later definition expands the referenced one")
+		assert.Contains(t, logs, "nss imported")
+
+		var pod *corev1.Pod
+		require.Eventually(t, func() bool {
+			pod, err = admin.CoreV1().Pods("team").Get(ctx, "extend", metav1.GetOptions{})
+			return err == nil && pod.Status.Phase == corev1.PodRunning
+		}, 2*time.Minute, time.Second, "an image without a shell still starts")
+		var noShellCopy *corev1.ContainerStateTerminated
+		for _, st := range pod.Status.InitContainerStatuses {
+			if st.Name == InitContainerName+"-1" {
+				noShellCopy = st.State.Terminated
+			}
+		}
+		require.NotNil(t, noShellCopy)
+		assert.Equal(t, int32(0), noShellCopy.ExitCode)
+		assert.True(t, strings.HasPrefix(noShellCopy.Message, trustbundle.FallbackPrefix+"SSL_CERT_FILE=/etc/absent.pem"), noShellCopy.Message)
+
+		require.Eventually(t, func() bool {
+			events, err := admin.CoreV1().Events("team").List(ctx, metav1.ListOptions{FieldSelector: "involvedObject.name=extend,reason=" + FallbackReason})
+			return err == nil && len(events.Items) == 1 && strings.Contains(events.Items[0].Message, "/etc/absent.pem")
+		}, time.Minute, time.Second, "the fallback is reported as an event on the pod")
 	})
 }
 
@@ -264,13 +379,13 @@ func createPod(t *testing.T, ctx context.Context, admin kubernetes.Interface, ns
 	return pod
 }
 
-func waitForLogs(t *testing.T, ctx context.Context, admin kubernetes.Interface, ns, pod, container string) string {
+func waitForLogs(t *testing.T, ctx context.Context, admin kubernetes.Interface, ns, pod, container, want string) string {
 	t.Helper()
 	var logs string
 	require.Eventually(t, func() bool {
 		raw, err := admin.CoreV1().Pods(ns).GetLogs(pod, &corev1.PodLogOptions{Container: container}).DoRaw(ctx)
 		logs = string(raw)
-		return err == nil && strings.Contains(logs, "truststore present")
+		return err == nil && strings.Contains(logs, want)
 	}, 3*time.Minute, time.Second, "pod logs: %s", logs)
 	return logs
 }
@@ -310,6 +425,8 @@ func seedRBAC(t *testing.T, ctx context.Context, admin kubernetes.Interface) {
 		{APIGroups: []string{"kubescape.io"}, Resources: []string{"sandboxpolicies", "clustersandboxpolicies"}, Verbs: []string{"get", "list", "watch"}},
 		{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get", "list", "watch"}},
 		{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{"sandbox-gateway-trust"}, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create", "patch"}},
 	}}, metav1.CreateOptions{})
 	require.NoError(t, err)
 	_, err = admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "operator-sandbox-trust"},

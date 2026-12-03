@@ -193,11 +193,22 @@ func TestLoadConfig(t *testing.T) {
 						},
 					},
 				},
-				SandboxGateway: SandboxGatewayConfig{TrustWebhook: SandboxTrustWebhookConfig{
-					BundleConfigMap: "sandbox-gateway-trust",
-					BundleKey:       "ca.crt",
-					GatewayPort:     18443,
-				}},
+				SandboxGateway: SandboxGatewayConfig{
+					IssuerPort:       8446,
+					ServiceAccount:   "sandbox-gateway",
+					DaemonSet:        "sandbox-gateway",
+					ServiceName:      "operator",
+					IntermediateTTL:  24 * time.Hour,
+					RootTTL:          365 * 24 * time.Hour,
+					RootRotateBefore: 120 * 24 * time.Hour,
+					RootOverlap:      90 * 24 * time.Hour,
+					IssuerSourceRate: 1, IssuerSourceBurst: 5, IssuerMaxSources: 4096, RootNextGrace: 2 * time.Minute,
+					TrustWebhook: SandboxTrustWebhookConfig{
+						BundleConfigMap: "sandbox-gateway-trust",
+						BundleKey:       "ca.crt",
+						GatewayPort:     18443,
+					},
+				},
 			},
 		},
 	}
@@ -725,14 +736,33 @@ func TestSandboxGatewayEnabled(t *testing.T) {
 	}
 }
 
+func TestLoadConfigSandboxGatewayOverride(t *testing.T) {
+	viper.Reset()
+	defer viper.Reset()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"),
+		[]byte(`{"sandboxGateway":{"issuerPort":9000,"daemonSet":"gw","intermediateTTL":"2h","rootOverlap":"720h","issuerSourceRate":0.5,"issuerSourceBurst":2}}`), 0600))
+	cfg, err := LoadConfig(dir)
+	require.NoError(t, err)
+	assert.Equal(t, 9000, cfg.SandboxGateway.IssuerPort)
+	assert.Equal(t, "gw", cfg.SandboxGateway.DaemonSet)
+	assert.Equal(t, "sandbox-gateway", cfg.SandboxGateway.ServiceAccount)
+	assert.Equal(t, 2*time.Hour, cfg.SandboxGateway.IntermediateTTL)
+	assert.Equal(t, 720*time.Hour, cfg.SandboxGateway.RootOverlap)
+	assert.Equal(t, 120*24*time.Hour, cfg.SandboxGateway.RootRotateBefore)
+	assert.Equal(t, 0.5, cfg.SandboxGateway.IssuerSourceRate)
+	assert.Equal(t, 2, cfg.SandboxGateway.IssuerSourceBurst)
+	assert.Equal(t, 4096, cfg.SandboxGateway.IssuerMaxSources)
+}
+
 func TestLoadConfigSandboxTrustWebhook(t *testing.T) {
 	viper.Reset()
 	defer viper.Reset()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(
-		`{"sandboxGateway":{"trustWebhook":{"bundleConfigMap":"gw-bundle","initImage":"quay.io/kubescape/operator:v1"}}}`), 0600))
+		`{"sandboxGateway":{"trustWebhook":{"bundleConfigMap":"gw-bundle","initImage":"quay.io/kubescape/operator:v1","nssInitImage":"nss:1"}}}`), 0600))
 	cfg, err := LoadConfig(dir)
 	require.NoError(t, err)
-	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", GatewayPort: 18443},
+	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", NSSInitImage: "nss:1", GatewayPort: 18443},
 		cfg.SandboxGateway.TrustWebhook)
 }

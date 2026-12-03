@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,6 +89,23 @@ func TestHandlerPatchesSelectedPod(t *testing.T) {
 	assert.Equal(t, fingerprint, got.Annotations[PreparedAnnotation])
 }
 
+// The report label reaches the pod, with and without labels of its own, so the fallback reporter sees it.
+func TestHandlerPatchesTheReportLabel(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular(), bundle: bundle, found: true})
+	for name, podLabels := range map[string]map[string]string{"no labels": nil, "own labels": {"app": "agent"}} {
+		pod := testPod(corev1.Container{Name: "app", Image: "agent:1", Env: []corev1.EnvVar{{Name: "SSL_CERT_FILE", Value: "/etc/own.pem"}}})
+		pod.Labels = podLabels
+		got := applyPatch(t, pod, review(t, h, "Pod", admissionv1.Create, pod).Patch)
+		assert.Equal(t, Prepare(pod, allRegular(), bundle, nil, testSettings).Pod, got, name)
+		assert.Equal(t, "true", got.Labels[ReportLabel], name)
+		if podLabels != nil {
+			assert.Equal(t, "agent", got.Labels["app"], name)
+		}
+	}
+}
+
 func TestHandlerPatchesExistingFields(t *testing.T) {
 	t.Parallel()
 	bundle, _ := bundleFor(t)
@@ -132,6 +150,53 @@ func TestHandlerLeavesPodsAlone(t *testing.T) {
 	}
 }
 
+// A pod the webhook could not prepare loses a prepared annotation it brought, so node-agent never binds it.
+func TestHandlerStripsForgedAnnotationWhenUnprepared(t *testing.T) {
+	t.Parallel()
+	for name, source := range map[string]fakeSource{
+		"no bundle":        {synced: true, sel: allRegular()},
+		"cache not synced": {sel: allRegular()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pod := testPod(corev1.Container{Name: "app"})
+			pod.Annotations = map[string]string{PreparedAnnotation: "deadbeef", "other": "kept"}
+			resp := review(t, NewHandler(testSettings, source), "Pod", admissionv1.Create, pod)
+			require.NotNil(t, resp.Patch)
+			got := applyPatch(t, pod, resp.Patch)
+			assert.NotContains(t, got.Annotations, PreparedAnnotation)
+			assert.Equal(t, "kept", got.Annotations["other"])
+		})
+	}
+}
+
+// On the error paths no pod keeps the annotation, not even one with the webhook's own init container.
+func TestHandlerStripsAnnotationOfAForgedInitContainer(t *testing.T) {
+	t.Parallel()
+	_, fingerprint := bundleFor(t)
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular()})
+	forged := forgedPod(fingerprint, func(c *corev1.Container, _ *corev1.Pod) {
+		*c = corev1.Container{Name: InitContainerName, Image: "busybox", Command: []string{"true"}}
+	})
+	own := forgedPod(fingerprint, func(*corev1.Container, *corev1.Pod) {})
+	unselected := NewHandler(testSettings, fakeSource{synced: true})
+	for name, tc := range map[string]struct {
+		h   *Handler
+		pod *corev1.Pod
+	}{
+		"forged, no bundle":     {h, forged},
+		"own, no bundle":        {h, own},
+		"forged, not selected":  {unselected, forged},
+		"own, not selected":     {unselected, own},
+		"own, cache not synced": {NewHandler(testSettings, fakeSource{sel: allRegular()}), own},
+	} {
+		resp := review(t, tc.h, "Pod", admissionv1.Create, tc.pod)
+		require.NotNil(t, resp.Patch, name)
+		assert.NotContains(t, applyPatch(t, tc.pod, resp.Patch).Annotations, PreparedAnnotation, name)
+		assert.Contains(t, resp.Warnings, forgedAnnotationWarning, name)
+	}
+}
+
 func TestHandlerRejectsBadBodies(t *testing.T) {
 	t.Parallel()
 	h := NewHandler(testSettings, fakeSource{})
@@ -142,4 +207,40 @@ func TestHandlerRejectsBadBodies(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 		})
 	}
+}
+
+// Only a body over the limit is 413; another read error is 400.
+func TestHandlerBodyErrors(t *testing.T) {
+	t.Parallel()
+	h := NewHandler(testSettings, fakeSource{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, Path, bytes.NewReader(make([]byte, maxReviewBytes+1))))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, Path, iotest.ErrReader(errors.New("connection reset"))))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+// A Pod kind in another API group is not a pod.
+func TestHandlerIgnoresAPodKindInAnotherGroup(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular(), bundle: bundle, found: true})
+	raw, err := json.Marshal(testPod(corev1.Container{Name: "app"}))
+	require.NoError(t, err)
+	resp := h.review(t.Context(), &admissionv1.AdmissionRequest{UID: "u", Kind: metav1.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Pod"},
+		Operation: admissionv1.Create, Object: runtime.RawExtension{Raw: raw}})
+	assert.Nil(t, resp.Patch)
+	assert.True(t, resp.Allowed)
+}
+
+// A short fingerprint from the RequireRoots callback is reported, not a panic.
+func TestHandlerShortRequiredFingerprint(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular(), bundle: bundle, found: true}).
+		RequireRoots(func() ([]string, bool) { return []string{"abc"}, true })
+	resp := review(t, h, "Pod", admissionv1.Create, testPod(corev1.Container{Name: "app"}))
+	assert.Nil(t, resp.Patch)
+	assert.Contains(t, resp.Warnings[0], "lacks the gateway root abc")
 }

@@ -27,7 +27,7 @@ func TestBuildWritesEveryFile(t *testing.T) {
 	system := writeTemp(t, dir, "system.pem", sys1.PEM+sys2.PEM)
 	ca := writeTemp(t, dir, "ca.crt", gw.PEM)
 
-	warning, err := Build(ca, system, out)
+	warning, err := Build(ca, system, out, "", "", nil)
 	require.NoError(t, err)
 	assert.Empty(t, warning)
 
@@ -55,7 +55,7 @@ func TestBuildWithoutCAKeepsSystemRoots(t *testing.T) {
 			if caData != nil {
 				writeTemp(t, dir, "ca.crt", *caData)
 			}
-			warning, err := Build(ca, system, out)
+			warning, err := Build(ca, system, out, "", "", nil)
 			require.NoError(t, err)
 			assert.True(t, strings.HasPrefix(warning, "gateway CA not added"), warning)
 			assert.Equal(t, sys.PEM, read(t, out, trustbundle.BundleFile))
@@ -64,13 +64,41 @@ func TestBuildWithoutCAKeepsSystemRoots(t *testing.T) {
 	}
 }
 
+// The mounted bundle must hold every root the prepared annotation lists; extra roots from a rotation are fine.
+func TestBuildChecksTheExpectedRoots(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cur, next, other := testca.New(t, "current"), testca.New(t, "next"), testca.New(t, "other")
+	fp := func(c testca.Cert) string {
+		roots, err := trustbundle.ParseRoots([]byte(c.PEM))
+		require.NoError(t, err)
+		return trustbundle.Fingerprint(roots[0])
+	}
+	system := writeTemp(t, dir, "system.pem", testca.New(t, "public").PEM)
+	both := writeTemp(t, dir, "both.crt", cur.PEM+next.PEM)
+
+	warning, err := Build(both, system, t.TempDir(), "", "", []string{fp(cur)})
+	require.NoError(t, err, "a next root added after admission is allowed")
+	assert.Empty(t, warning)
+	_, err = Build(both, system, t.TempDir(), "", "", []string{fp(cur), fp(next)})
+	require.NoError(t, err)
+
+	_, err = Build(both, system, t.TempDir(), "", "", []string{fp(cur), fp(other)})
+	require.Error(t, err, "an annotated root missing from the mount fails")
+	assert.Contains(t, err.Error(), fp(other))
+
+	warning, err = Build(filepath.Join(dir, "absent.crt"), system, t.TempDir(), "", "", []string{fp(cur)})
+	require.NoError(t, err, "a missing CA stays a warning")
+	assert.True(t, strings.HasPrefix(warning, "gateway CA not added"), warning)
+}
+
 func TestBuildFailsWithoutSystemRoots(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	ca := writeTemp(t, dir, "ca.crt", testca.New(t, "gw").PEM)
-	_, err := Build(ca, filepath.Join(dir, "absent.pem"), t.TempDir())
+	_, err := Build(ca, filepath.Join(dir, "absent.pem"), t.TempDir(), "", "", nil)
 	assert.Error(t, err)
-	_, err = Build(ca, writeTemp(t, dir, "empty.pem", ""), t.TempDir())
+	_, err = Build(ca, writeTemp(t, dir, "empty.pem", ""), t.TempDir(), "", "", nil)
 	assert.Error(t, err)
 }
 

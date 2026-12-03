@@ -9,15 +9,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kubescape/operator/sandboxgateway/trustbundle"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
 
 // Build writes ca.crt (the roots), bundle.pem (system roots then the roots) and
-// truststore.p12 (both, for Java) into out. A missing or empty CA file still
-// gets the system roots written, and the problem is returned as a warning.
-func Build(caFile, systemFile, out string) (warning string, err error) {
+// truststore.p12 (both, for Java) into out, and copies helperSrc to helperDst when
+// both are set. A missing or empty CA file still gets the system roots written, and
+// the problem is returned as a warning. A CA file that lacks a root of expect
+// (the fingerprints in the pod's prepared annotation) is an error.
+func Build(caFile, systemFile, out, helperSrc, helperDst string, expect []string) (warning string, err error) {
 	system, err := os.ReadFile(systemFile)
 	if err != nil {
 		return "", fmt.Errorf("reading system roots: %w", err)
@@ -31,6 +34,8 @@ func Build(caFile, systemFile, out string) (warning string, err error) {
 		warning = "gateway CA not added: " + err.Error()
 	} else if roots, err = trustbundle.ParseRoots(data); err != nil {
 		warning = "gateway CA not added: " + err.Error()
+	} else if err := checkExpected(roots, expect); err != nil {
+		return "", err
 	}
 	rootsPEM := encode(roots)
 	bundle := append(bytes.TrimRight(system, "\n"), '\n')
@@ -44,11 +49,41 @@ func Build(caFile, systemFile, out string) (warning string, err error) {
 		filepath.Base(trustbundle.BundleFile):     bundle,
 		filepath.Base(trustbundle.TrustStoreFile): store,
 	} {
-		if err := writeFile(filepath.Join(out, name), data); err != nil {
+		if err := writeFile(filepath.Join(out, name), data, 0o644); err != nil {
+			return "", err
+		}
+	}
+	if helperSrc != "" && helperDst != "" {
+		bin, err := os.ReadFile(helperSrc)
+		if err != nil {
+			return "", fmt.Errorf("reading helper: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(helperDst), 0o755); err != nil {
+			return "", fmt.Errorf("creating helper directory: %w", err)
+		}
+		if err := writeFile(helperDst, bin, 0o755); err != nil {
 			return "", err
 		}
 	}
 	return warning, nil
+}
+
+// checkExpected fails when the mounted roots lack one the annotation lists; extra roots (a rotation's next or previous root) are fine.
+func checkExpected(roots []*x509.Certificate, expect []string) error {
+	have := map[string]bool{}
+	for _, r := range roots {
+		have[trustbundle.Fingerprint(r)] = true
+	}
+	var missing []string
+	for _, fp := range expect {
+		if fp != "" && !have[fp] {
+			missing = append(missing, fp)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("gateway CA lacks root(s) %s that the pod's prepared annotation lists", strings.Join(missing, ","))
+	}
+	return nil
 }
 
 func parseCerts(data []byte) []*x509.Certificate {
@@ -76,9 +111,9 @@ func encode(certs []*x509.Certificate) []byte {
 }
 
 // writeFile writes through a temporary file so a reader never sees a partial file.
-func writeFile(path string, data []byte) error {
+func writeFile(path string, data []byte, mode os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, mode); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {

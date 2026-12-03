@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/operator/sandboxgateway/trustbundle"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -38,6 +40,7 @@ type Source interface {
 type Handler struct {
 	settings Settings
 	source   Source
+	required func() ([]string, bool)
 }
 
 // NewHandler returns the webhook handler.
@@ -45,10 +48,20 @@ func NewHandler(settings Settings, source Source) *Handler {
 	return &Handler{settings: settings, source: source}
 }
 
+// RequireRoots makes the handler prepare a pod only when its namespace's bundle holds every root required returns.
+func (h *Handler) RequireRoots(required func() (fingerprints []string, ready bool)) *Handler {
+	h.required = required
+	return h
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxReviewBytes))
 	if err != nil {
-		http.Error(w, "reading review: "+err.Error(), http.StatusRequestEntityTooLarge)
+		status := http.StatusBadRequest
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "reading review: "+err.Error(), status)
 		return
 	}
 	var review admissionv1.AdmissionReview
@@ -71,7 +84,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
 	resp := &admissionv1.AdmissionResponse{UID: req.UID, Allowed: true}
-	if req.Kind.Kind != "Pod" || req.Operation != admissionv1.Create || req.SubResource != "" {
+	if req.Kind.Group != "" || req.Kind.Kind != "Pod" || req.Operation != admissionv1.Create || req.SubResource != "" {
 		return resp
 	}
 	var pod corev1.Pod
@@ -91,14 +104,15 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 		if !errors.Is(err, errNoSelection) {
 			resp.Warnings = []string{"sandbox gateway: pod not prepared: " + err.Error()}
 		}
+		h.stripForged(&pod, resp)
 		return resp
 	}
 	resp.Warnings = result.Warnings
 	if len(result.Warnings) > 0 {
-		logger.L().Info("sandbox trust webhook: pod not prepared", helpers.String("namespace", namespace),
-			helpers.String("pod", podName(&pod)), helpers.Interface("reasons", result.Warnings))
+		logger.L().Info("sandbox trust webhook: warnings", helpers.String("namespace", namespace), helpers.String("pod", podName(&pod)),
+			helpers.String("prepared", strconv.FormatBool(result.Prepared)), helpers.Interface("warnings", result.Warnings))
 	}
-	patch, err := jsonPatch(&pod, result.Pod)
+	patch, err := podPatch(&pod, result.Pod)
 	if err != nil {
 		logger.L().Error("sandbox trust webhook: building patch", helpers.Error(err))
 		return resp
@@ -110,6 +124,24 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 	return resp
 }
 
+// stripForged removes a prepared annotation from a pod the webhook did not prepare, so node-agent never binds it.
+func (h *Handler) stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionResponse) {
+	// Even next to the webhook's own init container: the annotation is valid only when this review sets it.
+	if _, ok := pod.Annotations[PreparedAnnotation]; !ok {
+		return
+	}
+	out := pod.DeepCopy()
+	delete(out.Annotations, PreparedAnnotation)
+	patch, err := podPatch(pod, out)
+	if err != nil || patch == nil {
+		logger.L().Error("sandbox trust webhook: building patch", helpers.Error(err))
+		return
+	}
+	pt := admissionv1.PatchTypeJSONPatch
+	resp.Patch, resp.PatchType = patch, &pt
+	resp.Warnings = append(resp.Warnings, forgedAnnotationWarning)
+}
+
 func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod) (Result, error) {
 	if !h.source.Synced() {
 		return Result{}, fmt.Errorf("%w: policy cache has not synced", errNoSelection)
@@ -119,7 +151,8 @@ func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod
 		return Result{}, fmt.Errorf("%w: %v", errNoSelection, err)
 	}
 	if sel.Empty() {
-		return Result{Pod: pod}, nil
+		// Unselected: Prepare only drops a forged prepared annotation.
+		return Prepare(pod, sel, nil, nsAnnotations, h.settings), nil
 	}
 	bundle, found, err := h.source.Bundle(ctx, namespace)
 	if err != nil {
@@ -128,7 +161,35 @@ func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod
 	if !found {
 		return Result{}, fmt.Errorf("no ConfigMap %s with key %s in namespace %s", h.settings.BundleConfigMap, h.settings.BundleKey, namespace)
 	}
+	if err := h.checkRoots(bundle); err != nil {
+		return Result{}, fmt.Errorf("ConfigMap %s in namespace %s: %w", h.settings.BundleConfigMap, namespace, err)
+	}
 	return Prepare(pod, sel, bundle, nsAnnotations, h.settings), nil
+}
+
+// checkRoots refuses a bundle that lacks a root the gateway signs with or will sign with.
+func (h *Handler) checkRoots(bundle []byte) error {
+	if h.required == nil {
+		return nil
+	}
+	want, ready := h.required()
+	if !ready {
+		return errors.New("the gateway CA is not ready")
+	}
+	roots, err := trustbundle.ParseRoots(bundle)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, r := range roots {
+		have[trustbundle.Fingerprint(r)] = true
+	}
+	for _, fp := range want {
+		if !have[fp] {
+			return fmt.Errorf("bundle lacks the gateway root %s; it is refreshed within a minute", fp[:min(len(fp), 16)])
+		}
+	}
+	return nil
 }
 
 func podName(pod *corev1.Pod) string {
@@ -144,8 +205,19 @@ type patchOp struct {
 	Value any    `json:"value"`
 }
 
-// jsonPatch replaces each changed top-level field the webhook touches; nil means no change.
-func jsonPatch(before, after *corev1.Pod) ([]byte, error) {
+// podPatch prefers targeted operations and falls back to replacing whole fields.
+func podPatch(before, after *corev1.Pod) ([]byte, error) {
+	patch, err := jsonPatch(before, after)
+	if err == nil {
+		return patch, nil
+	}
+	logger.L().Error("sandbox trust webhook: targeted patch failed; replacing whole fields", helpers.Error(err))
+	return fullPatch(before, after)
+}
+
+// fullPatch replaces each changed top-level field the webhook touches; nil means no change. It is
+// the fallback when jsonPatch cannot express a change, and drops fields this build does not know.
+func fullPatch(before, after *corev1.Pod) ([]byte, error) {
 	var ops []patchOp
 	field := func(path string, absent bool, old, updated any) {
 		if equality.Semantic.DeepEqual(old, updated) {
@@ -157,6 +229,7 @@ func jsonPatch(before, after *corev1.Pod) ([]byte, error) {
 		}
 		ops = append(ops, patchOp{Op: op, Path: path, Value: updated})
 	}
+	field("/metadata/labels", before.Labels == nil, before.Labels, after.Labels)
 	field("/metadata/annotations", before.Annotations == nil, before.Annotations, after.Annotations)
 	field("/spec/volumes", before.Spec.Volumes == nil, before.Spec.Volumes, after.Spec.Volumes)
 	field("/spec/initContainers", before.Spec.InitContainers == nil, before.Spec.InitContainers, after.Spec.InitContainers)
@@ -171,5 +244,5 @@ func jsonPatch(before, after *corev1.Pod) ([]byte, error) {
 func LogStartup(s Settings) {
 	logger.L().Info("sandbox trust webhook enabled", helpers.String("path", Path),
 		helpers.String("bundleConfigMap", s.BundleConfigMap), helpers.String("bundleKey", s.BundleKey),
-		helpers.String("initImage", s.InitImage), helpers.Int("gatewayPort", s.GatewayPort))
+		helpers.String("initImage", s.InitImage), helpers.String("nssInitImage", s.NSSInitImage), helpers.Int("gatewayPort", s.GatewayPort))
 }
