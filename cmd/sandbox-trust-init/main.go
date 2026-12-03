@@ -15,7 +15,7 @@ import (
 const terminationLog = "/dev/termination-log"
 
 const usage = `usage:
-  sandbox-trust-init build --ca FILE --system FILE --out DIR [--helper FILE]
+  sandbox-trust-init build --ca FILE --system FILE --out DIR [--helper FILE] [--expect-roots SHA256,...]
   sandbox-trust-init extend --trust DIR --out DIR
   sandbox-trust-init nss --home DIR --db DIR --ca FILE`
 
@@ -31,6 +31,7 @@ func main() {
 		system := fs.String("system", "", "PEM file with the system roots")
 		out := fs.String("out", "", "directory to write the trust files into")
 		helper := fs.String("helper", "", "where to copy this binary for the later steps")
+		expect := fs.String("expect-roots", "", "comma-separated root fingerprints the CA file must hold")
 		_ = fs.Parse(os.Args[2:])
 		self := ""
 		if *helper != "" {
@@ -39,7 +40,7 @@ func main() {
 				finish(nil, err)
 			}
 		}
-		warning, err := trustinit.Build(*ca, *system, *out, self, *helper)
+		warning, err := trustinit.Build(*ca, *system, *out, self, *helper, strings.Split(*expect, ","))
 		finish(nonEmpty(warning), err)
 	case "extend":
 		trust := fs.String("trust", trustbundle.TrustDir, "directory the build step wrote")

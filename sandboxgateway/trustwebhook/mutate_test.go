@@ -76,7 +76,7 @@ func TestPrepareSetsEachRuntime(t *testing.T) {
 	assert.Equal(t, InitContainerName, init.Name)
 	assert.Equal(t, testSettings.InitImage, init.Image)
 	assert.Equal(t, []string{initBinary, "build", "--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir,
-		"--helper", TrustDir + "/bin/sandbox-trust-init"}, init.Command)
+		"--helper", TrustDir + "/bin/sandbox-trust-init", "--expect-roots", fingerprint}, init.Command)
 	assert.NotContains(t, res.Pod.Labels, ReportLabel, "nothing to report without a copy step")
 
 	require.Len(t, res.Pod.Spec.Volumes, 2)
@@ -272,7 +272,7 @@ func forgedPod(mutate func(init *corev1.Container, pod *corev1.Pod)) *corev1.Pod
 		VolumeMounts: []corev1.VolumeMount{{Name: trustVolumeName, MountPath: TrustDir, ReadOnly: true}}})
 	pod.Annotations = map[string]string{PreparedAnnotation: "deadbeef"}
 	pod.Spec.Volumes = bundleVolumes(testSettings)
-	init := initContainer(testSettings)
+	init := initContainer(testSettings, "deadbeef")
 	mutate(&init, pod)
 	pod.Spec.InitContainers = []corev1.Container{init}
 	return pod
@@ -285,8 +285,11 @@ func TestPrepareReplacesAForgedInitContainer(t *testing.T) {
 		"a no-op of that name": func(c *corev1.Container, _ *corev1.Pod) {
 			*c = corev1.Container{Name: InitContainerName, Image: "busybox", Command: []string{"true"}}
 		},
-		"another image":           func(c *corev1.Container, _ *corev1.Pod) { c.Image = "attacker/init:1" },
-		"another command":         func(c *corev1.Container, _ *corev1.Pod) { c.Command = []string{"/bin/true"} },
+		"another image":   func(c *corev1.Container, _ *corev1.Pod) { c.Image = "attacker/init:1" },
+		"another command": func(c *corev1.Container, _ *corev1.Pod) { c.Command = []string{"/bin/true"} },
+		"annotation unlike the expected roots": func(_ *corev1.Container, p *corev1.Pod) {
+			p.Annotations[PreparedAnnotation] = "cafe"
+		},
 		"extra arguments":         func(c *corev1.Container, _ *corev1.Pod) { c.Args = []string{"--help"} },
 		"no trust mount":          func(c *corev1.Container, _ *corev1.Pod) { c.VolumeMounts = c.VolumeMounts[:1] },
 		"a read-only trust mount": func(c *corev1.Container, _ *corev1.Pod) { c.VolumeMounts[1].ReadOnly = true },
@@ -313,7 +316,7 @@ func TestPrepareReplacesAForgedInitContainer(t *testing.T) {
 			assert.Contains(t, res.Warnings, "sandbox gateway: replaced a "+InitContainerName+" init container the webhook did not set")
 			assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
 			require.Len(t, res.Pod.Spec.InitContainers, 1)
-			assert.Equal(t, initContainer(testSettings), res.Pod.Spec.InitContainers[0])
+			assert.Equal(t, initContainer(testSettings, fingerprint), res.Pod.Spec.InitContainers[0])
 			found, own := ownInitContainer(res.Pod, testSettings)
 			assert.True(t, found && own, "the replacement is the webhook's own")
 			// No duplicate names, which the API server would reject.
@@ -374,6 +377,49 @@ func TestPrepareUnselectedPodLosesAForgedAnnotation(t *testing.T) {
 	res = Prepare(own, Selection{}, bundle, nil, testSettings)
 	assert.Empty(t, res.Warnings)
 	assert.Equal(t, own, res.Pod)
+}
+
+// A pod that already uses a reserved name or mount path is left unprepared, never patched into one the API server rejects.
+func TestPrepareRefusesReservedNameConflicts(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	emptyDir := corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	cases := map[string]func(*corev1.Pod){
+		"trust volume name": func(p *corev1.Pod) { p.Spec.Volumes = []corev1.Volume{{Name: trustVolumeName, VolumeSource: emptyDir}} },
+		"CA volume name":    func(p *corev1.Pod) { p.Spec.Volumes = []corev1.Volume{{Name: caVolumeName, VolumeSource: emptyDir}} },
+		"mount at the trust dir": func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{{Name: "mine", VolumeSource: emptyDir}}
+			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "mine", MountPath: TrustDir + "/"}}
+		},
+		"mount at the CA dir": func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{{Name: "mine", VolumeSource: emptyDir}}
+			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "mine", MountPath: caDir}}
+		},
+		"copy step container name": func(p *corev1.Pod) {
+			p.Spec.InitContainers = []corev1.Container{{Name: InitContainerName + "-0", Image: "x"}}
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pod := testPod(corev1.Container{Name: "app"})
+			pod.Annotations = map[string]string{PreparedAnnotation: "deadbeef"}
+			mutate(pod)
+			res := Prepare(pod, allRegular(), bundle, nil, testSettings)
+			assert.False(t, res.Prepared)
+			assert.NotContains(t, res.Pod.Annotations, PreparedAnnotation)
+			assert.Contains(t, res.Warnings, forgedAnnotationWarning)
+			want := pod.DeepCopy()
+			delete(want.Annotations, PreparedAnnotation)
+			assert.Equal(t, want.Spec, res.Pod.Spec, "nothing is injected")
+		})
+	}
+	// A mount elsewhere, or on a container the policies do not select, is no conflict.
+	pod := testPod(corev1.Container{Name: "app", VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}},
+		corev1.Container{Name: "other", VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: TrustDir}}})
+	pod.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: emptyDir}}
+	res := Prepare(pod, named("app"), bundle, nil, testSettings)
+	assert.True(t, res.Prepared)
 }
 
 func TestPrepareSkipsWindowsPods(t *testing.T) {
@@ -466,6 +512,8 @@ func TestPrepareMeshAnnotations(t *testing.T) {
 		"already listed":         {pod: map[string]string{IstioExcludeOutboundPorts: "18443", LinkerdSkipOutboundPorts: "18000-19000"}, wantIstio: "18443", wantLink: "18000-19000"},
 		"namespace value kept":   {ns: map[string]string{LinkerdSkipOutboundPorts: "4222"}, wantIstio: "18443", wantLink: "4222,18443"},
 		"pod value hides the ns": {pod: map[string]string{LinkerdSkipOutboundPorts: "3306"}, ns: map[string]string{LinkerdSkipOutboundPorts: "4222"}, wantIstio: "18443", wantLink: "3306,18443"},
+		"istio namespace value":  {ns: map[string]string{IstioExcludeOutboundPorts: "5432"}, wantIstio: "5432,18443", wantLink: "18443"},
+		"istio pod value wins":   {pod: map[string]string{IstioExcludeOutboundPorts: "6379"}, ns: map[string]string{IstioExcludeOutboundPorts: "5432"}, wantIstio: "6379,18443", wantLink: "18443"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -18,7 +18,7 @@ func sharedDir(t *testing.T) (dir string, gw, public testca.Cert) {
 	t.Helper()
 	dir, out := t.TempDir(), t.TempDir()
 	gw, public = testca.New(t, "gateway"), testca.New(t, "public")
-	_, err := Build(writeTemp(t, dir, "ca.crt", gw.PEM), writeTemp(t, dir, "system.pem", public.PEM), out, "", "")
+	_, err := Build(writeTemp(t, dir, "ca.crt", gw.PEM), writeTemp(t, dir, "system.pem", public.PEM), out, "", "", nil)
 	require.NoError(t, err)
 	return out, gw, public
 }

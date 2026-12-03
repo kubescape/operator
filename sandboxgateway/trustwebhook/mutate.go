@@ -115,6 +115,11 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		res.Warnings = append(warnings, res.Warnings...)
 		return res
 	}
+	if conflict := reservedConflict(out, targets); conflict != "" {
+		res := unprepared(out, conflict)
+		res.Warnings = append(warnings, res.Warnings...)
+		return res
+	}
 	var inits []corev1.Container
 	for _, c := range targets {
 		dir := ""
@@ -141,7 +146,8 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		}
 	}
 	out.Spec.Volumes = append(out.Spec.Volumes, bundleVolumes(s)...)
-	out.Spec.InitContainers = append(append([]corev1.Container{initContainer(s)}, inits...), out.Spec.InitContainers...)
+	prepared := trustbundle.PreparedValue(roots)
+	out.Spec.InitContainers = append(append([]corev1.Container{initContainer(s, prepared)}, inits...), out.Spec.InitContainers...)
 	if report {
 		if out.Labels == nil {
 			out.Labels = map[string]string{}
@@ -151,15 +157,16 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 	if out.Annotations == nil {
 		out.Annotations = map[string]string{}
 	}
-	out.Annotations[PreparedAnnotation] = trustbundle.PreparedValue(roots)
+	out.Annotations[PreparedAnnotation] = prepared
 	port := strconv.Itoa(s.GatewayPort)
-	out.Annotations[IstioExcludeOutboundPorts] = mergePorts(out.Annotations[IstioExcludeOutboundPorts], port)
-	linkerd, ok := out.Annotations[LinkerdSkipOutboundPorts]
-	if !ok {
-		// A pod annotation hides the namespace's, so carry the namespace's value over.
-		linkerd = nsAnnotations[LinkerdSkipOutboundPorts]
+	// A pod annotation hides the namespace's and the mesh-wide default, so carry the namespace's value over.
+	for _, key := range []string{IstioExcludeOutboundPorts, LinkerdSkipOutboundPorts} {
+		value, ok := out.Annotations[key]
+		if !ok {
+			value = nsAnnotations[key]
+		}
+		out.Annotations[key] = mergePorts(value, port)
 	}
-	out.Annotations[LinkerdSkipOutboundPorts] = mergePorts(linkerd, port)
 	return Result{Pod: out, Prepared: true, Warnings: warnings}
 }
 
@@ -180,7 +187,8 @@ func ownInitContainer(pod *corev1.Pod, s Settings) (found, own bool) {
 	if i < 0 {
 		return false, false
 	}
-	c, want := pod.Spec.InitContainers[i], initContainer(s)
+	// The command carries the annotation's roots, so the two cannot be changed apart.
+	c, want := pod.Spec.InitContainers[i], initContainer(s, pod.Annotations[PreparedAnnotation])
 	if c.Image != want.Image || !slices.Equal(c.Command, want.Command) || len(c.Args) != 0 {
 		return true, false
 	}
@@ -230,6 +238,30 @@ func pathsOverlap(a, b string) bool {
 	a, b = path.Clean("/"+a), path.Clean("/"+b)
 	under := func(x, y string) bool { return x == y || y == "/" || strings.HasPrefix(x, y+"/") }
 	return under(a, b) || under(b, a)
+}
+
+// reservedConflict names a volume, container or mount path of the pod that the webhook would add again ("" when none).
+func reservedConflict(pod *corev1.Pod, targets []*corev1.Container) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == caVolumeName || v.Name == trustVolumeName || v.Name == nssVolumeName {
+			return fmt.Sprintf("the pod already has a volume named %s", v.Name)
+		}
+	}
+	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, c := range cs {
+			if c.Name == InitContainerName || strings.HasPrefix(c.Name, InitContainerName+"-") {
+				return fmt.Sprintf("the pod already has a container named %s", c.Name)
+			}
+		}
+	}
+	for _, c := range targets {
+		for _, m := range c.VolumeMounts {
+			if p := path.Clean(m.MountPath); p == TrustDir || p == caDir {
+				return fmt.Sprintf("container %s already mounts a volume at %s", c.Name, p)
+			}
+		}
+	}
+	return ""
 }
 
 // removeForged drops the init containers, volumes and mounts that use the webhook's names, so it can add its own.
@@ -394,12 +426,14 @@ func bundleVolumes(s Settings) []corev1.Volume {
 	}
 }
 
-func initContainer(s Settings) corev1.Container {
+// initContainer builds the trust files and fails if the mounted bundle lacks a root of prepared.
+func initContainer(s Settings, prepared string) corev1.Container {
 	return corev1.Container{
 		Name:  InitContainerName,
 		Image: s.InitImage,
 		Command: []string{initBinary, "build",
-			"--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir, "--helper", trustbundle.HelperFile},
+			"--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir, "--helper", trustbundle.HelperFile,
+			"--expect-roots", prepared},
 		ImagePullPolicy:          corev1.PullIfNotPresent,
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts: []corev1.VolumeMount{

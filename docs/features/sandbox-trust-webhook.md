@@ -47,6 +47,16 @@ missing, or lacks the root the gateway signs with or, during a rotation, the
 next root, or the CA is not ready yet, the pod is left unprepared and its
 creator gets an admission warning.
 
+The webhook also declines, with a warning, a pod that runs on Windows, one
+none of whose containers matches the policies' container names, and one that
+already uses a name or path the webhook would add: a volume named
+`kubescape-sandbox-ca`, `kubescape-sandbox-trust` or `kubescape-sandbox-nssdb`,
+a container named `kubescape-sandbox-trust` or `kubescape-sandbox-trust-<n>`,
+or a mount at `/etc/kubescape-sandbox-trust` or `/etc/kubescape-sandbox-ca` on
+a selected container. Injecting next to those would make a pod the API server
+rejects. Those that belong to a forged init container are replaced instead
+(see "Failure policy and ordering").
+
 On a prepared pod the webhook adds:
 
 - a ConfigMap volume with the bundle, an `emptyDir`, and an init container
@@ -82,18 +92,31 @@ On a prepared pod the webhook adds:
 - the annotation `sandbox.kubescape.io/gateway-prepared` with the SHA-256
   fingerprints (DER, lower-case hex, sorted, comma separated) of every CA
   certificate in the bundle. node-agent binds only pods that carry it. Any
-  value a pod brought itself is overwritten on a prepared pod and removed from
-  a selected pod the webhook could not prepare.
+  value a pod brought itself is overwritten on a prepared pod, and removed
+  from every pod the webhook leaves unprepared: one no policy selects, one
+  whose bundle is missing, stale or unreadable, one whose policy cache has not
+  synced, and one the webhook declines (above), unless it carries the
+  webhook's own init container.
 - the mesh exclusions for the gateway port (`gatewayPort`, default 18443),
   merged into any existing value:
   `traffic.sidecar.istio.io/excludeOutboundPorts` (Istio) and
-  `config.linkerd.io/skip-outbound-ports` (Linkerd). Linkerd lets a pod value
-  hide the namespace's, so when the pod has none the namespace's value is
-  carried over first. A pod value also hides Linkerd's install-wide
-  `proxyInit.ignoreOutboundPorts` (default `4567,4568`), which the webhook
-  cannot see; set those ports on the namespace annotation too. A port already
-  covered, by itself, a range or `*`, is left as it is. The annotations are
-  added to every prepared pod; a pod without a mesh ignores them.
+  `config.linkerd.io/skip-outbound-ports` (Linkerd). For each, when the pod
+  has no value the namespace's annotation of the same name is carried over
+  first. A pod value hides the mesh-wide default, which the webhook cannot
+  see: Istio's mesh-wide `excludeOutboundPorts`, and Linkerd's install-wide
+  `proxyInit.ignoreOutboundPorts` (default `4567,4568`). So put every
+  mesh-wide exclusion you rely on in the namespace annotation (or the pod's
+  own); adding 18443 to the mesh-wide default does not help, because the pod
+  value still hides it. A port already covered, by itself, a range or `*`, is
+  left as it is. The annotations are added to every prepared pod; a pod
+  without a mesh ignores them.
+- a check in the init container: the webhook passes the annotation's
+  fingerprints (`--expect-roots`), and the init container fails if the bundle
+  it mounts lacks one of them, so the annotation never lists a root the
+  workload does not get. Extra roots are allowed: the bundle sync can add a
+  rotation's next root, or keep the previous one, between admission and the
+  pod's start. A missing or unreadable bundle is still only a fallback
+  (below).
 
 ## Values are extended, never replaced
 
@@ -165,7 +188,8 @@ cannot write its files at all.
   container is left as it is, so a reinvocation changes nothing and a sidecar
   added later gets no trust settings.
 - "Its own" means an init container named `kubescape-sandbox-trust` with the
-  configured `initImage`, the webhook's command and no arguments, its two
+  configured `initImage`, the webhook's command (which carries the
+  annotation's fingerprints) and no arguments, its two
   mounts, nothing else mounted over the helper's directory, `/etc/kubescape-sandbox-ca`
   or `/etc/kubescape-sandbox-trust`, and the bundle volumes pointing at the
   bundle ConfigMap and an `emptyDir`. Mounts and variables another webhook
@@ -176,9 +200,6 @@ cannot write its files at all.
   volumes and their mounts with its own. A webhook that rewrites images (a
   registry mirror) after this one makes the init container look forged on
   reinvocation; set `initImage` to the rewritten name.
-- Istio's mesh-wide `excludeOutboundPorts` default is hidden by any pod
-  annotation, and the webhook cannot see it; add 18443 to that default too if
-  you set one.
 
 ## Configuration
 
