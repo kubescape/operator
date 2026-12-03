@@ -105,6 +105,9 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	defer close(errorCh)
 
+	// This handler outlives individual watch connections.
+	lastSentVersion := make(map[types.UID]string)
+
 	for e := range eventQueue.ResultChan {
 		obj, ok := e.Object.(*spdxv1beta1.ContainerProfile)
 		if !ok {
@@ -113,13 +116,16 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 		}
 
 		switch e.Type {
-		case watch.Added:
-		//
-		case watch.Modified:
-		//
 		case watch.Deleted:
+			delete(lastSentVersion, obj.UID)
 			continue
-		case watch.Bookmark:
+		case watch.Added, watch.Modified:
+		default:
+			continue
+		}
+
+		versioned := obj.UID != "" && obj.ResourceVersion != ""
+		if versioned && lastSentVersion[obj.UID] == obj.ResourceVersion {
 			continue
 		}
 
@@ -131,32 +137,35 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			continue
 		}
 
+		var pod *corev1.Pod
 		// The host profile has no pod: its instance is the Node it was learned on.
 		if node, ok := hostProfileNode(obj); ok {
 			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(node) {
 				continue
 			}
-			wh.sendContainerProfileCommand(obj, nil, producedCommands)
-			continue
-		}
-
-		// load the pod the workload runs as, once: the no-instance filter judges it and
-		// kubevuln takes the registry credentials from it
-		pod, err := wh.podForProfile(obj)
-		if err != nil {
-			if wh.cfg.SkipProfilesWithoutInstances() {
-				logger.L().Debug("skipping container profile without a pod", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
+		} else {
+			// load the pod the workload runs as, once: the no-instance filter judges it and
+			// kubevuln takes the registry credentials from it
+			var err error
+			pod, err = wh.podForProfile(obj)
+			if err != nil {
+				if wh.cfg.SkipProfilesWithoutInstances() {
+					logger.L().Debug("skipping container profile without a pod", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
+					continue
+				}
+				logger.L().Error("failed loading pod spec", helpers.String("wlid", obj.Annotations[helpersv1.WlidMetadataKey]), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
 				continue
 			}
-			logger.L().Error("failed loading pod spec", helpers.String("wlid", obj.Annotations[helpersv1.WlidMetadataKey]), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
-			continue
-		}
-		// eventually skip processing if there is no matching pod
-		if wh.cfg.SkipProfilesWithoutInstances() && !podIsPresent(pod) {
-			continue
+			// eventually skip processing if there is no matching pod
+			if wh.cfg.SkipProfilesWithoutInstances() && !podIsPresent(pod) {
+				continue
+			}
 		}
 
 		wh.sendContainerProfileCommand(obj, pod, producedCommands)
+		if versioned {
+			lastSentVersion[obj.UID] = obj.ResourceVersion
+		}
 	}
 }
 

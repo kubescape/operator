@@ -698,3 +698,55 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, got, "another workload's pod must not lend its credentials to the Job")
 }
+
+func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sfake.NewClientset(pod)), nil, nil)
+	profile := &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+		Name: "pod-web", Namespace: pod.Namespace, UID: "original", ResourceVersion: "1",
+		Annotations: map[string]string{
+			helpersv1.InstanceIDMetadataKey: "instance",
+			helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+		},
+		Labels: map[string]string{
+			helpersv1.RelatedKindMetadataKey: "Pod",
+			helpersv1.RelatedNameMetadataKey: pod.Name,
+		},
+	}}
+	updated := profile.DeepCopy()
+	updated.ResourceVersion = "2"
+	recreated := profile.DeepCopy()
+	recreated.UID = "replacement"
+	missingPod := profile.DeepCopy()
+	missingPod.Labels[helpersv1.RelatedNameMetadataKey] = "absent"
+
+	// Deliver each event after cooldown, as on successive watch connections.
+	for _, tc := range []struct {
+		name         string
+		initial      *spdxv1beta1.ContainerProfile
+		event        watch.Event
+		wantCommands int
+	}{
+		{"replayed add", profile, watch.Event{Type: watch.Added, Object: profile}, 1},
+		{"unchanged modification", profile, watch.Event{Type: watch.Modified, Object: profile}, 1},
+		{"updated version", profile, watch.Event{Type: watch.Modified, Object: updated}, 2},
+		{"recreated under the same name", profile, watch.Event{Type: watch.Added, Object: recreated}, 2},
+		{"retry after skipped scan", missingPod, watch.Event{Type: watch.Added, Object: profile}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan watch.Event, 2)
+			events <- watch.Event{Type: watch.Added, Object: tc.initial}
+			events <- tc.event
+			close(events)
+			commands := make(chan *apis.Command, 2)
+			errCh := make(chan error, 2)
+			wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, errCh)
+			require.Empty(t, errCh)
+			require.Len(t, commands, tc.wantCommands)
+		})
+	}
+}
