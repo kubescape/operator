@@ -47,7 +47,7 @@ func TestExtendAppendsToTheImageFiles(t *testing.T) {
 	ownFile := writeTemp(t, t.TempDir(), "own.pem", own.PEM)
 	out := filepath.Join(t.TempDir(), "c0")
 
-	fallbacks, err := Extend(trust, out, env(map[string]string{"SSL_CERT_FILE": ownFile, "NODE_EXTRA_CA_CERTS": ownFile, "AWS_CA_BUNDLE": ""}))
+	fallbacks, err := Extend(trust, out, env(map[string]string{"SSL_CERT_FILE": ownFile, "NODE_EXTRA_CA_CERTS": ownFile, "AWS_CA_BUNDLE": "", "GIT_SSL_CAINFO": ownFile}))
 	require.NoError(t, err)
 	assert.Empty(t, fallbacks)
 
@@ -55,6 +55,8 @@ func TestExtendAppendsToTheImageFiles(t *testing.T) {
 	assert.Equal(t, own.PEM+gw.PEM, read(t, out, "NODE_EXTRA_CA_CERTS.pem"))
 	assert.Equal(t, public.PEM+gw.PEM, read(t, out, "REQUESTS_CA_BUNDLE.pem"), "unset: the shared bundle")
 	assert.Equal(t, public.PEM+gw.PEM, read(t, out, "AWS_CA_BUNDLE.pem"), "empty counts as unset")
+	assert.Equal(t, own.PEM+gw.PEM, read(t, out, "GIT_SSL_CAINFO.pem"), "git keeps the image's roots")
+	assert.Equal(t, public.PEM+gw.PEM, read(t, out, "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH.pem"), "gRPC unset: the shared bundle")
 	assert.ElementsMatch(t, []string{"public", "gateway"}, storeNames(t, filepath.Join(out, "truststore.p12")))
 }
 

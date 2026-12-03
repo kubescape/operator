@@ -70,6 +70,8 @@ On a prepared pod the webhook adds:
   | Python (`ssl`, requests) | `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` | `bundle.pem` |
   | Go, Rust (native-tls, rustls with OS roots) | `SSL_CERT_FILE` | `bundle.pem` |
   | AWS SDKs and CLI | `AWS_CA_BUNDLE` | `bundle.pem` |
+  | git built with GnuTLS (Debian, Ubuntu) | `GIT_SSL_CAINFO` | `bundle.pem` |
+  | gRPC C-core (Python `grpcio`, used by the Vertex and Google Cloud SDKs) | `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` | `bundle.pem` |
   | Java | `JAVA_TOOL_OPTIONS` | appends `-Djavax.net.ssl.trustStore=…/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=changeit` |
 
   The trust store password is the conventional public one: the store holds
@@ -91,7 +93,8 @@ On a prepared pod the webhook adds:
 ## Values are extended, never replaced
 
 A selected container that sets `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
-`REQUESTS_CA_BUNDLE` or `AWS_CA_BUNDLE` (as a value or a reference), uses
+`REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, `GIT_SSL_CAINFO` or
+`GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` (as a value or a reference), uses
 `envFrom` (which may set any of them unseen), or names a Java trust store in
 `JAVA_TOOL_OPTIONS` gets a copy step: an init container
 `kubescape-sandbox-trust-<n>` that runs the container's own image, with its
