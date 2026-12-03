@@ -16,7 +16,7 @@ import (
 )
 
 // mismatchedStorePass is not the test store's password.
-const mismatchedStorePass = "not-the-store-pass"
+const mismatchedStorePass = "not-the-store-pass" // ggignore
 
 // sharedDir is what the build step leaves: the gateway root, the shared bundle and store.
 func sharedDir(t *testing.T) (dir string, gw, public testca.Cert) {
@@ -106,7 +106,7 @@ func TestExtendJavaFallback(t *testing.T) {
 	trust, _, _ := sharedDir(t)
 	cases := map[string]string{
 		"missing store":  "-Djavax.net.ssl.trustStore=/nope.jks",
-		"wrong password": "-Djavax.net.ssl.trustStore=testdata/own-jdk21.p12 -Djavax.net.ssl.trustStorePassword=" + mismatchedStorePass,
+		"wrong password": "-Djavax.net.ssl.trustStore=testdata/own-jdk21.p12 -Djavax.net.ssl.trustStorePassword=" + mismatchedStorePass, // ggignore
 		"not a store":    "-Djavax.net.ssl.trustStore=testdata/own-root.pem",
 	}
 	for name, opts := range cases {
