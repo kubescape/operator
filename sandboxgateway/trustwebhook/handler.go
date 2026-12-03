@@ -57,7 +57,11 @@ func (h *Handler) RequireRoots(required func() (fingerprints []string, ready boo
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxReviewBytes))
 	if err != nil {
-		http.Error(w, "reading review: "+err.Error(), http.StatusRequestEntityTooLarge)
+		status := http.StatusBadRequest
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "reading review: "+err.Error(), status)
 		return
 	}
 	var review admissionv1.AdmissionReview
@@ -80,7 +84,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
 	resp := &admissionv1.AdmissionResponse{UID: req.UID, Allowed: true}
-	if req.Kind.Kind != "Pod" || req.Operation != admissionv1.Create || req.SubResource != "" {
+	if req.Kind.Group != "" || req.Kind.Kind != "Pod" || req.Operation != admissionv1.Create || req.SubResource != "" {
 		return resp
 	}
 	var pod corev1.Pod
@@ -108,7 +112,7 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 		logger.L().Info("sandbox trust webhook: warnings", helpers.String("namespace", namespace), helpers.String("pod", podName(&pod)),
 			helpers.String("prepared", strconv.FormatBool(result.Prepared)), helpers.Interface("warnings", result.Warnings))
 	}
-	patch, err := jsonPatch(&pod, result.Pod)
+	patch, err := podPatch(&pod, result.Pod)
 	if err != nil {
 		logger.L().Error("sandbox trust webhook: building patch", helpers.Error(err))
 		return resp
@@ -122,15 +126,13 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 
 // stripForged removes a prepared annotation from a pod the webhook did not prepare, so node-agent never binds it.
 func (h *Handler) stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionResponse) {
+	// Even next to the webhook's own init container: the annotation is valid only when this review sets it.
 	if _, ok := pod.Annotations[PreparedAnnotation]; !ok {
-		return
-	}
-	if _, own := ownInitContainer(pod, h.settings); own {
 		return
 	}
 	out := pod.DeepCopy()
 	delete(out.Annotations, PreparedAnnotation)
-	patch, err := jsonPatch(pod, out)
+	patch, err := podPatch(pod, out)
 	if err != nil || patch == nil {
 		logger.L().Error("sandbox trust webhook: building patch", helpers.Error(err))
 		return
@@ -184,7 +186,7 @@ func (h *Handler) checkRoots(bundle []byte) error {
 	}
 	for _, fp := range want {
 		if !have[fp] {
-			return fmt.Errorf("bundle lacks the gateway root %s; it is refreshed within a minute", fp[:16])
+			return fmt.Errorf("bundle lacks the gateway root %s; it is refreshed within a minute", fp[:min(len(fp), 16)])
 		}
 	}
 	return nil
@@ -203,8 +205,19 @@ type patchOp struct {
 	Value any    `json:"value"`
 }
 
-// jsonPatch replaces each changed top-level field the webhook touches; nil means no change.
-func jsonPatch(before, after *corev1.Pod) ([]byte, error) {
+// podPatch prefers targeted operations and falls back to replacing whole fields.
+func podPatch(before, after *corev1.Pod) ([]byte, error) {
+	patch, err := jsonPatch(before, after)
+	if err == nil {
+		return patch, nil
+	}
+	logger.L().Error("sandbox trust webhook: targeted patch failed; replacing whole fields", helpers.Error(err))
+	return fullPatch(before, after)
+}
+
+// fullPatch replaces each changed top-level field the webhook touches; nil means no change. It is
+// the fallback when jsonPatch cannot express a change, and drops fields this build does not know.
+func fullPatch(before, after *corev1.Pod) ([]byte, error) {
 	var ops []patchOp
 	field := func(path string, absent bool, old, updated any) {
 		if equality.Semantic.DeepEqual(old, updated) {

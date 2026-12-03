@@ -77,7 +77,7 @@ func TestPrepareSetsEachRuntime(t *testing.T) {
 	assert.Equal(t, testSettings.InitImage, init.Image)
 	assert.Equal(t, []string{initBinary, "build", "--ca", caDir + "/ca.crt", "--system", systemBundle, "--out", TrustDir,
 		"--helper", TrustDir + "/bin/sandbox-trust-init", "--expect-roots", fingerprint}, init.Command)
-	assert.NotContains(t, res.Pod.Labels, ReportLabel, "nothing to report without a copy step")
+	assert.Equal(t, "true", res.Pod.Labels[ReportLabel], "the build step alone may fall back, so it is reported too")
 
 	require.Len(t, res.Pod.Spec.Volumes, 2)
 	cm := res.Pod.Spec.Volumes[0].ConfigMap
@@ -101,6 +101,12 @@ func TestPrepareExtendsJavaToolOptions(t *testing.T) {
 	idx := slices.IndexFunc(env, func(e corev1.EnvVar) bool { return e.Name == "JAVA_TOOL_OPTIONS" })
 	assert.Equal(t, "-Xmx1g -Dfoo=bar "+javaTrustOptions(TrustStoreFile), env[idx].Value)
 	assert.Equal(t, 1, countEnv(env, "JAVA_TOOL_OPTIONS"), "extended in place, not duplicated")
+
+	// With duplicates Kubernetes uses the last definition, so that one is extended.
+	dup := testPod(corev1.Container{Name: "app", Env: []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", Value: "-Xmx1g"}, {Name: "JAVA_TOOL_OPTIONS", Value: "-Xmx2g"}}})
+	env = Prepare(dup, allRegular(), bundle, nil, testSettings).Pod.Spec.Containers[0].Env
+	assert.Equal(t, "-Xmx1g", env[0].Value)
+	assert.Equal(t, "-Xmx2g "+javaTrustOptions(TrustStoreFile), env[1].Value)
 }
 
 func countEnv(env []corev1.EnvVar, name string) int {
@@ -237,6 +243,7 @@ func TestPrepareChromium(t *testing.T) {
 		assert.Equal(t, "chromium:1", nss.Image, "certutil comes from the workload's image by default")
 		assert.Equal(t, []string{TrustDir + "/bin/sandbox-trust-init", "nss", "--home", "/home/pptruser", "--db", nssInitDir, "--ca", CAFile}, nss.Command)
 		assert.Equal(t, ptr.To(int64(999)), nss.SecurityContext.RunAsUser, "the browser's user owns the store")
+		assert.NotContains(t, nss.Command, "--readable")
 		assert.Contains(t, res.Pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: nssVolumeName, MountPath: "/home/pptruser/.pki/nssdb"})
 	})
 	t.Run("a configured image", func(t *testing.T) {
@@ -244,6 +251,26 @@ func TestPrepareChromium(t *testing.T) {
 		s.NSSInitImage = "nss-tools:1"
 		res := Prepare(newPod("/root"), allRegular(), bundle, nil, s)
 		assert.Equal(t, "nss-tools:1", res.Pod.Spec.InitContainers[1].Image)
+		assert.NotContains(t, res.Pod.Spec.InitContainers[1].Command, "--readable", "the browser's user is known")
+
+		unknown := newPod("/root")
+		unknown.Spec.Containers[0].SecurityContext = nil
+		res = Prepare(unknown, allRegular(), bundle, nil, s)
+		assert.Contains(t, res.Pod.Spec.InitContainers[1].Command, "--readable", "another image's user may not be the browser's")
+		unknown.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(1000))}
+		res = Prepare(unknown, allRegular(), bundle, nil, s)
+		assert.NotContains(t, res.Pod.Spec.InitContainers[1].Command, "--readable", "a pod-level user applies to both")
+	})
+	t.Run("the browser is a regular container", func(t *testing.T) {
+		p := newPod("/home/pptruser")
+		p.Spec.InitContainers = []corev1.Container{{Name: "setup", Image: "setup:1"}}
+		res := Prepare(p, named("setup", "browser"), bundle, nil, testSettings)
+		nss := res.Pod.Spec.InitContainers[slices.IndexFunc(res.Pod.Spec.InitContainers, func(c corev1.Container) bool { return c.Name == InitContainerName+"-nss" })]
+		assert.Equal(t, "chromium:1", nss.Image, "not the selected init container's image")
+
+		res = Prepare(p, named("setup"), bundle, nil, testSettings)
+		assert.True(t, res.Prepared)
+		assert.Contains(t, res.Warnings, "sandbox gateway: Chromium step skipped: no regular container of the pod is selected")
 	})
 	for _, home := range []string{"relative", "/home/../etc", "/", "/home/x/"} {
 		t.Run("bad home "+home, func(t *testing.T) {
@@ -266,13 +293,13 @@ func TestPrepareUnpreparedStripsAForgedAnnotation(t *testing.T) {
 	assert.Equal(t, map[string]string{"other": "kept"}, res.Pod.Annotations)
 }
 
-// forgedPod has the webhook's names and annotation but an init container mutate changes from the webhook's own.
-func forgedPod(mutate func(init *corev1.Container, pod *corev1.Pod)) *corev1.Pod {
+// forgedPod has the webhook's own init container for the bundle with fingerprint, then mutate changes it.
+func forgedPod(fingerprint string, mutate func(init *corev1.Container, pod *corev1.Pod)) *corev1.Pod {
 	pod := testPod(corev1.Container{Name: "app", Image: "agent:1",
 		VolumeMounts: []corev1.VolumeMount{{Name: trustVolumeName, MountPath: TrustDir, ReadOnly: true}}})
-	pod.Annotations = map[string]string{PreparedAnnotation: "deadbeef"}
+	pod.Annotations = map[string]string{PreparedAnnotation: fingerprint}
 	pod.Spec.Volumes = bundleVolumes(testSettings)
-	init := initContainer(testSettings, "deadbeef")
+	init := initContainer(testSettings, fingerprint)
 	mutate(&init, pod)
 	pod.Spec.InitContainers = []corev1.Container{init}
 	return pod
@@ -287,8 +314,8 @@ func TestPrepareReplacesAForgedInitContainer(t *testing.T) {
 		},
 		"another image":   func(c *corev1.Container, _ *corev1.Pod) { c.Image = "attacker/init:1" },
 		"another command": func(c *corev1.Container, _ *corev1.Pod) { c.Command = []string{"/bin/true"} },
-		"annotation unlike the expected roots": func(_ *corev1.Container, p *corev1.Pod) {
-			p.Annotations[PreparedAnnotation] = "cafe"
+		"roots of another bundle": func(c *corev1.Container, _ *corev1.Pod) {
+			c.Command[len(c.Command)-1] = "deadbeef"
 		},
 		"extra arguments":         func(c *corev1.Container, _ *corev1.Pod) { c.Args = []string{"--help"} },
 		"no trust mount":          func(c *corev1.Container, _ *corev1.Pod) { c.VolumeMounts = c.VolumeMounts[:1] },
@@ -310,14 +337,14 @@ func TestPrepareReplacesAForgedInitContainer(t *testing.T) {
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			pod := forgedPod(mutate)
+			pod := forgedPod(fingerprint, mutate)
 			res := Prepare(pod, allRegular(), bundle, nil, testSettings)
 			require.True(t, res.Prepared)
 			assert.Contains(t, res.Warnings, "sandbox gateway: replaced a "+InitContainerName+" init container the webhook did not set")
 			assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
 			require.Len(t, res.Pod.Spec.InitContainers, 1)
 			assert.Equal(t, initContainer(testSettings, fingerprint), res.Pod.Spec.InitContainers[0])
-			found, own := ownInitContainer(res.Pod, testSettings)
+			found, own := ownInitContainer(res.Pod, testSettings, fingerprint)
 			assert.True(t, found && own, "the replacement is the webhook's own")
 			// No duplicate names, which the API server would reject.
 			volumes := map[string]int{}
@@ -364,19 +391,37 @@ func TestPrepareKeepsItsOwnInitContainer(t *testing.T) {
 
 func TestPrepareUnselectedPodLosesAForgedAnnotation(t *testing.T) {
 	t.Parallel()
-	bundle, _ := bundleFor(t)
-	forged := forgedPod(func(c *corev1.Container, _ *corev1.Pod) { c.Command = []string{"true"} })
+	bundle, fingerprint := bundleFor(t)
+	forged := forgedPod(fingerprint, func(c *corev1.Container, _ *corev1.Pod) { c.Command = []string{"true"} })
 	res := Prepare(forged, Selection{}, bundle, nil, testSettings)
 	assert.False(t, res.Prepared)
 	assert.NotContains(t, res.Pod.Annotations, PreparedAnnotation)
 	assert.Equal(t, []string{forgedAnnotationWarning}, res.Warnings)
 	assert.Equal(t, forged.Spec, res.Pod.Spec, "the pod's own containers are left alone")
 
-	// A copy of a prepared pod keeps its annotation.
+	// Unselected, even the webhook's own init container keeps no annotation: such a pod could pin a node's rotation.
 	own := Prepare(testPod(corev1.Container{Name: "app"}), allRegular(), bundle, nil, testSettings).Pod
 	res = Prepare(own, Selection{}, bundle, nil, testSettings)
-	assert.Empty(t, res.Warnings)
-	assert.Equal(t, own, res.Pod)
+	assert.False(t, res.Prepared)
+	assert.NotContains(t, res.Pod.Annotations, PreparedAnnotation)
+	assert.Equal(t, own.Spec, res.Pod.Spec)
+}
+
+// With the webhook's own init container the annotation is rewritten from the bundle, never taken from the pod.
+func TestPrepareRewritesTheAnnotationOfItsOwnInitContainer(t *testing.T) {
+	t.Parallel()
+	bundle, fingerprint := bundleFor(t)
+	pod := forgedPod(fingerprint, func(_ *corev1.Container, p *corev1.Pod) { p.Annotations[PreparedAnnotation] = "cafe" })
+	res := Prepare(pod, allRegular(), bundle, nil, testSettings)
+	assert.True(t, res.Prepared)
+	assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
+	assert.Equal(t, []string{"sandbox gateway: rewrote a " + PreparedAnnotation + " annotation the webhook did not set"}, res.Warnings)
+	assert.Equal(t, pod.Spec, res.Pod.Spec, "the init container is the webhook's own, so it is kept")
+
+	// Without any annotation, it is added.
+	delete(pod.Annotations, PreparedAnnotation)
+	res = Prepare(pod, allRegular(), bundle, nil, testSettings)
+	assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
 }
 
 // A pod that already uses a reserved name or mount path is left unprepared, never patched into one the API server rejects.
@@ -542,5 +587,27 @@ func TestMergePorts(t *testing.T) {
 		"184430":        "184430,18443",
 	} {
 		assert.Equal(t, want, mergePorts(existing, "18443"), "existing %q", existing)
+	}
+}
+
+// The init containers pass the restricted standard without a fixed user, which OpenShift's restricted-v2 SCC assigns.
+func TestPrepareLeavesTheUserToTheImage(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	res := Prepare(testPod(corev1.Container{Name: "app"}), allRegular(), bundle, nil, testSettings)
+	sc := res.Pod.Spec.InitContainers[0].SecurityContext
+	assert.Nil(t, sc.RunAsUser)
+	assert.Nil(t, sc.RunAsGroup)
+	assert.Equal(t, ptr.To(true), sc.RunAsNonRoot)
+}
+
+// A mount inside the trust or CA directory is a conflict too; one above it is not.
+func TestPrepareRefusesMountsInsideReservedDirs(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	for path, conflict := range map[string]bool{TrustDir + "/c0": true, caDir + "/x": true, "/etc": false, TrustDir + "-other": false} {
+		pod := testPod(corev1.Container{Name: "app", VolumeMounts: []corev1.VolumeMount{{Name: "v", MountPath: path}}})
+		pod.Spec.Volumes = []corev1.Volume{{Name: "v", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		assert.Equal(t, !conflict, Prepare(pod, allRegular(), bundle, nil, testSettings).Prepared, path)
 	}
 }

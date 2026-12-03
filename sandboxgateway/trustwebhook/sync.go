@@ -41,21 +41,25 @@ func (s *ClusterSource) CoveredNamespaces() ([]string, error) {
 	return out, nil
 }
 
-// SyncBundles writes the gateway's trusted roots into the bundle ConfigMap of every covered namespace, every interval.
+// startupPoll is how often SyncBundles checks for the caches and the bundle until its first sync.
+const startupPoll = time.Second
+
+// SyncBundles writes the gateway's trusted roots into the bundle ConfigMap of every covered namespace,
+// as soon as the caches and the bundle are ready, then every interval.
 func (s *ClusterSource) SyncBundles(ctx context.Context, bundle func() ([]byte, bool), interval time.Duration) {
 	go func() {
-		t := time.NewTicker(interval)
-		defer t.Stop()
+		wait := min(startupPoll, interval)
 		for {
 			if s.Synced() {
 				if data, ok := bundle(); ok {
 					s.syncOnce(ctx, string(data))
+					wait = interval
 				}
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
+			case <-time.After(wait):
 			}
 		}
 	}()

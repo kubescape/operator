@@ -33,8 +33,7 @@ informers and never changes a running pod. A pod that existed before its policy
 stays as it is until its owner restarts it; node-agent leaves such pods unbound
 and reports them as needing a restart. A pod the webhook does not prepare,
 selected or not, loses a `sandbox.kubescape.io/gateway-prepared` annotation
-its creator set, unless it carries the webhook's own init container (see
-"Failure policy and ordering").
+its creator set, even next to the webhook's own init container.
 
 ## What it changes
 
@@ -52,8 +51,8 @@ none of whose containers matches the policies' container names, and one that
 already uses a name or path the webhook would add: a volume named
 `kubescape-sandbox-ca`, `kubescape-sandbox-trust` or `kubescape-sandbox-nssdb`,
 a container named `kubescape-sandbox-trust` or `kubescape-sandbox-trust-<n>`,
-or a mount at `/etc/kubescape-sandbox-trust` or `/etc/kubescape-sandbox-ca` on
-a selected container. Injecting next to those would make a pod the API server
+or a mount at or inside `/etc/kubescape-sandbox-trust` or
+`/etc/kubescape-sandbox-ca` on a selected container. Injecting next to those would make a pod the API server
 rejects. Those that belong to a forged init container are replaced instead
 (see "Failure policy and ordering").
 
@@ -70,9 +69,11 @@ On a prepared pod the webhook adds:
 
   It also copies itself to `/etc/kubescape-sandbox-trust/bin/` for the steps
   below. The `emptyDir` is in memory, so that copy runs even where the node's
-  disk is mounted `noexec`. The init container runs as uid 65532 with no
-  capabilities and a read-only root file system, so it passes the restricted
-  Pod Security Standard. If the bundle cannot be read it still writes the
+  disk is mounted `noexec`. The init container runs as a non-root user with
+  no capabilities and a read-only root file system, so it passes the
+  restricted Pod Security Standard. It sets no user id: the image's numeric
+  user applies (65532 in the operator image), and OpenShift's `restricted-v2`
+  SCC can assign one from the namespace's range. If the bundle cannot be read it still writes the
   system roots, and reports a fallback (below).
 - on each selected container, the `emptyDir` mounted read-only at
   `/etc/kubescape-sandbox-trust`, and:
@@ -92,11 +93,11 @@ On a prepared pod the webhook adds:
 - the annotation `sandbox.kubescape.io/gateway-prepared` with the SHA-256
   fingerprints (DER, lower-case hex, sorted, comma separated) of every CA
   certificate in the bundle. node-agent binds only pods that carry it. Any
-  value a pod brought itself is overwritten on a prepared pod, and removed
-  from every pod the webhook leaves unprepared: one no policy selects, one
-  whose bundle is missing, stale or unreadable, one whose policy cache has not
-  synced, and one the webhook declines (above), unless it carries the
-  webhook's own init container.
+  value a pod brought itself is overwritten from the bundle on a prepared pod
+  (also on a reinvocation), and removed from every pod the webhook leaves
+  unprepared: one no policy selects, one whose bundle is missing, stale or
+  unreadable, one whose policy cache has not synced, and one the webhook
+  declines (above), whatever init container it carries.
 - the mesh exclusions for the gateway port (`gatewayPort`, default 18443),
   merged into any existing value:
   `traffic.sidecar.istio.io/excludeOutboundPorts` (Istio) and
@@ -138,7 +139,9 @@ certificates and the roots. The container's variables then point at its
 directory: a variable it set is replaced by one naming the copy, which holds
 everything the original file did.
 
-`JAVA_TOOL_OPTIONS` is extended in place when it is a value. When it comes
+`JAVA_TOOL_OPTIONS` is extended in place when it is a value; when a container
+defines it more than once, the last definition, which Kubernetes uses, is the
+one changed. When it comes
 from a reference, a second definition `$(JAVA_TOOL_OPTIONS) -Djavax…` follows
 it; the kubelet expands it from the first. When the container has `envFrom` and
 no `JAVA_TOOL_OPTIONS` of its own, the webhook leaves Java alone and warns: a
@@ -155,24 +158,43 @@ Chromium ignores the variables and reads the NSS store in `$HOME/.pki/nssdb`.
 A pod opts in with the annotation `sandbox.kubescape.io/gateway-nss-home` set
 to the browser user's home (a clean absolute path). The webhook then mounts an
 `emptyDir` at `<home>/.pki/nssdb` in each selected container and adds an init
-container `kubescape-sandbox-trust-nss`. It runs as the first selected
-container's user, from `nssInitImage` or, when that is empty, from that
-container's image. It copies the image's own store into the `emptyDir`, then
-imports the roots with the image's `certutil`. Without `certutil` the store is
-left as the image had it, and the step reports it.
+container `kubescape-sandbox-trust-nss`. The browser is the first selected
+regular container (a selected init container is never it; with none the step
+is skipped with a warning), and the step runs as its user.
+
+By default the step runs the browser's image: it copies that image's own
+store into the `emptyDir`, then imports the roots with the image's `certutil`.
+Without `certutil` the store is left as the image had it, and the step
+reports it. With `nssInitImage` set, the step runs that image instead, so it
+copies the store found at `<home>/.pki/nssdb` in that image (normally none)
+and starts from an empty store, not the browser image's. When neither the
+browser container nor the pod sets `runAsUser`, that image may run as another
+user than the browser, whose files NSS makes `0600`. The step then leaves the
+store readable, not writable, by every user in the pod, as a system-wide NSS
+store is, and NSS opens it read-only. It does not set `fsGroup`, which would
+change the ownership of every volume in the pod. A `key4.db` the step created
+holds no key and is made readable too; one copied from an image may hold
+private keys, so it stays `0600` and the step reports that the browser may
+not open the store (set `runAsUser` on the browser container).
 
 ## Fallback reports
 
 Each init container ends with exit code 0 when it falls back, so the pod still
 starts, and writes a termination message that starts with `fallback: `. The
-webhook labels pods with a copy or Chromium step
-`sandbox.kubescape.io/gateway-trust-report: "true"`. The operator watches only
+webhook labels every prepared pod
+`sandbox.kubescape.io/gateway-trust-report: "true"`, because the build step
+alone can fall back. The operator watches only
 those pods and records one Warning event `SandboxGatewayTrustFallback` on the
 pod for each such message. An init container exits non-zero only when it
 cannot write its files at all.
 
 ## Failure policy and ordering
 
+- The patch uses targeted operations (single annotations and labels, appended
+  volumes, mounts and variables, init containers inserted at the front,
+  removals by index), so fields of a newer Kubernetes than the operator was
+  built with are kept. If a change cannot be expressed that way, the webhook
+  logs an error and replaces the whole fields.
 - `failurePolicy: Ignore`. If the webhook is down or slow, pods are still
   created; they are simply not prepared, so node-agent does not bind them and
   they keep going direct. With `Fail`, an operator outage would block every pod
@@ -184,12 +206,13 @@ cannot write its files at all.
   the configuration `0-…-sandbox-gateway-trust`, which sorts before
   `istio-sidecar-injector*` and `linkerd-proxy-injector-webhook-config`.
 - `reinvocationPolicy: IfNeeded`, so the webhook runs again after a later
-  webhook changes the pod. A pod that already has the webhook's own init
-  container is left as it is, so a reinvocation changes nothing and a sidecar
+  webhook changes the pod. A selected pod that already has the webhook's own
+  init container is left as it is, except that its prepared annotation is
+  rewritten from the bundle, so a reinvocation changes nothing and a sidecar
   added later gets no trust settings.
 - "Its own" means an init container named `kubescape-sandbox-trust` with the
-  configured `initImage`, the webhook's command (which carries the
-  annotation's fingerprints) and no arguments, its two
+  configured `initImage`, the webhook's command, whose `--expect-roots` must
+  be the current bundle's fingerprints, and no arguments, its two
   mounts, nothing else mounted over the helper's directory, `/etc/kubescape-sandbox-ca`
   or `/etc/kubescape-sandbox-trust`, and the bundle volumes pointing at the
   bundle ConfigMap and an `emptyDir`. Mounts and variables another webhook
@@ -210,7 +233,7 @@ cannot write its files at all.
 | `bundleConfigMap` | `sandbox-gateway-trust` | ConfigMap with the bundle, in each workload namespace |
 | `bundleKey` | `ca.crt` | Key of the PEM bundle in it |
 | `initImage` | (none, required) | Image with `/usr/bin/sandbox-trust-init` and the system roots; the chart sets the operator image |
-| `nssInitImage` | (empty) | Image with `certutil` for the Chromium step; empty uses the selected container's image |
+| `nssInitImage` | (empty) | Image with `certutil` for the Chromium step; empty uses the browser container's image, which also keeps that image's own NSS store |
 | `gatewayPort` | `18443` | Gateway listener port excluded from mesh sidecars |
 
 RBAC the operator needs: get, list and watch on `sandboxpolicies` and

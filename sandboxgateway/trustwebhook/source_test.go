@@ -3,6 +3,7 @@ package trustwebhook
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,4 +127,21 @@ func TestClusterSourceSyncedWaitsForThePolicyHandler(t *testing.T) {
 	got := len(s.policies)
 	s.mu.RUnlock()
 	assert.Equal(t, n, got)
+}
+
+// The first sync runs as soon as the bundle is ready, not after a whole interval.
+func TestSyncBundlesStartsWithoutWaitingAnInterval(t *testing.T) {
+	t.Parallel()
+	http := map[string]any{"decrypt": map[string]any{}}
+	s := newTestSource(t, policy("SandboxPolicy", "team", "agents",
+		map[string]any{"selector": map[string]any{"podSelector": labelSel("app", "agent")}, "containers": []any{"*"}, "mode": "audit", "http": http}))
+	var calls atomic.Int32
+	ready := func() ([]byte, bool) { return []byte("ROOTS"), calls.Add(1) > 2 }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.SyncBundles(ctx, ready, time.Hour)
+	require.Eventually(t, func() bool {
+		cm, err := s.client.CoreV1().ConfigMaps("team").Get(ctx, "sandbox-gateway-trust", metav1.GetOptions{})
+		return err == nil && cm.Data["ca.crt"] == "ROOTS"
+	}, 10*time.Second, 50*time.Millisecond)
 }

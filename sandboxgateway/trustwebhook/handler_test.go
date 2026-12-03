@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -169,29 +170,31 @@ func TestHandlerStripsForgedAnnotationWhenUnprepared(t *testing.T) {
 	}
 }
 
-// On the error paths a forged init container does not keep the annotation, but the webhook's own does.
+// On the error paths no pod keeps the annotation, not even one with the webhook's own init container.
 func TestHandlerStripsAnnotationOfAForgedInitContainer(t *testing.T) {
 	t.Parallel()
+	_, fingerprint := bundleFor(t)
 	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular()})
-	forged := forgedPod(func(c *corev1.Container, _ *corev1.Pod) {
+	forged := forgedPod(fingerprint, func(c *corev1.Container, _ *corev1.Pod) {
 		*c = corev1.Container{Name: InitContainerName, Image: "busybox", Command: []string{"true"}}
 	})
-	resp := review(t, h, "Pod", admissionv1.Create, forged)
-	require.NotNil(t, resp.Patch)
-	assert.NotContains(t, applyPatch(t, forged, resp.Patch).Annotations, PreparedAnnotation)
-	assert.Contains(t, resp.Warnings, forgedAnnotationWarning)
-
-	own := forgedPod(func(*corev1.Container, *corev1.Pod) {})
-	resp = review(t, h, "Pod", admissionv1.Create, own)
-	assert.Nil(t, resp.Patch, "the webhook's own init container keeps the annotation")
-
-	// A pod no policy selects loses a forged annotation too.
+	own := forgedPod(fingerprint, func(*corev1.Container, *corev1.Pod) {})
 	unselected := NewHandler(testSettings, fakeSource{synced: true})
-	resp = review(t, unselected, "Pod", admissionv1.Create, forged)
-	require.NotNil(t, resp.Patch)
-	assert.NotContains(t, applyPatch(t, forged, resp.Patch).Annotations, PreparedAnnotation)
-	resp = review(t, unselected, "Pod", admissionv1.Create, own)
-	assert.Nil(t, resp.Patch)
+	for name, tc := range map[string]struct {
+		h   *Handler
+		pod *corev1.Pod
+	}{
+		"forged, no bundle":     {h, forged},
+		"own, no bundle":        {h, own},
+		"forged, not selected":  {unselected, forged},
+		"own, not selected":     {unselected, own},
+		"own, cache not synced": {NewHandler(testSettings, fakeSource{sel: allRegular()}), own},
+	} {
+		resp := review(t, tc.h, "Pod", admissionv1.Create, tc.pod)
+		require.NotNil(t, resp.Patch, name)
+		assert.NotContains(t, applyPatch(t, tc.pod, resp.Patch).Annotations, PreparedAnnotation, name)
+		assert.Contains(t, resp.Warnings, forgedAnnotationWarning, name)
+	}
 }
 
 func TestHandlerRejectsBadBodies(t *testing.T) {
@@ -204,4 +207,40 @@ func TestHandlerRejectsBadBodies(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 		})
 	}
+}
+
+// Only a body over the limit is 413; another read error is 400.
+func TestHandlerBodyErrors(t *testing.T) {
+	t.Parallel()
+	h := NewHandler(testSettings, fakeSource{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, Path, bytes.NewReader(make([]byte, maxReviewBytes+1))))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, Path, iotest.ErrReader(errors.New("connection reset"))))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+// A Pod kind in another API group is not a pod.
+func TestHandlerIgnoresAPodKindInAnotherGroup(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular(), bundle: bundle, found: true})
+	raw, err := json.Marshal(testPod(corev1.Container{Name: "app"}))
+	require.NoError(t, err)
+	resp := h.review(t.Context(), &admissionv1.AdmissionRequest{UID: "u", Kind: metav1.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Pod"},
+		Operation: admissionv1.Create, Object: runtime.RawExtension{Raw: raw}})
+	assert.Nil(t, resp.Patch)
+	assert.True(t, resp.Allowed)
+}
+
+// A short fingerprint from the RequireRoots callback is reported, not a panic.
+func TestHandlerShortRequiredFingerprint(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular(), bundle: bundle, found: true}).
+		RequireRoots(func() ([]string, bool) { return []string{"abc"}, true })
+	resp := review(t, h, "Pod", admissionv1.Create, testPod(corev1.Container{Name: "app"}))
+	assert.Nil(t, resp.Patch)
+	assert.Contains(t, resp.Warnings[0], "lacks the gateway root abc")
 }
