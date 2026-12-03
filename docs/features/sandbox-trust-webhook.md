@@ -31,7 +31,10 @@ pod's containers matches `spec.containers` (`*` matches regular containers
 only; init containers are matched by name). The webhook reads the policies with
 informers and never changes a running pod. A pod that existed before its policy
 stays as it is until its owner restarts it; node-agent leaves such pods unbound
-and reports them as needing a restart.
+and reports them as needing a restart. A pod the webhook does not prepare,
+selected or not, loses a `sandbox.kubescape.io/gateway-prepared` annotation
+its creator set, unless it carries the webhook's own init container (see
+"Failure policy and ordering").
 
 ## What it changes
 
@@ -158,9 +161,21 @@ cannot write its files at all.
   the configuration `0-…-sandbox-gateway-trust`, which sorts before
   `istio-sidecar-injector*` and `linkerd-proxy-injector-webhook-config`.
 - `reinvocationPolicy: IfNeeded`, so the webhook runs again after a later
-  webhook changes the pod. A pod that already has the init container is left
-  as it is, so a reinvocation changes nothing and a sidecar added later gets no
-  trust settings.
+  webhook changes the pod. A pod that already has the webhook's own init
+  container is left as it is, so a reinvocation changes nothing and a sidecar
+  added later gets no trust settings.
+- "Its own" means an init container named `kubescape-sandbox-trust` with the
+  configured `initImage`, the webhook's command and no arguments, its two
+  mounts, nothing else mounted over the helper's directory, `/etc/kubescape-sandbox-ca`
+  or `/etc/kubescape-sandbox-trust`, and the bundle volumes pointing at the
+  bundle ConfigMap and an `emptyDir`. Mounts and variables another webhook
+  adds are fine. Anything else is a forgery: the pod creator can write an init
+  container of that name and the prepared annotation themselves. The webhook
+  then treats the pod as unprepared: it removes the annotation and warns, and
+  if it can prepare the pod it replaces the forged init container, its
+  volumes and their mounts with its own. A webhook that rewrites images (a
+  registry mirror) after this one makes the init container look forged on
+  reinvocation; set `initImage` to the rewritten name.
 - Istio's mesh-wide `excludeOutboundPorts` default is hidden by any pod
   annotation, and the webhook cannot see it; add 18443 to that default too if
   you set one.
@@ -197,6 +212,9 @@ name and create on ConfigMaps (the bundle sync); create on events.
   the exclusion with the shipped configuration name and misses it with a name
   that sorts after its own, and that unselected pods, pods in a namespace
   without the bundle and pods created before their policy are left unchanged.
+  It checks that a reinvocation returns no warning, and that a pod with a
+  forged init container and annotation gets the webhook's own and starts
+  with the gateway root.
   A second pod checks that the copy step keeps an image's own roots, that a
   referenced `JAVA_TOOL_OPTIONS` is expanded, that `certutil` imports the root
   for Chromium, and that a container whose image has no shell starts, its

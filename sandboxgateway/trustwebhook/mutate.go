@@ -85,12 +85,17 @@ type Result struct {
 // is returned without the annotation, so node-agent never binds it.
 func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[string]string, s Settings) Result {
 	out := pod.DeepCopy()
-	if sel.Empty() {
-		return Result{Pod: out}
-	}
-	if hasInitContainer(out) {
+	found, own := ownInitContainer(out, s)
+	if own {
 		// Already prepared: reinvoked after a later webhook, or a copied pod.
-		return Result{Pod: out, Prepared: out.Annotations[PreparedAnnotation] != ""}
+		return Result{Pod: out, Prepared: !sel.Empty() && out.Annotations[PreparedAnnotation] != ""}
+	}
+	if sel.Empty() {
+		if _, ok := out.Annotations[PreparedAnnotation]; ok {
+			delete(out.Annotations, PreparedAnnotation)
+			return Result{Pod: out, Warnings: []string{forgedAnnotationWarning}}
+		}
+		return Result{Pod: out}
 	}
 	if out.Spec.OS != nil && out.Spec.OS.Name == corev1.Windows {
 		return unprepared(out, "the init container runs on Linux only")
@@ -99,11 +104,17 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 	if err != nil {
 		return unprepared(out, fmt.Sprintf("trust bundle ConfigMap %s: %v", s.BundleConfigMap, err))
 	}
+	var warnings []string
+	if found {
+		removeForged(out)
+		warnings = append(warnings, "sandbox gateway: replaced a "+InitContainerName+" init container the webhook did not set")
+	}
 	targets := selectedContainers(out, sel)
 	if len(targets) == 0 {
-		return unprepared(out, "no container of the pod matches the policies' container names")
+		res := unprepared(out, "no container of the pod matches the policies' container names")
+		res.Warnings = append(warnings, res.Warnings...)
+		return res
 	}
-	var warnings []string
 	var inits []corev1.Container
 	for _, c := range targets {
 		dir := ""
@@ -152,17 +163,90 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 	return Result{Pod: out, Prepared: true, Warnings: warnings}
 }
 
+const forgedAnnotationWarning = "sandbox gateway: removed a " + PreparedAnnotation + " annotation the webhook did not set"
+
 func unprepared(pod *corev1.Pod, reason string) Result {
 	warnings := []string{"sandbox gateway: pod not prepared: " + reason}
 	if _, ok := pod.Annotations[PreparedAnnotation]; ok {
 		delete(pod.Annotations, PreparedAnnotation)
-		warnings = append(warnings, "sandbox gateway: removed a "+PreparedAnnotation+" annotation the webhook did not set")
+		warnings = append(warnings, forgedAnnotationWarning)
 	}
 	return Result{Pod: pod, Warnings: warnings}
 }
 
-func hasInitContainer(pod *corev1.Pod) bool {
-	return slices.ContainsFunc(pod.Spec.InitContainers, func(c corev1.Container) bool { return c.Name == InitContainerName })
+// ownInitContainer reports whether the pod has an init container of the webhook's name, and whether it matches the webhook's own.
+func ownInitContainer(pod *corev1.Pod, s Settings) (found, own bool) {
+	i := slices.IndexFunc(pod.Spec.InitContainers, func(c corev1.Container) bool { return c.Name == InitContainerName })
+	if i < 0 {
+		return false, false
+	}
+	c, want := pod.Spec.InitContainers[i], initContainer(s)
+	if c.Image != want.Image || !slices.Equal(c.Command, want.Command) || len(c.Args) != 0 {
+		return true, false
+	}
+	isOwn := func(m corev1.VolumeMount) bool {
+		return slices.ContainsFunc(want.VolumeMounts, func(w corev1.VolumeMount) bool { return sameMount(m, w) })
+	}
+	for _, w := range want.VolumeMounts {
+		if !slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool { return sameMount(m, w) }) {
+			return true, false
+		}
+	}
+	// Another webhook may add mounts (a token, for example), but none may shadow what the helper reads, runs or writes.
+	for _, m := range c.VolumeMounts {
+		if isOwn(m) {
+			continue
+		}
+		for _, p := range []string{path.Dir(initBinary), caDir, TrustDir} {
+			if pathsOverlap(m.MountPath, p) {
+				return true, false
+			}
+		}
+	}
+	return true, ownVolumes(pod, s)
+}
+
+func sameMount(m, w corev1.VolumeMount) bool {
+	return m.Name == w.Name && m.MountPath == w.MountPath && m.ReadOnly == w.ReadOnly && m.SubPath == "" && m.SubPathExpr == "" &&
+		(m.MountPropagation == nil || *m.MountPropagation == corev1.MountPropagationNone)
+}
+
+// ownVolumes reports whether the bundle volumes are the ones the webhook adds.
+func ownVolumes(pod *corev1.Pod, s Settings) bool {
+	var ca, trust bool
+	for _, v := range pod.Spec.Volumes {
+		switch v.Name {
+		case caVolumeName:
+			cm := v.ConfigMap
+			ca = cm != nil && cm.Name == s.BundleConfigMap && len(cm.Items) == 1 && cm.Items[0].Key == s.BundleKey && cm.Items[0].Path == "ca.crt"
+		case trustVolumeName:
+			trust = v.EmptyDir != nil
+		}
+	}
+	return ca && trust
+}
+
+func pathsOverlap(a, b string) bool {
+	a, b = path.Clean("/"+a), path.Clean("/"+b)
+	under := func(x, y string) bool { return x == y || y == "/" || strings.HasPrefix(x, y+"/") }
+	return under(a, b) || under(b, a)
+}
+
+// removeForged drops the init containers, volumes and mounts that use the webhook's names, so it can add its own.
+func removeForged(pod *corev1.Pod) {
+	ours := func(name string) bool {
+		return name == InitContainerName || strings.HasPrefix(name, InitContainerName+"-")
+	}
+	pod.Spec.InitContainers = slices.DeleteFunc(pod.Spec.InitContainers, func(c corev1.Container) bool { return ours(c.Name) })
+	volume := func(name string) bool {
+		return name == caVolumeName || name == trustVolumeName || name == nssVolumeName
+	}
+	pod.Spec.Volumes = slices.DeleteFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return volume(v.Name) })
+	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range cs {
+			cs[i].VolumeMounts = slices.DeleteFunc(cs[i].VolumeMounts, func(m corev1.VolumeMount) bool { return volume(m.Name) })
+		}
+	}
 }
 
 func selectedContainers(pod *corev1.Pod, sel Selection) []*corev1.Container {

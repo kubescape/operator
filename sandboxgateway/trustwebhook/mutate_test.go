@@ -266,6 +266,116 @@ func TestPrepareUnpreparedStripsAForgedAnnotation(t *testing.T) {
 	assert.Equal(t, map[string]string{"other": "kept"}, res.Pod.Annotations)
 }
 
+// forgedPod has the webhook's names and annotation but an init container mutate changes from the webhook's own.
+func forgedPod(mutate func(init *corev1.Container, pod *corev1.Pod)) *corev1.Pod {
+	pod := testPod(corev1.Container{Name: "app", Image: "agent:1",
+		VolumeMounts: []corev1.VolumeMount{{Name: trustVolumeName, MountPath: TrustDir, ReadOnly: true}}})
+	pod.Annotations = map[string]string{PreparedAnnotation: "deadbeef"}
+	pod.Spec.Volumes = bundleVolumes(testSettings)
+	init := initContainer(testSettings)
+	mutate(&init, pod)
+	pod.Spec.InitContainers = []corev1.Container{init}
+	return pod
+}
+
+func TestPrepareReplacesAForgedInitContainer(t *testing.T) {
+	t.Parallel()
+	bundle, fingerprint := bundleFor(t)
+	cases := map[string]func(*corev1.Container, *corev1.Pod){
+		"a no-op of that name": func(c *corev1.Container, _ *corev1.Pod) {
+			*c = corev1.Container{Name: InitContainerName, Image: "busybox", Command: []string{"true"}}
+		},
+		"another image":           func(c *corev1.Container, _ *corev1.Pod) { c.Image = "attacker/init:1" },
+		"another command":         func(c *corev1.Container, _ *corev1.Pod) { c.Command = []string{"/bin/true"} },
+		"extra arguments":         func(c *corev1.Container, _ *corev1.Pod) { c.Args = []string{"--help"} },
+		"no trust mount":          func(c *corev1.Container, _ *corev1.Pod) { c.VolumeMounts = c.VolumeMounts[:1] },
+		"a read-only trust mount": func(c *corev1.Container, _ *corev1.Pod) { c.VolumeMounts[1].ReadOnly = true },
+		"a sub-path trust mount":  func(c *corev1.Container, _ *corev1.Pod) { c.VolumeMounts[1].SubPath = "x" },
+		"a mount over the helper": func(c *corev1.Container, p *corev1.Pod) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "fake", MountPath: "/usr/bin"})
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "fake", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+		},
+		"a mount over the root": func(c *corev1.Container, p *corev1.Pod) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "fake", MountPath: "/"})
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "fake", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+		},
+		"another bundle ConfigMap": func(_ *corev1.Container, p *corev1.Pod) { p.Spec.Volumes[0].ConfigMap.Name = "mine" },
+		"a host trust volume": func(_ *corev1.Container, p *corev1.Pod) {
+			p.Spec.Volumes[1].VolumeSource = corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/tmp"}}
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pod := forgedPod(mutate)
+			res := Prepare(pod, allRegular(), bundle, nil, testSettings)
+			require.True(t, res.Prepared)
+			assert.Contains(t, res.Warnings, "sandbox gateway: replaced a "+InitContainerName+" init container the webhook did not set")
+			assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
+			require.Len(t, res.Pod.Spec.InitContainers, 1)
+			assert.Equal(t, initContainer(testSettings), res.Pod.Spec.InitContainers[0])
+			found, own := ownInitContainer(res.Pod, testSettings)
+			assert.True(t, found && own, "the replacement is the webhook's own")
+			// No duplicate names, which the API server would reject.
+			volumes := map[string]int{}
+			for _, v := range res.Pod.Spec.Volumes {
+				volumes[v.Name]++
+			}
+			assert.Equal(t, 1, volumes[caVolumeName])
+			assert.Equal(t, 1, volumes[trustVolumeName])
+			mounts := map[string]int{}
+			for _, m := range res.Pod.Spec.Containers[0].VolumeMounts {
+				mounts[m.MountPath]++
+			}
+			assert.Equal(t, 1, mounts[TrustDir])
+			// Reinvoked on its own result, the webhook changes nothing.
+			again := Prepare(res.Pod, allRegular(), bundle, nil, testSettings)
+			assert.Empty(t, again.Warnings)
+			assert.Equal(t, res.Pod, again.Pod)
+		})
+	}
+}
+
+// Reinvocation keeps the webhook's own init container, also after the API server's defaults and another webhook's mount.
+func TestPrepareKeepsItsOwnInitContainer(t *testing.T) {
+	t.Parallel()
+	bundle, fingerprint := bundleFor(t)
+	first := Prepare(testPod(corev1.Container{Name: "app"}), allRegular(), bundle, nil, testSettings)
+	require.True(t, first.Prepared)
+	again := first.Pod.DeepCopy()
+	init := &again.Spec.InitContainers[0]
+	init.TerminationMessagePath = corev1.TerminationMessagePathDefault
+	none := corev1.MountPropagationNone
+	init.VolumeMounts[0].MountPropagation = &none
+	init.VolumeMounts = append(init.VolumeMounts, corev1.VolumeMount{Name: "aws-iam-token", MountPath: "/var/run/secrets/eks.amazonaws.com/serviceaccount", ReadOnly: true})
+	init.Env = append(init.Env, corev1.EnvVar{Name: "AWS_REGION", Value: "eu-west-1"})
+	again.Spec.Volumes[0].ConfigMap.DefaultMode = ptr.To(int32(0o644))
+	again.Spec.Containers = append(again.Spec.Containers, corev1.Container{Name: "istio-proxy"})
+
+	second := Prepare(again, allRegular(), bundle, nil, testSettings)
+	assert.True(t, second.Prepared)
+	assert.Empty(t, second.Warnings)
+	assert.Equal(t, again, second.Pod)
+	assert.Equal(t, fingerprint, second.Pod.Annotations[PreparedAnnotation])
+}
+
+func TestPrepareUnselectedPodLosesAForgedAnnotation(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	forged := forgedPod(func(c *corev1.Container, _ *corev1.Pod) { c.Command = []string{"true"} })
+	res := Prepare(forged, Selection{}, bundle, nil, testSettings)
+	assert.False(t, res.Prepared)
+	assert.NotContains(t, res.Pod.Annotations, PreparedAnnotation)
+	assert.Equal(t, []string{forgedAnnotationWarning}, res.Warnings)
+	assert.Equal(t, forged.Spec, res.Pod.Spec, "the pod's own containers are left alone")
+
+	// A copy of a prepared pod keeps its annotation.
+	own := Prepare(testPod(corev1.Container{Name: "app"}), allRegular(), bundle, nil, testSettings).Pod
+	res = Prepare(own, Selection{}, bundle, nil, testSettings)
+	assert.Empty(t, res.Warnings)
+	assert.Equal(t, own, res.Pod)
+}
+
 func TestPrepareSkipsWindowsPods(t *testing.T) {
 	t.Parallel()
 	bundle, _ := bundleFor(t)

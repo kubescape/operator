@@ -169,6 +169,31 @@ func TestHandlerStripsForgedAnnotationWhenUnprepared(t *testing.T) {
 	}
 }
 
+// On the error paths a forged init container does not keep the annotation, but the webhook's own does.
+func TestHandlerStripsAnnotationOfAForgedInitContainer(t *testing.T) {
+	t.Parallel()
+	h := NewHandler(testSettings, fakeSource{synced: true, sel: allRegular()})
+	forged := forgedPod(func(c *corev1.Container, _ *corev1.Pod) {
+		*c = corev1.Container{Name: InitContainerName, Image: "busybox", Command: []string{"true"}}
+	})
+	resp := review(t, h, "Pod", admissionv1.Create, forged)
+	require.NotNil(t, resp.Patch)
+	assert.NotContains(t, applyPatch(t, forged, resp.Patch).Annotations, PreparedAnnotation)
+	assert.Contains(t, resp.Warnings, forgedAnnotationWarning)
+
+	own := forgedPod(func(*corev1.Container, *corev1.Pod) {})
+	resp = review(t, h, "Pod", admissionv1.Create, own)
+	assert.Nil(t, resp.Patch, "the webhook's own init container keeps the annotation")
+
+	// A pod no policy selects loses a forged annotation too.
+	unselected := NewHandler(testSettings, fakeSource{synced: true})
+	resp = review(t, unselected, "Pod", admissionv1.Create, forged)
+	require.NotNil(t, resp.Patch)
+	assert.NotContains(t, applyPatch(t, forged, resp.Patch).Annotations, PreparedAnnotation)
+	resp = review(t, unselected, "Pod", admissionv1.Create, own)
+	assert.Nil(t, resp.Patch)
+}
+
 func TestHandlerRejectsBadBodies(t *testing.T) {
 	t.Parallel()
 	h := NewHandler(testSettings, fakeSource{})

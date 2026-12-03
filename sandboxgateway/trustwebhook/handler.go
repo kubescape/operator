@@ -100,7 +100,7 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 		if !errors.Is(err, errNoSelection) {
 			resp.Warnings = []string{"sandbox gateway: pod not prepared: " + err.Error()}
 		}
-		stripForged(&pod, resp)
+		h.stripForged(&pod, resp)
 		return resp
 	}
 	resp.Warnings = result.Warnings
@@ -121,8 +121,11 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 }
 
 // stripForged removes a prepared annotation from a pod the webhook did not prepare, so node-agent never binds it.
-func stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionResponse) {
-	if _, ok := pod.Annotations[PreparedAnnotation]; !ok || hasInitContainer(pod) {
+func (h *Handler) stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionResponse) {
+	if _, ok := pod.Annotations[PreparedAnnotation]; !ok {
+		return
+	}
+	if _, own := ownInitContainer(pod, h.settings); own {
 		return
 	}
 	out := pod.DeepCopy()
@@ -134,7 +137,7 @@ func stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionResponse) {
 	}
 	pt := admissionv1.PatchTypeJSONPatch
 	resp.Patch, resp.PatchType = patch, &pt
-	resp.Warnings = append(resp.Warnings, "sandbox gateway: removed a "+PreparedAnnotation+" annotation the webhook did not set")
+	resp.Warnings = append(resp.Warnings, forgedAnnotationWarning)
 }
 
 func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod) (Result, error) {
@@ -146,7 +149,8 @@ func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod
 		return Result{}, fmt.Errorf("%w: %v", errNoSelection, err)
 	}
 	if sel.Empty() {
-		return Result{Pod: pod}, nil
+		// Unselected: Prepare only drops a forged prepared annotation.
+		return Prepare(pod, sel, nil, nsAnnotations, h.settings), nil
 	}
 	bundle, found, err := h.source.Bundle(ctx, namespace)
 	if err != nil {
