@@ -40,7 +40,14 @@ type AdmissionWebhookInterface interface {
 	Run(ctx context.Context) error
 }
 
+// Route is an extra handler the admission server serves beside /validate.
+type Route struct {
+	Path    string
+	Handler http.Handler
+}
+
 type webhook struct {
+	routes           []Route
 	validator        admission.ValidationInterface
 	objectInferfaces admission.ObjectInterfaces
 	decoder          runtime.Decoder
@@ -50,9 +57,10 @@ type webhook struct {
 	watcher          watcher.Watcher
 }
 
-func New(addr string, certFile, keyFile string, scheme *runtime.Scheme, validator admission.ValidationInterface, watcher watcher.Watcher) AdmissionWebhookInterface {
+func New(addr string, certFile, keyFile string, scheme *runtime.Scheme, validator admission.ValidationInterface, watcher watcher.Watcher, routes ...Route) AdmissionWebhookInterface {
 	codecs := serializer.NewCodecFactory(scheme)
 	return &webhook{
+		routes:           routes,
 		objectInferfaces: admission.NewObjectInterfacesFromScheme(scheme),
 		decoder:          codecs.UniversalDeserializer(),
 		validator:        validator,
@@ -184,6 +192,9 @@ func (wh *webhook) Run(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", wh.handleHealth)
 	mux.HandleFunc("/validate", wh.handleWebhookValidate)
+	for _, r := range wh.routes {
+		mux.Handle(r.Path, r.Handler)
+	}
 	// Leave Certificates empty so clients without SNI also use the callback.
 	srv := newServer(wh.addr, mux, &tls.Config{GetCertificate: cache.getCertificate})
 	// A buffered result lets the serving goroutine exit during cancellation.

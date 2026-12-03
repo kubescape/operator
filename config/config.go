@@ -35,6 +35,7 @@ type Capabilities struct {
 	AdmissionController  string `json:"admissionController"`
 	RiskAcceptance       string `json:"riskAcceptance"`
 	SBOMExport           string `json:"sbomExport"`
+	SandboxGateway       string `json:"sandboxGateway"`
 }
 
 type Components struct {
@@ -158,6 +159,46 @@ type Config struct {
 	SkipProfilesWithoutInstances  bool                           `mapstructure:"skipProfilesWithoutInstances"`
 	NodeAgentAutoscaler           NodeAgentAutoscalerConfig      `mapstructure:"nodeAgentAutoscaler"`
 	SBOMExport                    SBOMExportConfig               `mapstructure:"sbomExport"`
+	SandboxGateway                SandboxGatewayConfig           `mapstructure:"sandboxGateway"`
+}
+
+// SandboxGatewayConfig configures the sandbox gateway, turned on by the
+// sandboxGateway capability.
+type SandboxGatewayConfig struct {
+	// IssuerPort is the HTTPS port node controllers request intermediates on.
+	IssuerPort int `mapstructure:"issuerPort"`
+	// ServiceAccount and DaemonSet name the gateway, in the operator's namespace.
+	ServiceAccount string `mapstructure:"serviceAccount"`
+	DaemonSet      string `mapstructure:"daemonSet"`
+	// ServiceName is the operator Service node controllers reach the issuer through.
+	ServiceName     string        `mapstructure:"serviceName"`
+	IntermediateTTL time.Duration `mapstructure:"intermediateTTL"`
+	RootTTL         time.Duration `mapstructure:"rootTTL"`
+	// RootRotateBefore starts a planned rotation this long before the root expires.
+	RootRotateBefore time.Duration `mapstructure:"rootRotateBefore"`
+	// RootOverlap is how long the next root is trusted before it signs.
+	RootOverlap time.Duration `mapstructure:"rootOverlap"`
+	// IssuerSourceRate and IssuerSourceBurst bound the signing requests of one source address; IssuerMaxSources caps the addresses tracked.
+	IssuerSourceRate  float64 `mapstructure:"issuerSourceRate"`
+	IssuerSourceBurst int     `mapstructure:"issuerSourceBurst"`
+	IssuerMaxSources  int     `mapstructure:"issuerMaxSources"`
+	// RootNextGrace keeps every node on the current root this long after a next root is made.
+	RootNextGrace time.Duration             `mapstructure:"rootNextGrace"`
+	TrustWebhook  SandboxTrustWebhookConfig `mapstructure:"trustWebhook"`
+}
+
+// SandboxTrustWebhookConfig configures the webhook that prepares sandboxed pods
+// to trust the gateway.
+type SandboxTrustWebhookConfig struct {
+	// BundleConfigMap and BundleKey name the trust bundle in each workload namespace.
+	BundleConfigMap string `mapstructure:"bundleConfigMap"`
+	BundleKey       string `mapstructure:"bundleKey"`
+	// InitImage holds sandbox-trust-init and the system root bundle.
+	InitImage string `mapstructure:"initImage"`
+	// NSSInitImage runs certutil for Chromium; empty uses the workload's image.
+	NSSInitImage string `mapstructure:"nssInitImage"`
+	// GatewayPort is the gateway listener, excluded from mesh sidecars.
+	GatewayPort int `mapstructure:"gatewayPort"`
 }
 
 // SBOMExportConfig configures the export of node SBOMs to Dependency-Track,
@@ -306,6 +347,16 @@ func (c *OperatorConfig) SBOMExportEnabled() bool {
 // SBOMExportConfig returns where and how often to export SBOMs.
 func (c *OperatorConfig) SBOMExportConfig() SBOMExportConfig {
 	return c.serviceConfig.SBOMExport
+}
+
+// SandboxGatewayEnabled reports whether the sandboxGateway capability is on.
+func (c *OperatorConfig) SandboxGatewayEnabled() bool {
+	return c.components.Capabilities.SandboxGateway == "enable"
+}
+
+// SandboxGatewayConfig returns the sandbox gateway settings.
+func (c *OperatorConfig) SandboxGatewayConfig() SandboxGatewayConfig {
+	return c.serviceConfig.SandboxGateway
 }
 
 // RiskAcceptanceEnabled reports whether the riskAcceptance capability is on. The
@@ -504,6 +555,24 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.name", "{{ .Cluster }}/{{ .Namespace }}")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.version", "current")
 	viper.SetDefault("sbomExport.dependencyTrack.project.parent.create", true)
+
+	viper.SetDefault("sandboxGateway.issuerPort", 8446)
+	viper.SetDefault("sandboxGateway.serviceAccount", "sandbox-gateway")
+	viper.SetDefault("sandboxGateway.daemonSet", "sandbox-gateway")
+	viper.SetDefault("sandboxGateway.serviceName", "operator")
+	viper.SetDefault("sandboxGateway.intermediateTTL", 24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootTTL", 365*24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootRotateBefore", 120*24*time.Hour)
+	viper.SetDefault("sandboxGateway.rootOverlap", 90*24*time.Hour)
+	viper.SetDefault("sandboxGateway.issuerSourceRate", 1.0)
+	viper.SetDefault("sandboxGateway.issuerSourceBurst", 5)
+	viper.SetDefault("sandboxGateway.issuerMaxSources", 4096)
+	viper.SetDefault("sandboxGateway.rootNextGrace", 2*time.Minute)
+	viper.SetDefault("sandboxGateway.trustWebhook.bundleConfigMap", "sandbox-gateway-trust")
+	viper.SetDefault("sandboxGateway.trustWebhook.bundleKey", "ca.crt")
+	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")
+	viper.SetDefault("sandboxGateway.trustWebhook.nssInitImage", "")
+	viper.SetDefault("sandboxGateway.trustWebhook.gatewayPort", 18443)
 
 	viper.AutomaticEnv()
 
