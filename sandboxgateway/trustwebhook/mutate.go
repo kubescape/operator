@@ -106,6 +106,9 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		// Reinvoked after a later webhook, or a copied pod; the annotation is always the bundle's, never the pod's.
 		var warnings []string
 		if out.Annotations[PreparedAnnotation] != prepared {
+			if out.Annotations == nil {
+				out.Annotations = map[string]string{}
+			}
 			out.Annotations[PreparedAnnotation] = prepared
 			warnings = append(warnings, "sandbox gateway: rewrote a "+PreparedAnnotation+" annotation the webhook did not set")
 		}

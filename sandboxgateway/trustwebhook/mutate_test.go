@@ -422,6 +422,12 @@ func TestPrepareRewritesTheAnnotationOfItsOwnInitContainer(t *testing.T) {
 	delete(pod.Annotations, PreparedAnnotation)
 	res = Prepare(pod, allRegular(), bundle, nil, testSettings)
 	assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
+
+	// With no annotations map at all, it is created rather than panicking.
+	pod.Annotations = nil
+	res = Prepare(pod, allRegular(), bundle, nil, testSettings)
+	assert.True(t, res.Prepared)
+	assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
 }
 
 // A pod that already uses a reserved name or mount path is left unprepared, never patched into one the API server rejects.
