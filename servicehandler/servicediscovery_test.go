@@ -3,10 +3,17 @@ package servicehandler
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/operator/config"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -415,4 +422,54 @@ func TestDiscoveryService_ListServicesError_DoesNotDeleteCRDs(t *testing.T) {
 	crds, listErr := dynamicClient.Resource(ServiceScanSchema).List(ctx, metav1.ListOptions{})
 	require.NoError(t, listErr)
 	assert.Len(t, crds.Items, 1, "existing ServiceScanResult CRD should not be deleted when service listing fails")
+}
+
+// TestDiscoveryServiceHandler_NonPositiveIntervalDoesNotSpin loads the
+// interval the way main does and runs the real loop: without a guard, a
+// missing or non-positive interval re-lists services in a tight loop.
+func TestDiscoveryServiceHandler_NonPositiveIntervalDoesNotSpin(t *testing.T) {
+	for name, serviceScanConfig := range map[string]string{
+		"missing":  `{"enabled":true}`,
+		"zero":     `{"enabled":true,"interval":"0s"}`,
+		"negative": `{"enabled":true,"interval":"-5s"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			viper.Reset()
+			defer viper.Reset()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{"serviceScanConfig":`+serviceScanConfig+`}`), 0600))
+			components, err := config.LoadCapabilitiesConfig(dir)
+			require.NoError(t, err)
+			require.True(t, components.ServiceScanConfig.Enabled)
+
+			var lists atomic.Int64
+			regClient := kubernetesFake.NewSimpleClientset()
+			regClient.PrependReactor("list", "services", func(clienttesting.Action) (bool, runtime.Object, error) {
+				lists.Add(1)
+				return false, nil, nil
+			})
+			dynamicClient := dynamicFake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+				ServiceScanSchema: "ServiceScanList",
+			})
+			kubeClient := &k8sinterface.KubernetesApi{KubernetesClient: regClient, DynamicClient: dynamicClient}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				DiscoveryServiceHandler(ctx, kubeClient, components.ServiceScanConfig.Interval)
+			}()
+
+			require.Eventually(t, func() bool { return lists.Load() >= 1 }, time.Second, 5*time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
+			assert.Equal(t, int64(1), lists.Load(), "service discovery should run once and then wait, not re-list immediately")
+
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("DiscoveryServiceHandler did not return after the context was cancelled")
+			}
+		})
+	}
 }
