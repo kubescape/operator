@@ -3,7 +3,9 @@ package continuousscanning
 import (
 	"context"
 	"sync"
+	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -40,6 +42,13 @@ type SelfHealingWatch struct {
 	namespace     string
 }
 
+func defaultWatchBackOff() backoff.BackOff {
+	b := backoff.NewExponentialBackOff()
+	// Keep retrying until the context is canceled.
+	b.MaxElapsedTime = 0
+	return b
+}
+
 func NewSelfHealingWatch(client dynamic.Interface, gvr schema.GroupVersionResource, namespace string, opts metav1.ListOptions) *SelfHealingWatch {
 	return &SelfHealingWatch{
 		client:        client,
@@ -66,46 +75,73 @@ func (w *SelfHealingWatch) RunUntilWatchCloses(ctx context.Context, out chan<- w
 				w.currWatch.Stop()
 				return nil
 			}
-			out <- event
+			select {
+			case out <- event:
+			case <-ctx.Done():
+				w.currWatch.Stop()
+				return ctx.Err()
+			}
 		case <-ctx.Done():
+			w.currWatch.Stop()
 			return ctx.Err()
 		}
 	}
 }
 
 func (w *SelfHealingWatch) Run(ctx context.Context, readyWg *sync.WaitGroup, out chan<- watch.Event) error {
-	watchInitializedAtLeastOnce := false
+	var readyOnce sync.Once
+	markReady := func() {
+		if readyWg != nil {
+			readyOnce.Do(readyWg.Done)
+		}
+	}
+	// Guarantee readyWg is released even if ctx is canceled before the first watch succeeds.
+	defer markReady()
+
+	bo := defaultWatchBackOff()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			gvr := helpers.String("gvr", w.gvr.String())
-			logger.L().Debug("creating watch for GVR", gvr)
-			watchFunc, err := w.makeWatchFunc(ctx, w.client, w.gvr, w.namespace, w.opts)
-			if err != nil {
-				watcher.DropGoneVersion(&w.opts, err)
-				logger.L().Ctx(ctx).Warning(
-					"got error when creating a watch for gvr",
-					gvr,
-					helpers.Error(err),
-				)
-				continue
-			}
-			logger.L().Debug("watch created\n")
-			w.currWatch = watchFunc
-
-			// Watch is considered ready once it is successfully acquired
-			// Signal we are done only the first time because
-			// WaitGroups panic when trying to decrease below zero
-			if !watchInitializedAtLeastOnce {
-				readyWg.Done()
-				watchInitializedAtLeastOnce = true
-			}
-			w.RunUntilWatchCloses(ctx, out)
 		}
 
+		gvr := helpers.String("gvr", w.gvr.String())
+		logger.L().Debug("creating watch for GVR", gvr)
+		watchFunc, err := w.makeWatchFunc(ctx, w.client, w.gvr, w.namespace, w.opts)
+		if err != nil {
+			watcher.DropGoneVersion(&w.opts, err)
+			delay := bo.NextBackOff()
+			if delay == backoff.Stop {
+				bo.Reset()
+				delay = bo.NextBackOff()
+			}
+			logger.L().Ctx(ctx).Warning(
+				"got error when creating a watch for gvr",
+				gvr,
+				helpers.Error(err),
+				helpers.String("retry in", delay.String()),
+			)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+				continue
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+
+		bo.Reset()
+		logger.L().Debug("watch created\n")
+		w.currWatch = watchFunc
+
+		// Watch is considered ready once it is successfully acquired.
+		markReady()
+		if err := w.RunUntilWatchCloses(ctx, out); err != nil {
+			return err
+		}
 	}
 }
 
