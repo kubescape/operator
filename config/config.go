@@ -53,7 +53,9 @@ type Components struct {
 }
 
 type ServiceScanConfig struct {
-	Enabled  bool          `json:"enabled"`
+	Enabled bool `json:"enabled"`
+	// Interval accepts positive Go duration strings (for example "5m" or "1h").
+	// Missing, unitless, and invalid values use one hour.
 	Interval time.Duration `json:"interval"`
 }
 
@@ -117,19 +119,29 @@ type CapabilitiesConfig struct {
 }
 
 func LoadCapabilitiesConfig(path string) (CapabilitiesConfig, error) {
-	viper.AddConfigPath(path)
-	viper.SetConfigName("capabilities")
-	viper.SetConfigType("json")
+	v := viper.New()
+	v.AddConfigPath(path)
+	v.SetConfigName("capabilities")
+	v.SetConfigType("json")
 
-	viper.AutomaticEnv()
+	v.AutomaticEnv()
 
-	err := viper.ReadInConfig()
+	err := v.ReadInConfig()
 	if err != nil {
 		return CapabilitiesConfig{}, err
 	}
 
+	// The chart default is one hour. Require Go duration units so a JSON
+	// number cannot be decoded as a nanosecond polling interval.
+	const intervalKey = "serviceScanConfig.interval"
+	interval, err := time.ParseDuration(v.GetString(intervalKey))
+	if err != nil || interval <= 0 {
+		interval = time.Hour
+	}
+	v.Set(intervalKey, interval)
+
 	var c CapabilitiesConfig
-	err = viper.Unmarshal(&c)
+	err = v.Unmarshal(&c)
 	return c, err
 }
 
