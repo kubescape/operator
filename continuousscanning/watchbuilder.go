@@ -60,23 +60,35 @@ func NewSelfHealingWatch(client dynamic.Interface, gvr schema.GroupVersionResour
 }
 
 func (w *SelfHealingWatch) RunUntilWatchCloses(ctx context.Context, out chan<- watch.Event) error {
+	return w.runUntilWatchCloses(ctx, out, defaultWatchBackOff())
+}
+
+func (w *SelfHealingWatch) runUntilWatchCloses(ctx context.Context, out chan<- watch.Event, bo backoff.BackOff) error {
+	delivered := false
 	for {
 		watchEvents := w.currWatch.ResultChan()
 		select {
 		case event, ok := <-watchEvents:
 			if !ok {
+				bo.Reset()
 				return nil
 			}
 			// Without a version the next watch replays every object as ADDED.
 			watcher.ResumeFrom(&w.opts, event)
 			if event.Type == watch.Error {
 				// The event carries a Status, not an object, and the watch is over.
-				logger.L().Ctx(ctx).Warning("watch failed", helpers.String("gvr", w.gvr.String()), helpers.Error(apierrors.FromObject(event.Object)))
+				err := apierrors.FromObject(event.Object)
 				w.currWatch.Stop()
+				if !delivered && !apierrors.IsGone(err) && !apierrors.IsResourceExpired(err) {
+					return w.waitForRetry(ctx, bo, "watch failed", err)
+				}
+				logger.L().Ctx(ctx).Warning("watch failed", helpers.String("gvr", w.gvr.String()), helpers.Error(err))
+				bo.Reset()
 				return nil
 			}
 			select {
 			case out <- event:
+				delivered = true
 			case <-ctx.Done():
 				w.currWatch.Stop()
 				return ctx.Err()
@@ -112,36 +124,33 @@ func (w *SelfHealingWatch) Run(ctx context.Context, readyWg *sync.WaitGroup, out
 		watchFunc, err := w.makeWatchFunc(ctx, w.client, w.gvr, w.namespace, w.opts)
 		if err != nil {
 			watcher.DropGoneVersion(&w.opts, err)
-			delay := bo.NextBackOff()
-			if delay == backoff.Stop {
-				bo.Reset()
-				delay = bo.NextBackOff()
+			if err := w.waitForRetry(ctx, bo, "got error when creating a watch for gvr", err); err != nil {
+				return err
 			}
-			logger.L().Ctx(ctx).Warning(
-				"got error when creating a watch for gvr",
-				gvr,
-				helpers.Error(err),
-				helpers.String("retry in", delay.String()),
-			)
-			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-				continue
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			}
+			continue
 		}
 
-		bo.Reset()
 		logger.L().Debug("watch created\n")
 		w.currWatch = watchFunc
 
 		// Watch is considered ready once it is successfully acquired.
 		markReady()
-		if err := w.RunUntilWatchCloses(ctx, out); err != nil {
+		if err := w.runUntilWatchCloses(ctx, out, bo); err != nil {
 			return err
 		}
+	}
+}
+
+func (w *SelfHealingWatch) waitForRetry(ctx context.Context, bo backoff.BackOff, message string, cause error) error {
+	delay := bo.NextBackOff()
+	logger.L().Ctx(ctx).Warning(message, helpers.String("gvr", w.gvr.String()), helpers.Error(cause), helpers.String("retry in", delay.String()))
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
