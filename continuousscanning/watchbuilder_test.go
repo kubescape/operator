@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -269,4 +271,143 @@ func TestSelfHealingWatchReconnect(t *testing.T) {
 			assert.Len(t, out, tc.wantForwarded)
 		})
 	}
+}
+
+type trackingWatch struct {
+	*watch.FakeWatcher
+	stopped atomic.Bool
+}
+
+func (tw *trackingWatch) Stop() {
+	tw.stopped.Store(true)
+	tw.FakeWatcher.Stop()
+}
+
+func TestSelfHealingWatchBackoffOnError(t *testing.T) {
+	t.Run("no tight spin when watch creation fails", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		var attempts atomic.Int32
+		w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+		w.makeWatchFunc = func(_ context.Context, _ dynamic.Interface, _ schema.GroupVersionResource, _ string, _ metav1.ListOptions) (watch.Interface, error) {
+			attempts.Add(1)
+			return nil, errors.New("api server unavailable")
+		}
+
+		ready := &sync.WaitGroup{}
+		ready.Add(1)
+		out := make(chan watch.Event)
+
+		err := w.Run(ctx, ready, out)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.LessOrEqual(t, attempts.Load(), int32(2))
+	})
+
+	t.Run("context cancellation interrupts backoff wait immediately", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+		w.makeWatchFunc = func(_ context.Context, _ dynamic.Interface, _ schema.GroupVersionResource, _ string, _ metav1.ListOptions) (watch.Interface, error) {
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}()
+			return nil, errors.New("watch failed")
+		}
+
+		ready := &sync.WaitGroup{}
+		ready.Add(1)
+		out := make(chan watch.Event)
+
+		start := time.Now()
+		err := w.Run(ctx, ready, out)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, time.Since(start), 200*time.Millisecond)
+	})
+}
+
+func TestSelfHealingWatchEarlyCancelNoDeadlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+	w.makeWatchFunc = func(_ context.Context, _ dynamic.Interface, _ schema.GroupVersionResource, _ string, _ metav1.ListOptions) (watch.Interface, error) {
+		return nil, errors.New("crd not registered")
+	}
+
+	pool := &WatchPool{pool: []*SelfHealingWatch{w}}
+	out := make(chan watch.Event)
+
+	done := make(chan struct{})
+	go func() {
+		pool.Run(ctx, out)
+		close(done)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("WatchPool.Run deadlocked on early context cancellation")
+	}
+}
+
+func TestSelfHealingWatchStopOnCancel(t *testing.T) {
+	t.Run("stops active watch when context is canceled", func(t *testing.T) {
+		tw := &trackingWatch{FakeWatcher: watch.NewFake()}
+		w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+		w.currWatch = tw
+
+		ctx, cancel := context.WithCancel(context.Background())
+		out := make(chan watch.Event)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- w.RunUntilWatchCloses(ctx, out)
+		}()
+
+		cancel()
+
+		select {
+		case err := <-errCh:
+			assert.ErrorIs(t, err, context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("RunUntilWatchCloses did not exit on context cancellation")
+		}
+		assert.True(t, tw.stopped.Load(), "expected currWatch.Stop() to be called")
+	})
+
+	t.Run("unblocks send to full out channel when context is canceled", func(t *testing.T) {
+		tw := &trackingWatch{FakeWatcher: watch.NewFakeWithChanSize(1, false)}
+		obj := &unstructured.Unstructured{}
+		obj.SetName("pod-1")
+		tw.Add(obj)
+
+		w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+		w.currWatch = tw
+
+		ctx, cancel := context.WithCancel(context.Background())
+		// Unbuffered channel with no reader blocks the send until ctx is canceled.
+		out := make(chan watch.Event)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- w.RunUntilWatchCloses(ctx, out)
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-errCh:
+			assert.ErrorIs(t, err, context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("RunUntilWatchCloses blocked on full out channel after context cancellation")
+		}
+		assert.True(t, tw.stopped.Load(), "expected currWatch.Stop() to be called")
+	})
 }
