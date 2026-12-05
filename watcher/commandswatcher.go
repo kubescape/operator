@@ -55,12 +55,16 @@ func (cwh *CommandWatchHandler) CommandWatch(ctx context.Context) {
 	// list commands and add them to the queue, this is for the commands that were created before the watch started
 	cwh.listCommands(ctx)
 	// start watching
+	watchCtx, cancelWatch := context.WithCancel(ctx)
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
-		cwh.watchRetry(ctx)
+		cwh.watchRetry(watchCtx)
 	}()
+	// Whichever way the loop ends, stop the watch before waiting for it, so an
+	// idle watch or a backoff wait cannot keep CommandWatch from returning.
 	defer func() {
+		cancelWatch()
 		cwh.eventQueue.Stop()
 		<-watchDone
 	}()
