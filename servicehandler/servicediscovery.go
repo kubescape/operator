@@ -29,6 +29,9 @@ const (
 	apiVersion   = group + "/" + version
 	fieldManager = "kubescape|operator|serviceDiscoveryHandler"
 	workerNum    = int(20)
+	// defaultDiscoveryInterval matches the serviceScanConfig.interval default
+	// in the kubescape-operator Helm chart.
+	defaultDiscoveryInterval = time.Hour
 )
 
 var protocolFilter = mapset.NewSet("UDP")
@@ -176,6 +179,13 @@ func DiscoveryServiceHandler(ctx context.Context, kubeClient *k8sinterface.Kuber
 	dynamicClient := kubeClient.DynamicClient
 	regularClient := kubeClient.KubernetesClient
 
+	if interval <= 0 {
+		logger.L().Warning("service discovery interval is not positive, using default",
+			helpers.String("interval", interval.String()),
+			helpers.String("default", defaultDiscoveryInterval.String()))
+		interval = defaultDiscoveryInterval
+	}
+
 	for {
 		logger.L().Info("starting a new service discovery handling")
 		err := discoveryService(ctx, regularClient, dynamicClient)
@@ -184,7 +194,10 @@ func DiscoveryServiceHandler(ctx context.Context, kubeClient *k8sinterface.Kuber
 		} else {
 			logger.L().Info("finished service discovery cycle")
 		}
-		time.Sleep(interval)
-
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
 	}
 }
