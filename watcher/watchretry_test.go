@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"sync"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/cenkalti/backoff/v4"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/operator/config"
@@ -247,10 +249,29 @@ func TestCommandWatchStopsWhenContextIsCanceled(t *testing.T) {
 	}
 }
 
+// signalingBackOff reports each call to NextBackOff, which RetryNotify makes
+// right before it waits for the next attempt.
+type signalingBackOff struct {
+	backoff.BackOff
+	waiting chan struct{}
+}
+
+func (b *signalingBackOff) NextBackOff() time.Duration {
+	d := b.BackOff.NextBackOff()
+	select {
+	case b.waiting <- struct{}{}:
+	default:
+	}
+	return d
+}
+
 func TestCommandWatchRetryStopsDuringBackOff(t *testing.T) {
 	cwh, dynClient := newFakeCommandWatchHandler(t)
 	// Every watch request fails, and the next attempt is an hour away.
-	cwh.newBackOff = func() backoff.BackOff { return backoff.NewConstantBackOff(time.Hour) }
+	waiting := make(chan struct{}, 1)
+	cwh.newBackOff = func() backoff.BackOff {
+		return &signalingBackOff{BackOff: backoff.NewConstantBackOff(time.Hour), waiting: waiting}
+	}
 	calls := make(chan struct{}, 8)
 	dynClient.PrependWatchReactor("operatorcommands", func(k8stesting.Action) (bool, watch.Interface, error) {
 		calls <- struct{}{}
@@ -264,11 +285,14 @@ func TestCommandWatchRetryStopsDuringBackOff(t *testing.T) {
 		cwh.watchRetry(ctx)
 	}()
 
+	// Cancel only once the failed attempt has led to a backoff wait.
 	select {
-	case <-calls:
+	case <-waiting:
 	case <-time.After(5 * time.Second):
-		t.Fatal("no watch was attempted")
+		t.Fatal("watchRetry did not back off after a failed watch")
 	}
+	require.Len(t, calls, 1)
+	<-calls
 	cancel()
 
 	select {
@@ -277,4 +301,31 @@ func TestCommandWatchRetryStopsDuringBackOff(t *testing.T) {
 		t.Fatal("watchRetry kept waiting for its backoff after its context was canceled")
 	}
 	assert.Empty(t, calls, "no watch may be attempted after cancellation")
+}
+
+func TestAddHandlerStopsWaitingForAReceiverWhenCanceled(t *testing.T) {
+	cwh := &CommandWatchHandler{commandReceivers: mapset.NewSet[chan v1alpha1.OperatorCommand]()}
+	// A receiver that has stopped reading, as one does at shutdown.
+	cwh.RegisterForCommands(make(chan v1alpha1.OperatorCommand))
+	cmd := v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kubescape", Name: "scan", CreationTimestamp: metav1.Now()},
+	}
+	data, err := json.Marshal(cmd)
+	require.NoError(t, err)
+	var object map[string]interface{}
+	require.NoError(t, json.Unmarshal(data, &object))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cwh.addHandler(ctx, &unstructured.Unstructured{Object: object})
+	}()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("addHandler kept waiting for a receiver after its context was canceled")
+	}
 }

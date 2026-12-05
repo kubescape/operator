@@ -76,7 +76,7 @@ func (cwh *CommandWatchHandler) CommandWatch(ctx context.Context) {
 			}
 			switch event.Type {
 			case watch.Added:
-				cwh.AddHandler(event.Object)
+				cwh.addHandler(ctx, event.Object)
 			}
 		}
 	}
@@ -148,7 +148,16 @@ func (cwh *CommandWatchHandler) watchRetry(ctx context.Context) {
 	}
 }
 
+// AddHandler delivers a new OperatorCommand to every registered receiver.
 func (cwh *CommandWatchHandler) AddHandler(obj runtime.Object) {
+	cwh.addHandler(context.Background(), obj)
+}
+
+// addHandler delivers a new OperatorCommand to every registered receiver, and
+// gives up when ctx is canceled, since a receiver stops reading at shutdown. The
+// undelivered command stays in the cluster without a completed status, so the
+// list at the next start dispatches it again while it is recent enough.
+func (cwh *CommandWatchHandler) addHandler(ctx context.Context, obj runtime.Object) {
 	if un, ok := obj.(*unstructured.Unstructured); ok {
 		// Convert the unstructured object to a typed object.
 		cmd, err := ConvertUnstructuredToOperatorCommand(un)
@@ -169,8 +178,13 @@ func (cwh *CommandWatchHandler) AddHandler(obj runtime.Object) {
 			return
 		}
 
-		for receiver := range cwh.commandReceivers.Iter() {
-			receiver <- *cmd
+		for _, receiver := range cwh.commandReceivers.ToSlice() {
+			select {
+			case receiver <- *cmd:
+			case <-ctx.Done():
+				logger.L().Info("OperatorCommand not delivered, the watcher is stopping", helpers.String("command", cmd.Name))
+				return
+			}
 		}
 	}
 }
