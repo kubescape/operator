@@ -4,8 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"io"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -20,14 +18,21 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go/modules/k3s"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/yaml"
 )
+
+// From kubescape/helm-charts at 1784c517, charts/kubescape-operator/crds/operator-command.crd.yaml.
+//
+//go:embed testdata/operator-command.crd.yaml
+var operatorCommandCRD []byte
 
 //go:embed testdata/create-registry-command.json
 var createRegistryCommand []byte
@@ -40,6 +45,8 @@ func TestRegistryCommandWatch(t *testing.T) {
 	logger.InitDefaultLogger()
 	terminateFunc, k8sAPI := initK8sClient(t, ctx)
 	defer terminateFunc()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	setupEnvAndWatchers(t, ctx, k8sAPI)
 
 	// send create registry operator command
@@ -90,15 +97,9 @@ func TestRegistryCommandWatch(t *testing.T) {
 
 func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface.KubernetesApi) {
 	// install operator command crd
-	url := "https://raw.githubusercontent.com/kubescape/helm-charts/refs/heads/main/charts/kubescape-operator/crds/operator-command.crd.yaml"
-	resp, err := http.Get(url)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	content, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
 	var crd unstructured.Unstructured
-	require.NoError(t, yaml.Unmarshal(content, &crd))
-	_, err = k8sAPI.DynamicClient.Resource(schema.GroupVersionResource{
+	require.NoError(t, yaml.Unmarshal(operatorCommandCRD, &crd))
+	_, err := k8sAPI.DynamicClient.Resource(schema.GroupVersionResource{
 		Group:    "apiextensions.k8s.io",
 		Version:  "v1",
 		Resource: "customresourcedefinitions",
@@ -113,6 +114,17 @@ func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface
 	}
 	_, err = k8sAPI.KubernetesClient.CoreV1().Namespaces().Create(ctx, namespace, metav1.CreateOptions{})
 	require.NoError(t, err)
+
+	// CRD creation can return before the API server serves this resource.
+	commands := k8sAPI.DynamicClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace(namespace.Name)
+	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, time.Minute, true, func(ctx context.Context) (bool, error) {
+		_, err := commands.List(ctx, metav1.ListOptions{Limit: 1})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	require.NoError(t, err, "waiting for the OperatorCommand endpoint")
 
 	// add registry cronjob template
 	var cjTemplate corev1.ConfigMap
