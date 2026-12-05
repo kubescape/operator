@@ -8,6 +8,7 @@ import (
 	"time"
 
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/operator/config"
@@ -20,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -203,4 +205,76 @@ func TestCommandWatchRetryResumesWhereItLeftOff(t *testing.T) {
 	assert.Equal(t, "12", watches.failedCall(t))
 	_, version = watches.next(t)
 	assert.Equal(t, "", version)
+}
+
+func newFakeCommandWatchHandler(t *testing.T) (*CommandWatchHandler, *dynamicfake.FakeDynamicClient) {
+	t.Helper()
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{v1alpha1.SchemaGroupVersionResource: "OperatorCommandList"})
+	k8sAPI := utils.NewK8sInterfaceFake(k8sfake.NewSimpleClientset())
+	k8sAPI.DynamicClient = dynClient
+	return NewCommandWatchHandler(k8sAPI, operatorConfig), dynClient
+}
+
+func TestCommandWatchStopsWhenContextIsCanceled(t *testing.T) {
+	cwh, dynClient := newFakeCommandWatchHandler(t)
+	watches := newScriptedWatches()
+	dynClient.PrependWatchReactor("operatorcommands", watches.react)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cwh.CommandWatch(ctx)
+	}()
+
+	fw, _ := watches.next(t)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CommandWatch did not return after its context was canceled")
+	}
+	assert.True(t, fw.IsStopped(), "the open watch must be stopped")
+	assert.True(t, cwh.eventQueue.Closed(), "the event queue must be closed")
+	select {
+	case <-watches.versions:
+		t.Fatal("a new watch was opened after cancellation")
+	default:
+	}
+}
+
+func TestCommandWatchRetryStopsDuringBackOff(t *testing.T) {
+	cwh, dynClient := newFakeCommandWatchHandler(t)
+	// Every watch request fails, and the next attempt is an hour away.
+	cwh.newBackOff = func() backoff.BackOff { return backoff.NewConstantBackOff(time.Hour) }
+	calls := make(chan struct{}, 8)
+	dynClient.PrependWatchReactor("operatorcommands", func(k8stesting.Action) (bool, watch.Interface, error) {
+		calls <- struct{}{}
+		return true, nil, apierrors.NewServiceUnavailable("unavailable")
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cwh.watchRetry(ctx)
+	}()
+
+	select {
+	case <-calls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no watch was attempted")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watchRetry kept waiting for its backoff after its context was canceled")
+	}
+	assert.Empty(t, calls, "no watch may be attempted after cancellation")
 }
