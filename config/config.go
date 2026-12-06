@@ -12,6 +12,7 @@ import (
 
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/kubescape/backend/pkg/utils"
+	"github.com/kubescape/go-logger"
 	exporters "github.com/kubescape/operator/admission/exporter"
 	"github.com/kubescape/operator/admission/rulesupdate"
 	"github.com/spf13/viper"
@@ -134,11 +135,19 @@ func LoadCapabilitiesConfig(path string) (CapabilitiesConfig, error) {
 	// The chart default is one hour. Require Go duration units so a JSON
 	// number cannot be decoded as a nanosecond polling interval.
 	const intervalKey = "serviceScanConfig.interval"
-	interval, err := time.ParseDuration(v.GetString(intervalKey))
-	if err != nil || interval <= 0 {
-		interval = time.Hour
+	// A nested override would hide a malformed serviceScanConfig block from
+	// Unmarshal. Leave the original value in place so its decode error survives.
+	block := v.Get("serviceScanConfig")
+	if _, valid := block.(map[string]any); valid || block == nil {
+		interval, err := time.ParseDuration(v.GetString(intervalKey))
+		if err != nil || interval <= 0 {
+			if v.IsSet(intervalKey) {
+				logger.L().Warning("invalid service discovery interval; using one hour")
+			}
+			interval = time.Hour
+		}
+		v.Set(intervalKey, interval)
 	}
-	v.Set(intervalKey, interval)
 
 	var c CapabilitiesConfig
 	err = v.Unmarshal(&c)

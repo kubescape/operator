@@ -121,6 +121,14 @@ func TestLoadCapabilities(t *testing.T) {
 }
 
 func TestLoadServiceScanInterval(t *testing.T) {
+	t.Run("malformed parent", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{"serviceScanConfig":"enabled"}`), 0600))
+		_, err := LoadCapabilitiesConfig(dir)
+		require.ErrorContains(t, err, "erviceScanConfig")
+	})
 	for _, tt := range []struct {
 		name     string
 		interval string
@@ -136,6 +144,8 @@ func TestLoadServiceScanInterval(t *testing.T) {
 		{"zero", "0", time.Hour},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
 			dir := t.TempDir()
 			body := `{"serviceScanConfig":{"enabled":true,"interval":` + tt.interval + `}}`
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(body), 0600))
