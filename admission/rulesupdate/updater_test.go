@@ -344,7 +344,14 @@ func TestRulesUpdater_StopRacesFirstStart(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		dynClient := newFakeDynamicClient()
 		var stopped atomic.Bool
+		var listAfterStop atomic.Bool
 		var createAfterStop atomic.Bool
+		dynClient.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if stopped.Load() {
+				listAfterStop.Store(true)
+			}
+			return false, nil, nil
+		})
 		dynClient.PrependReactor("create", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
 			if stopped.Load() {
 				createAfterStop.Store(true)
@@ -370,7 +377,10 @@ func TestRulesUpdater_StopRacesFirstStart(t *testing.T) {
 			stopped.Store(true)
 		}()
 		wg.Wait()
+		// Ensure any worker started concurrently has exited before asserting.
+		updater.wg.Wait()
 
+		assert.False(t, listAfterStop.Load(), "worker must not run List after Stop() returned (iteration %d)", i)
 		assert.False(t, createAfterStop.Load(), "worker must not run Create after Stop() returned (iteration %d)", i)
 	}
 }
