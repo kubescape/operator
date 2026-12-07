@@ -69,7 +69,9 @@ func NewRulesUpdator(ctx context.Context, k8sClient *k8sinterface.KubernetesApi,
 // Stop cancels the updater context and waits for the background loop (including
 // any in-flight SendUpdateRulesCommand call) to exit.
 func (ru *RulesUpdater) Stop() {
+	ru.mu.Lock()
 	ru.cancel()
+	ru.mu.Unlock()
 	ru.wg.Wait()
 }
 
@@ -121,10 +123,12 @@ func (ru *RulesUpdater) SendUpdateRulesCommand() error {
 	if timeout <= 0 {
 		timeout = defaultCommandTimeout
 	}
+	cleanupCtx, cleanupCancel := context.WithTimeout(ru.ctx, timeout)
+	ru.cleanupCompletedCommands(cleanupCtx)
+	cleanupCancel()
+
 	ctx, cancel := context.WithTimeout(ru.ctx, timeout)
 	defer cancel()
-
-	ru.cleanupCompletedCommands(ctx)
 
 	logger.L().Debug("sending update rules command")
 	cmd := &v1alpha1.OperatorCommand{
