@@ -1,9 +1,14 @@
 package rulesupdate
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,7 +20,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -275,4 +282,95 @@ func TestRulesUpdater_StartIsIdempotentAndStopWaits(t *testing.T) {
 
 	// Only 1 create should have been triggered across both Start() calls.
 	assert.Empty(t, createStarted)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestSendUpdateRulesCommand_SlowCleanupDoesNotExpireCreateContext(t *testing.T) {
+	var listTimedOut atomic.Bool
+	var createCalled atomic.Bool
+
+	dynClient, err := dynamic.NewForConfig(&rest.Config{
+		Host: "http://localhost",
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.Method {
+			case http.MethodGet:
+				// Hold the List request until its context expires.
+				<-r.Context().Done()
+				listTimedOut.Store(true)
+				return nil, r.Context().Err()
+			case http.MethodPost:
+				createCalled.Store(true)
+				if err := r.Context().Err(); err != nil {
+					return nil, err
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusCreated,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusMethodNotAllowed,
+					Body:       io.NopCloser(strings.NewReader("unexpected method")),
+				}, nil
+			}
+		}),
+	})
+	require.NoError(t, err)
+
+	k8sClient := &k8sinterface.KubernetesApi{DynamicClient: dynClient}
+	updater := NewRulesUpdator(context.Background(), k8sClient, RulesUpdaterConfig{
+		Interval:  time.Minute,
+		Namespace: "kubescape",
+	})
+	updater.commandTimeout = 30 * time.Millisecond
+	defer updater.Stop()
+
+	require.NoError(t, updater.SendUpdateRulesCommand())
+	assert.True(t, listTimedOut.Load(), "cleanup List should have hit its own timeout")
+	assert.True(t, createCalled.Load(), "Create should still run with a fresh timeout after cleanup times out")
+}
+
+func TestRulesUpdater_StopRacesFirstStart(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		dynClient := newFakeDynamicClient()
+		var stopped atomic.Bool
+		var createAfterStop atomic.Bool
+		dynClient.PrependReactor("create", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if stopped.Load() {
+				createAfterStop.Store(true)
+			}
+			return false, nil, nil
+		})
+
+		k8sClient := &k8sinterface.KubernetesApi{DynamicClient: dynClient}
+		updater := NewRulesUpdator(context.Background(), k8sClient, RulesUpdaterConfig{
+			Interval:  time.Minute,
+			Namespace: "kubescape",
+		})
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			updater.Start()
+		}()
+		go func() {
+			defer wg.Done()
+			updater.Stop()
+			stopped.Store(true)
+		}()
+		wg.Wait()
+
+		assert.False(t, createAfterStop.Load(), "worker must not run Create after Stop() returned (iteration %d)", i)
+	}
 }
