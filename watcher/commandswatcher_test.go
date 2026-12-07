@@ -4,7 +4,10 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go/modules/k3s"
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	kubernetesfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/yaml"
 )
@@ -46,6 +52,8 @@ func TestRegistryCommandWatch(t *testing.T) {
 	terminateFunc, k8sAPI := initK8sClient(t, ctx)
 	defer terminateFunc()
 	ctx, cancel := context.WithCancel(ctx)
+	// Cancel the registry handler before stopping k3s. CommandWatch can
+	// continue after cancellation; its lifecycle is tracked separately.
 	defer cancel()
 	setupEnvAndWatchers(t, ctx, k8sAPI)
 
@@ -95,7 +103,65 @@ func TestRegistryCommandWatch(t *testing.T) {
 
 }
 
-func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface.KubernetesApi) {
+func TestRegistryCommandWaitsForEndpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	gvr := v1alpha1.SchemaGroupVersionResource
+	commandPath := "/apis/" + gvr.Group + "/" + gvr.Version + "/namespaces/kubescape/" + gvr.Resource
+	crdPath := "/apis/apiextensions.k8s.io/v1/customresourcedefinitions"
+	var probes atomic.Int32
+	crdJSON, err := yaml.YAMLToJSON(operatorCommandCRD)
+	require.NoError(t, err)
+	replyNotFound := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","message":"OperatorCommand endpoint is not ready","reason":"NotFound","code":404}`))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == crdPath:
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write(crdJSON)
+		case r.Method == http.MethodGet && r.URL.Path == commandPath:
+			if !assert.Equal(t, "1", r.URL.Query().Get("limit")) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if probes.Add(1) == 1 {
+				replyNotFound(w)
+				return
+			}
+			_, _ = w.Write([]byte(`{"apiVersion":"` + gvr.GroupVersion().String() + `","kind":"OperatorCommandList","items":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == commandPath:
+			if probes.Load() < 2 {
+				replyNotFound(w)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write(createRegistryCommand)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	k8sAPI := &k8sinterface.KubernetesApi{
+		DynamicClient:    dynamic.NewForConfigOrDie(&rest.Config{Host: server.URL}),
+		KubernetesClient: kubernetesfake.NewSimpleClientset(),
+	}
+	prepareRegistryCommandWatch(t, ctx, k8sAPI)
+
+	var cmd unstructured.Unstructured
+	require.NoError(t, json.Unmarshal(createRegistryCommand, &cmd))
+	_, err = k8sAPI.DynamicClient.Resource(gvr).Namespace("kubescape").Create(ctx, &cmd, metav1.CreateOptions{})
+	require.NoError(t, err, "creating the registry command after setup")
+	require.Equal(t, int32(2), probes.Load(), "expected one 404 and one successful readiness probe")
+}
+
+func prepareRegistryCommandWatch(t *testing.T, ctx context.Context, k8sAPI *k8sinterface.KubernetesApi) {
+	t.Helper()
 	// install operator command crd
 	var crd unstructured.Unstructured
 	require.NoError(t, yaml.Unmarshal(operatorCommandCRD, &crd))
@@ -131,6 +197,12 @@ func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface
 	require.NoError(t, yaml.Unmarshal(registryTemplateConfiMap, &cjTemplate))
 	_, err = k8sAPI.KubernetesClient.CoreV1().ConfigMaps("kubescape").Create(ctx, &cjTemplate, metav1.CreateOptions{})
 	require.NoError(t, err)
+
+}
+
+func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface.KubernetesApi) {
+	t.Helper()
+	prepareRegistryCommandWatch(t, ctx, k8sAPI)
 
 	// start watcher
 	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
