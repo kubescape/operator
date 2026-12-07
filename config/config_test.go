@@ -120,6 +120,43 @@ func TestLoadCapabilities(t *testing.T) {
 	}
 }
 
+func TestLoadServiceScanInterval(t *testing.T) {
+	t.Run("malformed parent", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{"serviceScanConfig":"enabled"}`), 0600))
+		_, err := LoadCapabilitiesConfig(dir)
+		require.ErrorContains(t, err, "erviceScanConfig")
+	})
+	for _, tt := range []struct {
+		name     string
+		interval string
+		want     time.Duration
+	}{
+		{"unitless number", "3600", time.Hour},
+		{"short unitless number", "15", time.Hour},
+		{"invalid duration", `"hourly"`, time.Hour},
+		{"unitless string", `"30"`, time.Hour},
+		{"one hour", `"1h"`, time.Hour},
+		{"explicit minutes", `"5m"`, 5 * time.Minute},
+		{"negative", `"-1s"`, time.Hour},
+		{"zero", "0", time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			dir := t.TempDir()
+			body := `{"serviceScanConfig":{"enabled":true,"interval":` + tt.interval + `}}`
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(body), 0600))
+			cfg, err := LoadCapabilitiesConfig(dir)
+			require.NoError(t, err)
+			assert.True(t, cfg.ServiceScanConfig.Enabled)
+			assert.Equal(t, tt.want, cfg.ServiceScanConfig.Interval)
+		})
+	}
+}
+
 // TestLoadConfig loads ../configuration/config.json and compares the result.
 func TestLoadConfig(t *testing.T) {
 	type args struct {
