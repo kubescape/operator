@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -409,5 +410,48 @@ func TestSelfHealingWatchStopOnCancel(t *testing.T) {
 			t.Fatal("RunUntilWatchCloses blocked on full out channel after context cancellation")
 		}
 		assert.True(t, tw.stopped.Load(), "expected currWatch.Stop() to be called")
+	})
+}
+
+func TestSelfHealingWatchBacksOffImmediateStreamErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		status := &metav1.Status{Status: metav1.StatusFailure, Code: http.StatusServiceUnavailable, Reason: metav1.StatusReasonServiceUnavailable}
+		var starts []time.Time
+		w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+		w.makeWatchFunc = func(context.Context, dynamic.Interface, schema.GroupVersionResource, string, metav1.ListOptions) (watch.Interface, error) {
+			starts = append(starts, time.Now())
+			stream := watch.NewFakeWithChanSize(2, false)
+			switch len(starts) {
+			case 6:
+				stream.Add(&unstructured.Unstructured{})
+				stream.Stop()
+			case 8:
+				// Cancel during the next wait, well before the minimum retry delay.
+				time.AfterFunc(time.Millisecond, cancel)
+				stream.Error(status)
+			default:
+				stream.Error(status)
+			}
+			return stream, nil
+		}
+		err := w.Run(ctx, nil, make(chan watch.Event, 1))
+		assert.ErrorIs(t, err, context.Canceled)
+		if !assert.Len(t, starts, 8) {
+			return
+		}
+		// The default policy starts at 500ms with 50% jitter and a 1.5 multiplier.
+		interval := 500 * time.Millisecond
+		for i := 1; i <= 5; i++ {
+			delay := starts[i].Sub(starts[i-1])
+			assert.GreaterOrEqual(t, delay, interval/2)
+			assert.LessOrEqual(t, delay, interval+interval/2)
+			interval += interval / 2
+		}
+		assert.Equal(t, starts[5], starts[6], "healthy close reconnects immediately")
+		assert.GreaterOrEqual(t, starts[7].Sub(starts[6]), 250*time.Millisecond)
+		assert.LessOrEqual(t, starts[7].Sub(starts[6]), 750*time.Millisecond)
+		assert.Equal(t, time.Millisecond, time.Since(starts[7]))
 	})
 }
