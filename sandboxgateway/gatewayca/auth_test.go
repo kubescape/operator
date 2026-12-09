@@ -174,7 +174,7 @@ func newRotatingHandler(client *fake.Clientset, st State, ready NodeReadiness, n
 	store := NewStore(now)
 	store.Set(st)
 	// Every test request comes from one address; the per-source limit has its own test.
-	return NewHandler(NewAuthenticator(client, gateway), NewIssuer(24*time.Hour, now), store, ready, time.Minute).
+	return NewHandler(NewAuthenticator(client, gateway), NewIssuer(24*time.Hour, testServiceNames, now), store, ready, time.Minute).
 		LimitSources(SourceLimit{PerSecond: 1000, Burst: 1000})
 }
 

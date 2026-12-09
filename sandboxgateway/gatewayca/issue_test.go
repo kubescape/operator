@@ -6,10 +6,14 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,7 +70,7 @@ func verifyLeaf(leaf, inter, root *x509.Certificate, at time.Time) error {
 // A root-only client verifies a node leaf; another root does not, nor does an expired intermediate.
 func TestPerNodeIntermediate(t *testing.T) {
 	root := newTestRoot(t, 365*24*time.Hour)
-	issuer := NewIssuer(24*time.Hour, nil)
+	issuer := NewIssuer(24*time.Hour, testServiceNames, nil)
 	csr, key := newCSR(t, nil)
 	inter, err := issuer.Issue(csr, "node-a", root)
 	require.NoError(t, err)
@@ -95,7 +99,7 @@ func TestIntermediateCannotSignCA(t *testing.T) {
 	require.NoError(t, err)
 	root := Root{Cert: rootCert, Key: rootKey}
 	csr, key := newCSR(t, nil)
-	inter, err := NewIssuer(24*time.Hour, nil).Issue(csr, "node-a", root)
+	inter, err := NewIssuer(24*time.Hour, testServiceNames, nil).Issue(csr, "node-a", root)
 	require.NoError(t, err)
 
 	subKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -122,7 +126,7 @@ func TestIntermediateCannotSignCA(t *testing.T) {
 func TestIssueProfile(t *testing.T) {
 	now := time.Now()
 	root := newTestRoot(t, 365*24*time.Hour)
-	issuer := NewIssuer(24*time.Hour, func() time.Time { return now })
+	issuer := NewIssuer(24*time.Hour, testServiceNames, func() time.Time { return now })
 	// The CSR asks for a name, a CA path length and a subject; none of it is used.
 	csr, key := newCSR(t, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "node-b"}, DNSNames: []string{"evil.example"}})
 	inter, err := issuer.Issue(csr, "node-a", root)
@@ -142,14 +146,14 @@ func TestIssueProfile(t *testing.T) {
 func TestIssueCappedAtRootExpiry(t *testing.T) {
 	root := newTestRoot(t, 2*time.Hour)
 	csr, _ := newCSR(t, nil)
-	inter, err := NewIssuer(24*time.Hour, nil).Issue(csr, "node-a", root)
+	inter, err := NewIssuer(24*time.Hour, testServiceNames, nil).Issue(csr, "node-a", root)
 	require.NoError(t, err)
 	assert.Equal(t, root.Cert.NotAfter, inter.NotAfter)
 }
 
 func TestIssueRefusesBadRequests(t *testing.T) {
 	root := newTestRoot(t, 365*24*time.Hour)
-	issuer := NewIssuer(24*time.Hour, nil)
+	issuer := NewIssuer(24*time.Hour, testServiceNames, nil)
 	good, _ := newCSR(t, nil)
 
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -186,23 +190,140 @@ func TestIssueRefusesBadRequests(t *testing.T) {
 	}
 }
 
-// A compromised node cannot mint in-cluster names, such as the issuer's own service.
-func TestIntermediateCannotMintClusterNames(t *testing.T) {
+// testServiceNames are the issuer's own service names, as Run derives them.
+var testServiceNames = []string{"operator.kubescape.svc", "operator.kubescape.svc.cluster.local"}
+
+// verifyAs verifies leaf for name against root alone, through inter.
+func verifyAs(leaf, inter, root *x509.Certificate, name string) error {
+	roots, inters := x509.NewCertPool(), x509.NewCertPool()
+	roots.AddCert(root)
+	inters.AddCert(inter)
+	_, err := leaf.Verify(x509.VerifyOptions{DNSName: name, Roots: roots, Intermediates: inters})
+	return err
+}
+
+// assertNameExcluded fails unless err is the name-constraint refusal.
+func assertNameExcluded(t *testing.T, err error, msg string) {
+	t.Helper()
+	var invalid x509.CertificateInvalidError
+	if assert.ErrorAs(t, err, &invalid, msg) {
+		assert.Equal(t, x509.CANotAuthorizedForThisName, invalid.Reason, msg)
+	}
+}
+
+// A node intermediate signs every in-cluster name except the issuer's own service names.
+func TestIntermediateExcludesOnlyIssuerNames(t *testing.T) {
 	root := newTestRoot(t, 365*24*time.Hour)
 	csr, key := newCSR(t, nil)
-	inter, err := NewIssuer(24*time.Hour, nil).Issue(csr, "node-a", root)
+	inter, err := NewIssuer(24*time.Hour, testServiceNames, nil).Issue(csr, "node-a", root)
 	require.NoError(t, err)
-	assert.False(t, inter.PermittedDNSDomainsCritical)
-	for _, name := range []string{"operator.kubescape.svc", "operator.kubescape.svc.cluster.local", "kubernetes.default.svc"} {
-		leaf := mintLeaf(t, inter, key, name, time.Hour)
-		assert.Error(t, verifyLeaf(leaf, inter, root.Cert, time.Now()), name)
+	assert.Equal(t, testServiceNames, inter.ExcludedDNSDomains)
+	assert.Empty(t, inter.PermittedDNSDomains)
+
+	for _, name := range []string{"api.default.svc", "api.default.svc.cluster.local", "kubernetes.default.svc", "other.kubescape.svc", "kubescape.svc", "svc.cluster.local", "bedrock-runtime.us-east-1.amazonaws.com"} {
+		assert.NoError(t, verifyAs(mintLeaf(t, inter, key, name, time.Hour), inter, root.Cert, name), name)
 	}
-	require.NoError(t, verifyLeaf(mintLeaf(t, inter, key, "bedrock-runtime.us-east-1.amazonaws.com", time.Hour), inter, root.Cert, time.Now()))
+
+	for minted, dialed := range map[string]string{
+		"operator.kubescape.svc":                 "operator.kubescape.svc",
+		"operator.kubescape.svc.cluster.local":   "operator.kubescape.svc.cluster.local",
+		"x.operator.kubescape.svc":               "x.operator.kubescape.svc",
+		"x.operator.kubescape.svc.cluster.local": "x.operator.kubescape.svc.cluster.local",
+		"Operator.Kubescape.SVC":                 "operator.kubescape.svc",
+		"OPERATOR.kubescape.svc.CLUSTER.local":   "operator.kubescape.svc.cluster.local",
+		"*.kubescape.svc":                        "operator.kubescape.svc",
+		"*.kubescape.svc.cluster.local":          "operator.kubescape.svc.cluster.local",
+	} {
+		assertNameExcluded(t, verifyAs(mintLeaf(t, inter, key, minted, time.Hour), inter, root.Cert, dialed), minted)
+	}
+}
+
+// Without the exclusion the same leaves verify, so the refusals above come from it.
+func TestIssuerNamesVerifyWithoutExclusion(t *testing.T) {
+	root := newTestRoot(t, 365*24*time.Hour)
+	csr, key := newCSR(t, nil)
+	inter, err := NewIssuer(24*time.Hour, nil, nil).Issue(csr, "node-a", root)
+	require.NoError(t, err)
+	assert.Empty(t, inter.ExcludedDNSDomains)
+	for minted, dialed := range map[string]string{"operator.kubescape.svc": "operator.kubescape.svc", "Operator.Kubescape.SVC": "operator.kubescape.svc", "*.kubescape.svc": "operator.kubescape.svc"} {
+		assert.NoError(t, verifyAs(mintLeaf(t, inter, key, minted, time.Hour), inter, root.Cert, dialed), minted)
+	}
+}
+
+// The issuer's names are copied, so a caller changing its slice cannot widen what intermediates sign.
+func TestIssuerCopiesReservedNames(t *testing.T) {
+	names := slices.Clone(testServiceNames)
+	issuer := NewIssuer(24*time.Hour, names, nil)
+	names[0] = "changed.example"
+	csr, _ := newCSR(t, nil)
+	inter, err := issuer.Issue(csr, "node-a", newTestRoot(t, 365*24*time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, testServiceNames, inter.ExcludedDNSDomains)
+}
+
+// An intermediate issued before the exclusion was narrowed keeps working for public names until it expires.
+func TestLegacyWideExclusionIntermediate(t *testing.T) {
+	root := newTestRoot(t, 365*24*time.Hour)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42), Subject: pkix.Name{CommonName: "node-a"}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true, MaxPathLenZero: true,
+		ExcludedDNSDomains: []string{"svc", "cluster.local"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, root.Cert, key.Public(), root.Key)
+	require.NoError(t, err)
+	legacy, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+
+	require.NoError(t, verifyAs(mintLeaf(t, legacy, key, "api.anthropic.com", time.Hour), legacy, root.Cert, "api.anthropic.com"))
+	for _, name := range []string{"api.default.svc", "api.default.svc.cluster.local", "operator.kubescape.svc"} {
+		assertNameExcluded(t, verifyAs(mintLeaf(t, legacy, key, name, time.Hour), legacy, root.Cert, name), name)
+	}
+}
+
+// A node controller, trusting only the root, refuses a server that presents a stolen intermediate's leaf for the issuer.
+func TestNodeControllerRefusesImpersonatedIssuer(t *testing.T) {
+	root := newTestRoot(t, 365*24*time.Hour)
+	csr, key := newCSR(t, nil)
+	inter, err := NewIssuer(24*time.Hour, testServiceNames, nil).Issue(csr, "node-a", root)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	pool.AddCert(root.Cert)
+
+	dial := func(name string) error {
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
+			NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, inter, leafKey.Public(), key)
+		require.NoError(t, err)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
+		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER, inter.Raw}, PrivateKey: leafKey}}}
+		srv.StartTLS()
+		defer srv.Close()
+		c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: name, MinVersion: tls.VersionTLS12}}}
+		resp, err := c.Get(srv.URL)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+
+	require.NoError(t, dial("api.default.svc"), "an in-cluster name that is not the issuer's must be accepted")
+	for _, name := range testServiceNames {
+		err := dial(name)
+		require.Error(t, err, name)
+		assertNameExcluded(t, err, name)
+	}
 }
 
 func TestIntermediateCommonNameFitsLongNodeNames(t *testing.T) {
 	root := newTestRoot(t, 365*24*time.Hour)
-	issuer := NewIssuer(24*time.Hour, nil)
+	issuer := NewIssuer(24*time.Hour, testServiceNames, nil)
 	node63 := "ip-10-100-200-250.eu-central-1.compute.internal-abcdefghijklmno"
 	require.Len(t, node63, 63)
 	csr, _ := newCSR(t, nil)
@@ -219,10 +340,10 @@ func TestIntermediateCommonNameFitsLongNodeNames(t *testing.T) {
 func TestIssueRefusesExpiredRoot(t *testing.T) {
 	root := newTestRoot(t, time.Hour)
 	csr, _ := newCSR(t, nil)
-	_, err := NewIssuer(24*time.Hour, func() time.Time { return root.Cert.NotAfter }).Issue(csr, "node-a", root)
+	_, err := NewIssuer(24*time.Hour, testServiceNames, func() time.Time { return root.Cert.NotAfter }).Issue(csr, "node-a", root)
 	assert.ErrorIs(t, err, ErrRootExpired)
 	assert.NotErrorIs(t, err, ErrBadRequest)
-	inter, err := NewIssuer(24*time.Hour, func() time.Time { return root.Cert.NotAfter.Add(-time.Minute) }).Issue(csr, "node-a", root)
+	inter, err := NewIssuer(24*time.Hour, testServiceNames, func() time.Time { return root.Cert.NotAfter.Add(-time.Minute) }).Issue(csr, "node-a", root)
 	require.NoError(t, err)
 	assert.True(t, inter.NotAfter.After(inter.NotBefore))
 }
@@ -238,7 +359,7 @@ func TestIssuerCapsIntermediateLifetime(t *testing.T) {
 	now := time.Now()
 	root := newTestRoot(t, 365*24*time.Hour)
 	csr, _ := newCSR(t, nil)
-	inter, err := NewIssuer(90*24*time.Hour, func() time.Time { return now }).Issue(csr, "node-a", root)
+	inter, err := NewIssuer(90*24*time.Hour, testServiceNames, func() time.Time { return now }).Issue(csr, "node-a", root)
 	require.NoError(t, err)
 	assert.WithinDuration(t, now.Add(maxIntermediateTTL), inter.NotAfter, time.Second)
 }

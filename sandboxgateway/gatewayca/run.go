@@ -15,7 +15,7 @@ type Config struct {
 	Namespace       string
 	Gateway         GatewayIdentity
 	Addr            string
-	ServiceNames    []string
+	ServiceNames    []string // the serving certificate's names, which intermediates may not sign
 	IntermediateTTL time.Duration
 	Policy          Policy
 	MinInterval     time.Duration
@@ -61,7 +61,7 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 			}
 		}
 	}()
-	issuer := NewIssuer(cfg.IntermediateTTL, nil)
+	issuer := NewIssuer(cfg.IntermediateTTL, cfg.ServiceNames, nil)
 	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval).LimitSources(cfg.SourceLimit)
 	h.nextGrace = cfg.NextRootGrace
 	return Serve(ctx, cfg.Addr, h, cfg.ServiceNames)
