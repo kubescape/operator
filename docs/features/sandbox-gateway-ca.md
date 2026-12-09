@@ -153,7 +153,10 @@ issuer's serving certificate is for those names and is signed by the root.
 The node controller already accepts only a serving certificate signed directly
 by the root (a verified chain of length 2), so a leaf from a node intermediate
 is refused there first; the name exclusion is a second defense, for any client
-that trusts the root without that check. Both lists come from the same
+that trusts the root without that check. Renaming `serviceName` should be
+paired with an emergency root rotation (`sandbox.kubescape.io/rotate-root=emergency`),
+which cuts off intermediates issued under the old name; the first defense does
+not depend on names. Both lists come from the same
 configuration, and the operator refuses to start with a blank or invalid
 `serviceName`. An intermediate issued by an older operator
 excludes all of `svc` and `cluster.local` until it is renewed. The node
