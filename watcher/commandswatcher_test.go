@@ -36,11 +36,17 @@ var createRegistryCommand []byte
 var registryTemplateConfiMap []byte
 
 func TestRegistryCommandWatch(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	logger.InitDefaultLogger()
 	terminateFunc, k8sAPI := initK8sClient(t, ctx)
 	defer terminateFunc()
-	setupEnvAndWatchers(t, ctx, k8sAPI)
+
+	done := setupEnvAndWatchers(t, ctx, k8sAPI)
+	defer func() {
+		cancel()
+		<-done
+	}()
 
 	// send create registry operator command
 	var cmd unstructured.Unstructured
@@ -88,7 +94,7 @@ func TestRegistryCommandWatch(t *testing.T) {
 
 }
 
-func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface.KubernetesApi) {
+func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface.KubernetesApi) <-chan struct{} {
 	// install operator command crd
 	url := "https://raw.githubusercontent.com/kubescape/helm-charts/refs/heads/main/charts/kubescape-operator/crds/operator-command.crd.yaml"
 	resp, err := http.Get(url)
@@ -104,6 +110,37 @@ func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface
 		Resource: "customresourcedefinitions",
 	}).Create(ctx, &crd, metav1.CreateOptions{})
 	require.NoError(t, err)
+
+	// wait for CRD to be established
+	require.Eventually(t, func() bool {
+		crdClient := k8sAPI.DynamicClient.Resource(schema.GroupVersionResource{
+			Group:    "apiextensions.k8s.io",
+			Version:  "v1",
+			Resource: "customresourcedefinitions",
+		})
+		crdObj, err := crdClient.Get(ctx, "operatorcommands.kubescape.io", metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+		status, ok := crdObj.Object["status"].(map[string]interface{})
+		if !ok {
+			return false
+		}
+		conditions, ok := status["conditions"].([]interface{})
+		if !ok {
+			return false
+		}
+		for _, c := range conditions {
+			cond, ok := c.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if cond["type"] == "Established" && cond["status"] == "True" {
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 1*time.Second, "CRD not established")
 
 	// add kubescape namespace
 	namespace := &corev1.Namespace{
@@ -125,8 +162,15 @@ func setupEnvAndWatchers(t *testing.T, ctx context.Context, k8sAPI *k8sinterface
 	require.NoError(t, err)
 	commandWatchHandler := NewCommandWatchHandler(k8sAPI, operatorConfig)
 	registryCommandsHandler := NewRegistryCommandsHandler(ctx, k8sAPI, commandWatchHandler, operatorConfig)
-	go registryCommandsHandler.Start()
+
+	done := make(chan struct{})
+	go func() {
+		registryCommandsHandler.Start()
+		close(done)
+	}()
 	go commandWatchHandler.CommandWatch(ctx)
+
+	return done
 }
 
 func initK8sClient(t *testing.T, ctx context.Context) (func(), *k8sinterface.KubernetesApi) {
@@ -141,7 +185,7 @@ func initK8sClient(t *testing.T, ctx context.Context) (func(), *k8sinterface.Kub
 	k8sAPI := &k8sinterface.KubernetesApi{
 		KubernetesClient: k8sClient,
 		DynamicClient:    dynamicClient,
-		Context:          context.Background(),
+		Context:          ctx,
 	}
 	return func() {
 		_ = k3sC.Terminate(ctx)

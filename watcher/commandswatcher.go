@@ -54,17 +54,27 @@ func (cwh *CommandWatchHandler) CommandWatch(ctx context.Context) {
 	go cwh.watchRetry(ctx)
 
 	// process events
-	for event := range cwh.eventQueue.ResultChan {
-		switch event.Type {
-		case watch.Added:
-			cwh.AddHandler(event.Object)
+	for {
+		select {
+		case <-ctx.Done():
+			logger.L().Ctx(ctx).Info("CommandWatchHandler: context canceled, stopping")
+			cwh.eventQueue.Stop()
+			return
+		case event, ok := <-cwh.eventQueue.ResultChan:
+			if !ok {
+				return
+			}
+			switch event.Type {
+			case watch.Added:
+				cwh.AddHandler(event.Object)
+			}
 		}
 	}
 }
 
 func (cwh *CommandWatchHandler) listCommands(ctx context.Context) {
 	if err := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-		return cwh.k8sAPI.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(cwh.config.Namespace()).List(context.Background(), opts)
+		return cwh.k8sAPI.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(cwh.config.Namespace()).List(ctx, opts)
 	}).EachListItem(ctx, metav1.ListOptions{
 		LabelSelector: fmt.Sprintf("%s=%s", command.OperatorCommandAppNameLabelKey, "operator"),
 	}, func(obj runtime.Object) error {
@@ -84,26 +94,37 @@ func (cwh *CommandWatchHandler) watchRetry(ctx context.Context) {
 		LabelSelector: fmt.Sprintf("%s=%s", command.OperatorCommandAppNameLabelKey, "operator"),
 	}
 	if err := backoff.RetryNotify(func() error {
-		watcher, err := cwh.k8sAPI.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(cwh.config.Namespace()).Watch(context.Background(), watchOpts)
+		select {
+		case <-ctx.Done():
+			return backoff.Permanent(ctx.Err())
+		default:
+		}
+
+		watcher, err := cwh.k8sAPI.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(cwh.config.Namespace()).Watch(ctx, watchOpts)
 		if err != nil {
 			DropGoneVersion(&watchOpts, err)
 			return fmt.Errorf("failed to get commands watcher: %w", err)
 		}
+		defer watcher.Stop()
+
 		for {
-			event, chanActive := <-watcher.ResultChan()
-			ResumeFrom(&watchOpts, event)
-			if cwh.eventQueue.Closed() {
-				watcher.Stop()
-				return backoff.Permanent(errors.New("event queue closed"))
+			select {
+			case <-ctx.Done():
+				return backoff.Permanent(ctx.Err())
+			case event, chanActive := <-watcher.ResultChan():
+				ResumeFrom(&watchOpts, event)
+				if cwh.eventQueue.Closed() {
+					return backoff.Permanent(errors.New("event queue closed"))
+				}
+				if !chanActive {
+					// channel closed, retry
+					return errWatchClosed
+				}
+				if event.Type == watch.Error {
+					return fmt.Errorf("watch error: %s", event.Object)
+				}
+				cwh.eventQueue.Enqueue(event)
 			}
-			if !chanActive {
-				// channel closed, retry
-				return errWatchClosed
-			}
-			if event.Type == watch.Error {
-				return fmt.Errorf("watch error: %s", event.Object)
-			}
-			cwh.eventQueue.Enqueue(event)
 		}
 	}, newBackOff(), func(err error, d time.Duration) {
 		if !errors.Is(err, errWatchClosed) {
@@ -112,9 +133,14 @@ func (cwh *CommandWatchHandler) watchRetry(ctx context.Context) {
 				helpers.String("retry in", d.String()))
 		}
 	}); err != nil {
-		logger.L().Ctx(ctx).Fatal("giving up watch", helpers.Error(err),
-			helpers.String("resource", "commands"))
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			logger.L().Ctx(ctx).Fatal("giving up watch", helpers.Error(err),
+				helpers.String("resource", "commands"))
+		} else {
+			logger.L().Ctx(ctx).Info("watch stopped due to context cancellation", helpers.Error(err))
+		}
 	}
+	cwh.eventQueue.Stop()
 }
 
 func (cwh *CommandWatchHandler) AddHandler(obj runtime.Object) {
