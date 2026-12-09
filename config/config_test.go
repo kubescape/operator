@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -790,6 +791,25 @@ func TestLoadConfigSandboxGatewayOverride(t *testing.T) {
 	assert.Equal(t, 0.5, cfg.SandboxGateway.IssuerSourceRate)
 	assert.Equal(t, 2, cfg.SandboxGateway.IssuerSourceBurst)
 	assert.Equal(t, 4096, cfg.SandboxGateway.IssuerMaxSources)
+}
+
+// A blank or invalid Service name would build issuer names that do not exclude the issuer itself.
+func TestLoadConfigSandboxGatewayServiceName(t *testing.T) {
+	for value, wantErr := range map[string]bool{`"operator"`: false, `"kubescape-operator"`: false, `""`: true, `"   "`: true, `"Operator"`: true, `"op.erator"`: true, `"-operator"`: true} {
+		t.Run(value, func(t *testing.T) {
+			viper.Reset()
+			defer viper.Reset()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"sandboxGateway":{"serviceName":`+value+`}}`), 0600))
+			cfg, err := LoadConfig(dir)
+			if wantErr {
+				assert.ErrorContains(t, err, "sandboxGateway.serviceName")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, strings.Trim(value, `"`), cfg.SandboxGateway.ServiceName)
+		})
+	}
 }
 
 func TestLoadConfigSandboxTrustWebhook(t *testing.T) {

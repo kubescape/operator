@@ -74,7 +74,7 @@ func TestHandlerSkipsReadinessOutsideARotation(t *testing.T) {
 
 func TestHandlerUnavailableBeforeTheCAIsReady(t *testing.T) {
 	client := fakeCluster(map[string]authenticationv1.TokenReviewStatus{"a": ok(boundUser("gw-a", "pa"))}, gatewayPod("gw-a", "pa", "node-a"))
-	h := NewHandler(NewAuthenticator(client, gateway), NewIssuer(time.Hour, testServiceNames, nil), NewStore(nil), nil, time.Minute)
+	h := NewHandler(NewAuthenticator(client, gateway), testIssuer(time.Hour, nil), NewStore(nil), nil, time.Minute)
 	csr, _ := newCSR(t, nil)
 	assert.Equal(t, http.StatusServiceUnavailable, post(t, h, "a", map[string]string{"csr": string(csr), "node": "node-a"}).Code)
 }

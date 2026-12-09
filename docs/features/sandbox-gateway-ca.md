@@ -149,9 +149,13 @@ common name is the node name (cut at 64 characters). It may sign any name,
 in-cluster ones included, except the issuer's own service names
 `<serviceName>.<namespace>.svc` and `<serviceName>.<namespace>.svc.cluster.local`
 (and names under them; the match ignores case and covers wildcards). The
-issuer's serving certificate is for those names and is signed by the root, so
-a leaked node key cannot impersonate the issuer to other nodes. Both lists come
-from the same configuration. An intermediate issued by an older operator
+issuer's serving certificate is for those names and is signed by the root.
+The node controller already accepts only a serving certificate signed directly
+by the root (a verified chain of length 2), so a leaf from a node intermediate
+is refused there first; the name exclusion is a second defense, for any client
+that trusts the root without that check. Both lists come from the same
+configuration, and the operator refuses to start with a blank or invalid
+`serviceName`. An intermediate issued by an older operator
 excludes all of `svc` and `cluster.local` until it is renewed. The node
 controller renews at half its life. Every
 issue is logged with the node, pod, serial and root, and the previous one this

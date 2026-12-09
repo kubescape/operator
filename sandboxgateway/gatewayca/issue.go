@@ -10,7 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // ErrBadRequest marks a signing request the issuer refuses.
@@ -41,7 +44,15 @@ type Issuer struct {
 }
 
 // NewIssuer returns an issuer of ttl-long intermediates (24h if ttl <= 0, at most 7 days) that may not sign reserved; now nil means time.Now.
-func NewIssuer(ttl time.Duration, reserved []string, now func() time.Time) *Issuer {
+func NewIssuer(ttl time.Duration, reserved []string, now func() time.Time) (*Issuer, error) {
+	if len(reserved) == 0 {
+		return nil, errors.New("no issuer names to exclude from intermediates")
+	}
+	for _, name := range reserved {
+		if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+			return nil, fmt.Errorf("issuer name %q: %s", name, strings.Join(errs, "; "))
+		}
+	}
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
@@ -49,7 +60,7 @@ func NewIssuer(ttl time.Duration, reserved []string, now func() time.Time) *Issu
 	if now == nil {
 		now = time.Now
 	}
-	return &Issuer{ttl: ttl, reserved: slices.Clone(reserved), now: now}
+	return &Issuer{ttl: ttl, reserved: slices.Clone(reserved), now: now}, nil
 }
 
 // Issue signs a node intermediate with root over the CSR's key only; errors wrap ErrBadRequest for a refused CSR.
