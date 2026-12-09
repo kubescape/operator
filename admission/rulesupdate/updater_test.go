@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -451,6 +452,20 @@ func TestRulesUpdater_StopDuringStartWaitsForWorker(t *testing.T) {
 		updater.Stop()
 		stopped.Store(true)
 	}()
+
+	// Spin until Stop is confirmed blocked on ru.mu.Lock(). TryLock succeeds
+	// only when no other goroutine holds or is waiting on the mutex, so once
+	// it fails we know Stop has entered mu.Lock() and is waiting behind Start.
+	// Without this, the 200 ms window below could expire before Stop even
+	// started, letting a buggy implementation pass.
+	for {
+		if !updater.mu.TryLock() {
+			// Stop is blocked on mu — exactly the interleaving we want.
+			break
+		}
+		updater.mu.Unlock()
+		goruntime.Gosched()
+	}
 
 	select {
 	case <-stopDone:
