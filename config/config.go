@@ -16,6 +16,7 @@ import (
 	exporters "github.com/kubescape/operator/admission/exporter"
 	"github.com/kubescape/operator/admission/rulesupdate"
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type Component struct {
@@ -622,6 +623,11 @@ func LoadConfig(path string) (Config, error) {
 		if strings.TrimSpace(control) == "" {
 			return Config{}, fmt.Errorf("excludeControls contains an empty control identifier")
 		}
+	}
+
+	// The issuer's DNS names, and so what node intermediates may not sign, are built from this Service name.
+	if errs := validation.IsDNS1035Label(c.SandboxGateway.ServiceName); len(errs) > 0 {
+		return Config{}, fmt.Errorf("invalid sandboxGateway.serviceName %q: %s", c.SandboxGateway.ServiceName, strings.Join(errs, "; "))
 	}
 
 	if _, err := compileRegexes(c.IncludeNamespacesRegex); err != nil {

@@ -15,7 +15,7 @@ type Config struct {
 	Namespace       string
 	Gateway         GatewayIdentity
 	Addr            string
-	ServiceNames    []string
+	ServiceNames    []string // the serving certificate's names, which intermediates may not sign
 	IntermediateTTL time.Duration
 	Policy          Policy
 	MinInterval     time.Duration
@@ -61,10 +61,22 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 			}
 		}
 	}()
-	issuer := NewIssuer(cfg.IntermediateTTL, nil)
+	h, sc, err := newEndpoint(client, cfg, store)
+	if err != nil {
+		return err
+	}
+	return serve(ctx, cfg.Addr, h, sc)
+}
+
+// newEndpoint builds the signing handler and its serving certificate from the same service names.
+func newEndpoint(client kubernetes.Interface, cfg Config, store *Store) (*Handler, *servingCert, error) {
+	issuer, err := NewIssuer(cfg.IntermediateTTL, cfg.ServiceNames, nil)
+	if err != nil {
+		return nil, nil, err
+	}
 	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval).LimitSources(cfg.SourceLimit)
 	h.nextGrace = cfg.NextRootGrace
-	return Serve(ctx, cfg.Addr, h, cfg.ServiceNames)
+	return h, &servingCert{store: store, names: cfg.ServiceNames, ttl: 24 * time.Hour, now: h.now}, nil
 }
 
 // refresh applies the rotation schedule to the root Secret, publishes the trust ConfigMap and updates store.
