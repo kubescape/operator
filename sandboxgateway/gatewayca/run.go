@@ -3,6 +3,7 @@ package gatewayca
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -31,6 +32,10 @@ const defaultRefresh = time.Minute
 func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *Store, retry time.Duration) error {
 	if cfg.Refresh <= 0 {
 		cfg.Refresh = defaultRefresh
+	}
+	h, sc, err := newEndpoint(client, cfg, store)
+	if err != nil {
+		return err
 	}
 	for {
 		err := refresh(ctx, client, cfg, store)
@@ -61,22 +66,19 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 			}
 		}
 	}()
-	h, sc, err := newEndpoint(client, cfg, store)
-	if err != nil {
-		return err
-	}
 	return serve(ctx, cfg.Addr, h, sc)
 }
 
 // newEndpoint builds the signing handler and its serving certificate from the same service names.
 func newEndpoint(client kubernetes.Interface, cfg Config, store *Store) (*Handler, *servingCert, error) {
-	issuer, err := NewIssuer(cfg.IntermediateTTL, cfg.ServiceNames, nil)
+	names := slices.Clone(cfg.ServiceNames)
+	issuer, err := NewIssuer(cfg.IntermediateTTL, names, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval).LimitSources(cfg.SourceLimit)
 	h.nextGrace = cfg.NextRootGrace
-	return h, &servingCert{store: store, names: cfg.ServiceNames, ttl: 24 * time.Hour, now: h.now}, nil
+	return h, &servingCert{store: store, names: names, ttl: 24 * time.Hour, now: h.now}, nil
 }
 
 // refresh applies the rotation schedule to the root Secret, publishes the trust ConfigMap and updates store.
