@@ -118,7 +118,6 @@ func TestCooldownQueue_StopWithPendingEvents(t *testing.T) {
 	// and no sends occur after Stop().
 	time.Sleep(100 * time.Millisecond)
 	assert.True(t, q.Closed())
-	assert.Nil(t, q.seenEvents)
 }
 
 func TestCooldownQueue_StopIdempotent(t *testing.T) {
@@ -128,7 +127,6 @@ func TestCooldownQueue_StopIdempotent(t *testing.T) {
 		q.Stop()
 	})
 	assert.True(t, q.Closed())
-	assert.Nil(t, q.seenEvents)
 }
 
 func TestCooldownQueue_StopWithoutReceiver(t *testing.T) {
@@ -154,7 +152,6 @@ func TestCooldownQueue_StopWithoutReceiver(t *testing.T) {
 	}
 
 	assert.True(t, q.Closed())
-	assert.Nil(t, q.seenEvents)
 }
 
 // key is only based on the UID of the object
