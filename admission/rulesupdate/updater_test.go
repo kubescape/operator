@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -383,4 +384,112 @@ func TestRulesUpdater_StopRacesFirstStart(t *testing.T) {
 		assert.False(t, listAfterStop.Load(), "worker must not run List after Stop() returned (iteration %d)", i)
 		assert.False(t, createAfterStop.Load(), "worker must not run Create after Stop() returned (iteration %d)", i)
 	}
+}
+
+// pausingCtx wraps a context and parks the first Err() call after it has
+// computed its result, until release is closed. Start checks ru.ctx.Err()
+// while holding ru.mu, so this parks Start between that check and
+// ru.wg.Add(1): the window a concurrent Stop must not slip through.
+type pausingCtx struct {
+	context.Context
+	once    sync.Once
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (c *pausingCtx) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() {
+		close(c.reached)
+		<-c.release
+	})
+	return err
+}
+
+// TestRulesUpdater_StopDuringStartWaitsForWorker drives the Start/Stop
+// interleaving from #641 deterministically: Start has seen a live context but
+// not yet registered its worker when Stop is called. Stop must not return
+// before that worker can be waited for, and nothing may reach the API server
+// after Stop returns.
+func TestRulesUpdater_StopDuringStartWaitsForWorker(t *testing.T) {
+	dynClient := newFakeDynamicClient()
+	var stopped atomic.Bool
+	var callsAfterStop atomic.Int32
+	dynClient.PrependReactor("*", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if stopped.Load() {
+			callsAfterStop.Add(1)
+		}
+		return false, nil, nil
+	})
+
+	updater := NewRulesUpdator(context.Background(), &k8sinterface.KubernetesApi{DynamicClient: dynClient}, RulesUpdaterConfig{
+		Interval:  time.Minute,
+		Namespace: "kubescape",
+	})
+	ctx := &pausingCtx{Context: updater.ctx, reached: make(chan struct{}), release: make(chan struct{})}
+	updater.ctx = ctx
+
+	startDone := make(chan struct{})
+	go func() {
+		defer close(startDone)
+		updater.Start()
+	}()
+	select {
+	case <-ctx.reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start never checked the context")
+	}
+
+	// Start has seen a live context and holds ru.mu.
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		updater.Stop()
+		stopped.Store(true)
+	}()
+
+	// Wait until Stop has either returned (it did not wait for Start) or is
+	// parked acquiring ru.mu inside Stop, which the goroutine stacks show. Only
+	// then let Start go on, so the interleaving is the same on every run.
+	deadline := time.After(5 * time.Second)
+waitForStop:
+	for !stopBlockedOnMutex() {
+		select {
+		case <-stopDone:
+			t.Error("Stop returned while Start was between its context check and registering the worker")
+			break waitForStop
+		case <-deadline:
+			t.Fatal("Stop neither returned nor blocked on ru.mu within 5s")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	close(ctx.release)
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return")
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after Start released ru.mu")
+	}
+	// Any worker Start launched has exited before we count its calls.
+	updater.wg.Wait()
+
+	assert.Zero(t, callsAfterStop.Load(), "the worker reached the API server after Stop returned")
+}
+
+// stopBlockedOnMutex reports whether some goroutine is inside
+// RulesUpdater.Stop, blocked acquiring a sync.Mutex.
+func stopBlockedOnMutex() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:goruntime.Stack(buf, true)]
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "(*RulesUpdater).Stop(") && strings.Contains(g, "sync.(*Mutex).Lock") {
+			return true
+		}
+	}
+	return false
 }
