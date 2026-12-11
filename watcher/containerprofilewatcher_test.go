@@ -3,7 +3,9 @@ package watcher
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestHandleContainerProfileEvents(t *testing.T) {
@@ -284,7 +287,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 
 			wh := NewWatchHandler(operatorConfig, k8sAPI, storageClient, nil)
 
-			go wh.HandleContainerProfileEvents(eventQueue, cmdCh, errorCh)
+			go wh.HandleContainerProfileEvents(context.Background(), eventQueue, cmdCh, errorCh)
 
 			go func() {
 				for _, e := range tc.inputEvents {
@@ -577,7 +580,7 @@ func TestContainerProfileRelistSkipsOrphanedInstances(t *testing.T) {
 	}{
 		{profiles[2], pod.Name}, {profiles[4], statefulPod.Name}, {profiles[14], daemonPod.Name}, {profiles[5], jobPod.Name}, {profiles[6], expressionPod.Name}, {profiles[9], directPod.Name},
 	} {
-		got, err := wh.podForProfile(tc.profile)
+		got, err := wh.podForProfile(context.Background(), tc.profile)
 		require.NoError(t, err, tc.profile.Name)
 		require.NotNil(t, got, "%s must resolve to its pod", tc.profile.Name)
 		assert.Equal(t, tc.pod, got.Name, tc.profile.Name)
@@ -586,7 +589,7 @@ func TestContainerProfileRelistSkipsOrphanedInstances(t *testing.T) {
 	queue := &CooldownQueue{ResultChan: events}
 	commands := make(chan *apis.Command)
 	errors := make(chan error)
-	go wh.HandleContainerProfileEvents(queue, commands, errors)
+	go wh.HandleContainerProfileEvents(context.Background(), queue, commands, errors)
 	for _, profile := range profiles {
 		events <- watch.Event{Type: watch.Added, Object: profile}
 	}
@@ -633,7 +636,7 @@ func TestHandleContainerProfileEvents_WorkloadPodCarriesPullSecrets(t *testing.T
 	eventQueue := NewCooldownQueueWithParams(100*time.Millisecond, 50*time.Millisecond)
 	cmdCh := make(chan *apis.Command, 1)
 	errorCh := make(chan error, 1)
-	go wh.HandleContainerProfileEvents(eventQueue, cmdCh, errorCh)
+	go wh.HandleContainerProfileEvents(context.Background(), eventQueue, cmdCh, errorCh)
 	eventQueue.Enqueue(watch.Event{Type: watch.Added, Object: profile})
 
 	select {
@@ -652,7 +655,7 @@ func TestHandleContainerProfileEvents_WorkloadPodCarriesPullSecrets(t *testing.T
 
 // hasMatchingPod is what the handler's no-instance filter decides from podForProfile.
 func hasMatchingPod(wh *WatchHandler, obj *spdxv1beta1.ContainerProfile) bool {
-	pod, err := wh.podForProfile(obj)
+	pod, err := wh.podForProfile(context.Background(), obj)
 	return err == nil && podIsPresent(pod)
 }
 
@@ -680,13 +683,13 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 		}}}
 	}
 
-	got, err := wh.podForProfile(profileFor("batch", "Job", job.Name))
+	got, err := wh.podForProfile(context.Background(), profileFor("batch", "Job", job.Name))
 	require.NoError(t, err)
 	require.NotNil(t, got, "the Job's own pod must be found among the pods its selector overlaps")
 	assert.Equal(t, jobPod.Name, got.Name)
 	assert.Equal(t, []corev1.LocalObjectReference{{Name: "jobcred"}}, got.Spec.ImagePullSecrets)
 
-	got, err = wh.podForProfile(profileFor("apps", "Deployment", deployment.Name))
+	got, err = wh.podForProfile(context.Background(), profileFor("apps", "Deployment", deployment.Name))
 	require.NoError(t, err)
 	require.NotNil(t, got, "the Deployment's pod must be found through its ReplicaSet")
 	assert.Equal(t, webPod.Name, got.Name)
@@ -694,7 +697,7 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 
 	// with the Job's own pod gone, the pods its selector overlaps are no substitute
 	require.NoError(t, k8sClient.CoreV1().Pods(namespace).Delete(context.Background(), jobPod.Name, metav1.DeleteOptions{}))
-	got, err = wh.podForProfile(profileFor("batch", "Job", job.Name))
+	got, err = wh.podForProfile(context.Background(), profileFor("batch", "Job", job.Name))
 	require.NoError(t, err)
 	assert.Nil(t, got, "another workload's pod must not lend its credentials to the Job")
 }
@@ -744,9 +747,159 @@ func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 			close(events)
 			commands := make(chan *apis.Command, 2)
 			errCh := make(chan error, 2)
-			wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, errCh)
+			wh.HandleContainerProfileEvents(context.Background(), &CooldownQueue{ResultChan: events}, commands, errCh)
 			require.Empty(t, errCh)
 			require.Len(t, commands, tc.wantCommands)
 		})
 	}
+}
+
+type trackingContainerProfileWatcher struct {
+	*watch.FakeWatcher
+	stopped atomic.Bool
+}
+
+func (w *trackingContainerProfileWatcher) Stop() {
+	w.stopped.Store(true)
+	w.FakeWatcher.Stop()
+}
+
+func TestContainerProfileWatch_ContextCancellation(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	k8sAPI := &k8sinterface.KubernetesApi{
+		KubernetesClient: k8sfake.NewClientset(),
+		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	storageClient := kssfake.NewSimpleClientset()
+
+	watcher := &trackingContainerProfileWatcher{FakeWatcher: watch.NewFake()}
+	watchStarted := make(chan struct{})
+	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		close(watchStarted)
+		return true, watcher, nil
+	})
+
+	wh := NewWatchHandler(operatorConfig, k8sAPI, storageClient, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.ContainerProfileWatch(ctx, nil)
+	}()
+
+	select {
+	case <-watchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ContainerProfileWatch to start watcher")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ContainerProfileWatch did not exit after context cancellation")
+	}
+
+	assert.True(t, watcher.stopped.Load(), "expected active watcher to be stopped on context cancellation")
+}
+
+func TestContainerProfileWatch_ContextCancellationDuringRetry(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	k8sAPI := &k8sinterface.KubernetesApi{
+		KubernetesClient: k8sfake.NewClientset(),
+		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	storageClient := kssfake.NewSimpleClientset()
+
+	watchAttempted := make(chan struct{})
+	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		select {
+		case <-watchAttempted:
+		default:
+			close(watchAttempted)
+		}
+		return true, nil, errors.New("watch failed")
+	})
+
+	wh := NewWatchHandler(operatorConfig, k8sAPI, storageClient, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.ContainerProfileWatch(ctx, nil)
+	}()
+
+	select {
+	case <-watchAttempted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ContainerProfileWatch to attempt watch")
+	}
+
+	// Give the loop a moment to enter notifyWatcherDown backoff sleep.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ContainerProfileWatch did not exit promptly during retry backoff")
+	}
+}
+
+func TestHandleContainerProfileEvents_ContextCancellation(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	k8sAPI := &k8sinterface.KubernetesApi{
+		KubernetesClient: k8sfake.NewClientset(),
+		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	wh := NewWatchHandler(operatorConfig, k8sAPI, kssfake.NewSimpleClientset(), nil)
+
+	profile := &spdxv1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-profile",
+			Namespace: "default",
+		},
+	}
+
+	events := make(chan watch.Event, 1)
+	events <- watch.Event{Type: watch.Added, Object: profile}
+	// Unbuffered commands channel with no receiver simulates ContainerProfileWatch having exited.
+	commands := make(chan *apis.Command)
+	errCh := make(chan error, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.HandleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, commands, errCh)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleContainerProfileEvents did not exit after context cancellation")
+	}
+
+	_, ok := <-errCh
+	assert.False(t, ok, "expected errorCh to be closed on exit")
 }

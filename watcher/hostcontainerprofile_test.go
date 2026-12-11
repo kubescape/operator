@@ -1,6 +1,7 @@
 package watcher
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -114,7 +115,7 @@ func TestHandleContainerProfileEvents_HostProfile(t *testing.T) {
 			queue := NewCooldownQueueWithParams(200*time.Millisecond, 50*time.Millisecond)
 			cmdCh := make(chan *apis.Command, 4)
 			errCh := make(chan error, 4)
-			go wh.HandleContainerProfileEvents(queue, cmdCh, errCh)
+			go wh.HandleContainerProfileEvents(context.Background(), queue, cmdCh, errCh)
 			queue.Enqueue(watch.Event{Type: watch.Added, Object: tt.profile})
 			time.Sleep(time.Second)
 			queue.Stop()
