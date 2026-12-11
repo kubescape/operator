@@ -1,6 +1,7 @@
 package watcher
 
 import (
+	"context"
 	"testing"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -113,7 +114,7 @@ func TestHandleContainerProfileEvents_HostProfile(t *testing.T) {
 			queue := NewCooldownQueueWithParams(0, 0)
 			cmdCh := make(chan *apis.Command, 4)
 			errCh := make(chan error, 4)
-			go wh.HandleContainerProfileEvents(queue, cmdCh, errCh)
+			go wh.HandleContainerProfileEvents(context.Background(), queue, cmdCh, errCh)
 			queue.Enqueue(watch.Event{Type: watch.Added, Object: tt.profile})
 			queue.seenEvents.EvictExpired()
 			queue.Stop()
