@@ -412,11 +412,6 @@ func (c *pausingCtx) Err() error {
 // before that worker can be waited for, and nothing may reach the API server
 // after Stop returns.
 func TestRulesUpdater_StopDuringStartWaitsForWorker(t *testing.T) {
-	// How long Stop gets to return while Start is parked. Stop has to block
-	// until Start leaves its critical section, so a correct Stop always uses
-	// the whole window; an unsynchronized Stop returns at once.
-	const stopWindow = 200 * time.Millisecond
-
 	dynClient := newFakeDynamicClient()
 	var stopped atomic.Bool
 	var callsAfterStop atomic.Int32
@@ -453,24 +448,20 @@ func TestRulesUpdater_StopDuringStartWaitsForWorker(t *testing.T) {
 		stopped.Store(true)
 	}()
 
-	// Spin until Stop is confirmed blocked on ru.mu.Lock(). TryLock succeeds
-	// only when no other goroutine holds or is waiting on the mutex, so once
-	// it fails we know Stop has entered mu.Lock() and is waiting behind Start.
-	// Without this, the 200 ms window below could expire before Stop even
-	// started, letting a buggy implementation pass.
-	for {
-		if !updater.mu.TryLock() {
-			// Stop is blocked on mu — exactly the interleaving we want.
-			break
+	// Wait until Stop has either returned (it did not wait for Start) or is
+	// parked acquiring ru.mu inside Stop, which the goroutine stacks show. Only
+	// then let Start go on, so the interleaving is the same on every run.
+	deadline := time.After(5 * time.Second)
+waitForStop:
+	for !stopBlockedOnMutex() {
+		select {
+		case <-stopDone:
+			t.Error("Stop returned while Start was between its context check and registering the worker")
+			break waitForStop
+		case <-deadline:
+			t.Fatal("Stop neither returned nor blocked on ru.mu within 5s")
+		case <-time.After(time.Millisecond):
 		}
-		updater.mu.Unlock()
-		goruntime.Gosched()
-	}
-
-	select {
-	case <-stopDone:
-		t.Error("Stop returned while Start was between its context check and registering the worker")
-	case <-time.After(stopWindow):
 	}
 
 	close(ctx.release)
@@ -488,4 +479,17 @@ func TestRulesUpdater_StopDuringStartWaitsForWorker(t *testing.T) {
 	updater.wg.Wait()
 
 	assert.Zero(t, callsAfterStop.Load(), "the worker reached the API server after Stop returned")
+}
+
+// stopBlockedOnMutex reports whether some goroutine is inside
+// RulesUpdater.Stop, blocked acquiring a sync.Mutex.
+func stopBlockedOnMutex() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:goruntime.Stack(buf, true)]
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "(*RulesUpdater).Stop(") && strings.Contains(g, "sync.(*Mutex).Lock") {
+			return true
+		}
+	}
+	return false
 }
