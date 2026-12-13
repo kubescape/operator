@@ -1,10 +1,17 @@
 package utils
 
 import (
+	"context"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/armosec/armoapi-go/apis"
+	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
+	beUtils "github.com/kubescape/backend/pkg/utils"
 	instanceidhandlerv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
+	"github.com/kubescape/operator/config"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -366,5 +373,104 @@ func TestPodHasParent(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, PodHasParent(tt.pod))
 		})
+	}
+}
+
+func TestAddCommandToChannel_ContextCancellationOnSaturatedPool(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	pool, err := ants.NewPoolWithFunc(1, func(i interface{}) {
+		select {
+		case <-workerStarted:
+		default:
+			close(workerStarted)
+		}
+		<-releaseWorker
+	})
+	require.NoError(t, err)
+	defer func() {
+		close(releaseWorker)
+		pool.Release()
+	}()
+
+	require.NoError(t, pool.Invoke(Job{}))
+	<-workerStarted
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- AddCommandToChannel(ctx, operatorConfig, &apis.Command{CommandName: CommandScanContainerProfile}, pool)
+	}()
+
+	require.Eventually(t, func() bool {
+		return pool.Waiting() > 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("AddCommandToChannel did not return after context cancellation on saturated pool")
+	}
+}
+
+func TestAddCommandToChannel_PreservesDeliveryWhenCapacityBecomesAvailable(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	delivered := make(chan string, 2)
+	pool, err := ants.NewPoolWithFunc(1, func(i interface{}) {
+		j, ok := i.(Job)
+		if ok && j.Obj().Command != nil {
+			delivered <- string(j.Obj().Command.CommandName)
+			return
+		}
+		select {
+		case <-workerStarted:
+		default:
+			close(workerStarted)
+		}
+		<-releaseWorker
+	})
+	require.NoError(t, err)
+	defer pool.Release()
+
+	require.NoError(t, pool.Invoke(Job{}))
+	<-workerStarted
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- AddCommandToChannel(context.Background(), operatorConfig, &apis.Command{CommandName: CommandScanContainerProfile}, pool)
+	}()
+
+	require.Eventually(t, func() bool {
+		return pool.Waiting() > 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	close(releaseWorker)
+
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("AddCommandToChannel did not complete after pool capacity became available")
+	}
+
+	select {
+	case cmdName := <-delivered:
+		assert.Equal(t, string(CommandScanContainerProfile), cmdName)
+	case <-time.After(2 * time.Second):
+		t.Fatal("command was not delivered to worker pool after capacity became available")
 	}
 }

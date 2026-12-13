@@ -79,8 +79,21 @@ func ExtractImageID(imageID string) string {
 }
 
 func AddCommandToChannel(ctx context.Context, config config.IConfig, cmd *apis.Command, workerPool *ants.PoolWithFunc) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	newSessionObj := NewSessionObj(ctx, config, cmd, "", "")
-	return workerPool.Invoke(Job{ctx: ctx, sessionObj: *newSessionObj})
+	job := Job{ctx: ctx, sessionObj: *newSessionObj}
+	invokeErrCh := make(chan error, 1)
+	go func() {
+		invokeErrCh <- workerPool.Invoke(job)
+	}()
+	select {
+	case err := <-invokeErrCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func ExtractContainersToImageIDsFromPod(pod *corev1.Pod) map[string]string {

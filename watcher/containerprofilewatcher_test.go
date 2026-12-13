@@ -18,6 +18,7 @@ import (
 	"github.com/kubescape/operator/utils"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -859,22 +860,142 @@ func TestContainerProfileWatch_ContextCancellationDuringRetry(t *testing.T) {
 	}
 }
 
+func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T) {
+	origExpiration := containerProfileCooldownExpiration
+	origInterval := containerProfileCooldownInterval
+	containerProfileCooldownExpiration = 10 * time.Millisecond
+	containerProfileCooldownInterval = 10 * time.Millisecond
+	t.Cleanup(func() {
+		containerProfileCooldownExpiration = origExpiration
+		containerProfileCooldownInterval = origInterval
+	})
+
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	k8sAPI := &k8sinterface.KubernetesApi{
+		KubernetesClient: k8sfake.NewClientset(pod),
+		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+	storageClient := kssfake.NewSimpleClientset()
+
+	watcher := &trackingContainerProfileWatcher{FakeWatcher: watch.NewFake()}
+	watchStarted := make(chan struct{})
+	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		close(watchStarted)
+		return true, watcher, nil
+	})
+
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	pool, err := ants.NewPoolWithFunc(1, func(i interface{}) {
+		select {
+		case <-workerStarted:
+		default:
+			close(workerStarted)
+		}
+		<-releaseWorker
+	})
+	require.NoError(t, err)
+	defer func() {
+		close(releaseWorker)
+		pool.Release()
+	}()
+
+	// Saturate the single-worker pool before starting the watch.
+	require.NoError(t, pool.Invoke(utils.Job{}))
+	<-workerStarted
+
+	wh := NewWatchHandler(operatorConfig, k8sAPI, storageClient, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.ContainerProfileWatch(ctx, pool)
+	}()
+
+	select {
+	case <-watchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ContainerProfileWatch to start watcher")
+	}
+
+	profile := &spdxv1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-web",
+			Namespace: "default",
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "apiVersion-v1/namespace-default/kind-Pod/name-web",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.CompletionMetadataKey: helpersv1.Full,
+				helpersv1.StatusMetadataKey:     helpersv1.Learning,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
+		},
+	}
+	watcher.Add(profile)
+
+	// Wait until ContainerProfileWatch is blocked inside workerPool.Invoke.
+	require.Eventually(t, func() bool {
+		return pool.Waiting() > 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ContainerProfileWatch did not exit after context cancellation while worker pool was saturated")
+	}
+
+	assert.True(t, watcher.stopped.Load(), "expected active watcher to be stopped on context cancellation")
+}
+
 func TestHandleContainerProfileEvents_ContextCancellation(t *testing.T) {
 	cfg, err := config.LoadConfig("../configuration")
 	require.NoError(t, err)
 	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
 	require.NoError(t, err)
 
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	k8sClient := k8sfake.NewClientset(pod)
+	podGetCalled := make(chan struct{})
+	k8sClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		select {
+		case <-podGetCalled:
+		default:
+			close(podGetCalled)
+		}
+		return false, nil, nil
+	})
 	k8sAPI := &k8sinterface.KubernetesApi{
-		KubernetesClient: k8sfake.NewClientset(),
+		KubernetesClient: k8sClient,
 		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
 	}
 	wh := NewWatchHandler(operatorConfig, k8sAPI, kssfake.NewSimpleClientset(), nil)
 
 	profile := &spdxv1beta1.ContainerProfile{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-profile",
+			Name:      "pod-web",
 			Namespace: "default",
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "apiVersion-v1/namespace-default/kind-Pod/name-web",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.CompletionMetadataKey: helpersv1.Full,
+				helpersv1.StatusMetadataKey:     helpersv1.Learning,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
 		},
 	}
 
@@ -891,7 +1012,19 @@ func TestHandleContainerProfileEvents_ContextCancellation(t *testing.T) {
 		wh.HandleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, commands, errCh)
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-podGetCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for HandleContainerProfileEvents to process profile up to command send")
+	}
+
+	// Ensure the handler is blocked at the unbuffered send rather than exiting early.
+	select {
+	case <-done:
+		t.Fatal("HandleContainerProfileEvents exited before context cancellation")
+	case <-time.After(20 * time.Millisecond):
+	}
+
 	cancel()
 
 	select {
