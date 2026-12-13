@@ -26,9 +26,14 @@ import (
 	"k8s.io/client-go/tools/pager"
 )
 
+var (
+	containerProfileCooldownExpiration = 15 * time.Second
+	containerProfileCooldownInterval   = 1 * time.Second
+)
+
 // ContainerProfileWatch watches and processes changes on ContainerProfile resources
 func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
-	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
+	eventQueue := NewCooldownQueueWithParams(containerProfileCooldownExpiration, containerProfileCooldownInterval)
 	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
 	apEvents := make(<-chan watch.Event)
@@ -96,7 +101,13 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 			}
 		case cmd, ok := <-cmdCh:
 			if ok {
-				_ = utils.AddCommandToChannel(ctx, wh.cfg, cmd, workerPool)
+				if err := utils.AddCommandToChannel(ctx, wh.cfg, cmd, workerPool); err != nil && ctx.Err() != nil {
+					if watcher != nil {
+						watcher.Stop()
+					}
+					eventQueue.Stop()
+					return
+				}
 			} else {
 				notifyWatcherDown(apWatcherUnavailable)
 			}
