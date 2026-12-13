@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -384,7 +385,12 @@ func TestAddCommandToChannel_ContextCancellationOnSaturatedPool(t *testing.T) {
 
 	workerStarted := make(chan struct{})
 	releaseWorker := make(chan struct{})
+	var canceledJobExecuted atomic.Bool
 	pool, err := ants.NewPoolWithFunc(1, func(i interface{}) {
+		if j, ok := i.(Job); ok && j.Obj().Command != nil {
+			canceledJobExecuted.Store(true)
+			return
+		}
 		select {
 		case <-workerStarted:
 		default:
@@ -393,10 +399,7 @@ func TestAddCommandToChannel_ContextCancellationOnSaturatedPool(t *testing.T) {
 		<-releaseWorker
 	})
 	require.NoError(t, err)
-	defer func() {
-		close(releaseWorker)
-		pool.Release()
-	}()
+	defer pool.Release()
 
 	require.NoError(t, pool.Invoke(Job{}))
 	<-workerStarted
@@ -407,9 +410,12 @@ func TestAddCommandToChannel_ContextCancellationOnSaturatedPool(t *testing.T) {
 		errCh <- AddCommandToChannel(ctx, operatorConfig, &apis.Command{CommandName: CommandScanContainerProfile}, pool)
 	}()
 
-	require.Eventually(t, func() bool {
-		return pool.Waiting() > 0
-	}, 2*time.Second, 10*time.Millisecond)
+	// Ensure AddCommandToChannel is waiting for capacity rather than returning early.
+	select {
+	case err := <-errCh:
+		t.Fatalf("AddCommandToChannel returned before context cancellation: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
 
 	cancel()
 
@@ -419,6 +425,13 @@ func TestAddCommandToChannel_ContextCancellationOnSaturatedPool(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("AddCommandToChannel did not return after context cancellation on saturated pool")
 	}
+
+	// Release the busy worker and verify the canceled admission was withdrawn and never runs.
+	close(releaseWorker)
+	require.Eventually(t, func() bool {
+		return pool.Running() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.False(t, canceledJobExecuted.Load(), "canceled job should not be submitted after capacity returns")
 }
 
 func TestAddCommandToChannel_PreservesDeliveryWhenCapacityBecomesAvailable(t *testing.T) {
@@ -454,9 +467,11 @@ func TestAddCommandToChannel_PreservesDeliveryWhenCapacityBecomesAvailable(t *te
 		errCh <- AddCommandToChannel(context.Background(), operatorConfig, &apis.Command{CommandName: CommandScanContainerProfile}, pool)
 	}()
 
-	require.Eventually(t, func() bool {
-		return pool.Waiting() > 0
-	}, 2*time.Second, 10*time.Millisecond)
+	select {
+	case err := <-errCh:
+		t.Fatalf("AddCommandToChannel returned while pool was saturated: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
 
 	close(releaseWorker)
 
