@@ -78,22 +78,28 @@ func ExtractImageID(imageID string) string {
 	return strings.TrimPrefix(imageID, dockerPullableURN)
 }
 
+const poolAdmissionPollInterval = 10 * time.Millisecond
+
 func AddCommandToChannel(ctx context.Context, config config.IConfig, cmd *apis.Command, workerPool *ants.PoolWithFunc) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	newSessionObj := NewSessionObj(ctx, config, cmd, "", "")
-	job := Job{ctx: ctx, sessionObj: *newSessionObj}
-	invokeErrCh := make(chan error, 1)
-	go func() {
-		invokeErrCh <- workerPool.Invoke(job)
-	}()
-	select {
-	case err := <-invokeErrCh:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
+	if workerPool.Cap() > 0 && workerPool.Free() <= 0 && !workerPool.IsClosed() {
+		ticker := time.NewTicker(poolAdmissionPollInterval)
+		defer ticker.Stop()
+		for workerPool.Free() <= 0 && !workerPool.IsClosed() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
+		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	newSessionObj := NewSessionObj(ctx, config, cmd, "", "")
+	return workerPool.Invoke(Job{ctx: ctx, sessionObj: *newSessionObj})
 }
 
 func ExtractContainersToImageIDsFromPod(pod *corev1.Pod) map[string]string {

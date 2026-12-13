@@ -876,8 +876,18 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 	require.NoError(t, err)
 
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	k8sClient := k8sfake.NewClientset(pod)
+	podGetCalled := make(chan struct{})
+	k8sClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		select {
+		case <-podGetCalled:
+		default:
+			close(podGetCalled)
+		}
+		return false, nil, nil
+	})
 	k8sAPI := &k8sinterface.KubernetesApi{
-		KubernetesClient: k8sfake.NewClientset(pod),
+		KubernetesClient: k8sClient,
 		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
 	}
 	storageClient := kssfake.NewSimpleClientset()
@@ -891,7 +901,12 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 
 	workerStarted := make(chan struct{})
 	releaseWorker := make(chan struct{})
+	var canceledJobExecuted atomic.Bool
 	pool, err := ants.NewPoolWithFunc(1, func(i interface{}) {
+		if j, ok := i.(utils.Job); ok && j.Obj().Command != nil {
+			canceledJobExecuted.Store(true)
+			return
+		}
 		select {
 		case <-workerStarted:
 		default:
@@ -900,10 +915,7 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 		<-releaseWorker
 	})
 	require.NoError(t, err)
-	defer func() {
-		close(releaseWorker)
-		pool.Release()
-	}()
+	defer pool.Release()
 
 	// Saturate the single-worker pool before starting the watch.
 	require.NoError(t, pool.Invoke(utils.Job{}))
@@ -943,10 +955,19 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 	}
 	watcher.Add(profile)
 
-	// Wait until ContainerProfileWatch is blocked inside workerPool.Invoke.
-	require.Eventually(t, func() bool {
-		return pool.Waiting() > 0
-	}, 2*time.Second, 10*time.Millisecond)
+	// Wait until the profile passes filtering and reaches command admission.
+	select {
+	case <-podGetCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ContainerProfileWatch to process profile")
+	}
+
+	// Ensure ContainerProfileWatch is waiting on the saturated pool rather than exiting early.
+	select {
+	case <-done:
+		t.Fatal("ContainerProfileWatch exited before context cancellation")
+	case <-time.After(30 * time.Millisecond):
+	}
 
 	cancel()
 
@@ -957,6 +978,13 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 	}
 
 	assert.True(t, watcher.stopped.Load(), "expected active watcher to be stopped on context cancellation")
+
+	// Release the busy worker and verify the canceled admission was withdrawn and never runs.
+	close(releaseWorker)
+	require.Eventually(t, func() bool {
+		return pool.Running() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.False(t, canceledJobExecuted.Load(), "canceled job should not be submitted after capacity returns")
 }
 
 func TestHandleContainerProfileEvents_ContextCancellation(t *testing.T) {
