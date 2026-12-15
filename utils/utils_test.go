@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -397,7 +398,7 @@ func TestAddCommandToChannel_ContextCancellationOnSaturatedPool(t *testing.T) {
 			close(workerStarted)
 		}
 		<-releaseWorker
-	})
+	}, ants.WithNonblocking(true))
 	require.NoError(t, err)
 	defer pool.Release()
 
@@ -455,7 +456,7 @@ func TestAddCommandToChannel_PreservesDeliveryWhenCapacityBecomesAvailable(t *te
 			close(workerStarted)
 		}
 		<-releaseWorker
-	})
+	}, ants.WithNonblocking(true))
 	require.NoError(t, err)
 	defer pool.Release()
 
@@ -487,5 +488,129 @@ func TestAddCommandToChannel_PreservesDeliveryWhenCapacityBecomesAvailable(t *te
 		assert.Equal(t, string(CommandScanContainerProfile), cmdName)
 	case <-time.After(2 * time.Second):
 		t.Fatal("command was not delivered to worker pool after capacity became available")
+	}
+}
+
+func TestAddCommandToChannel_CompetingSubmissionsCancelPromptly(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	winnerStarted := make(chan struct{})
+	releaseWinner := make(chan struct{})
+	var executedJobs []string
+	var mu sync.Mutex
+
+	pool, err := ants.NewPoolWithFunc(1, func(i interface{}) {
+		j, ok := i.(Job)
+		if !ok || j.Obj().Command == nil {
+			return
+		}
+		name := string(j.Obj().Command.CommandName)
+		mu.Lock()
+		executedJobs = append(executedJobs, name)
+		mu.Unlock()
+		if name == "winner" {
+			close(winnerStarted)
+			<-releaseWinner
+		}
+	}, ants.WithNonblocking(true))
+	require.NoError(t, err)
+	defer pool.Release()
+
+	winnerCtx, winnerCancel := context.WithCancel(context.Background())
+	defer winnerCancel()
+	loserCtx, loserCancel := context.WithCancel(context.Background())
+
+	winnerErrCh := make(chan error, 1)
+	loserErrCh := make(chan error, 1)
+
+	// Start the winner first so it occupies the single worker, then submit a competing caller.
+	go func() {
+		winnerErrCh <- AddCommandToChannel(winnerCtx, operatorConfig, &apis.Command{CommandName: "winner"}, pool)
+	}()
+	<-winnerStarted
+
+	go func() {
+		loserErrCh <- AddCommandToChannel(loserCtx, operatorConfig, &apis.Command{CommandName: "loser"}, pool)
+	}()
+
+	select {
+	case err := <-loserErrCh:
+		t.Fatalf("competing caller returned before cancellation while pool was occupied: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	loserCancel()
+
+	select {
+	case err := <-loserErrCh:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("competing caller did not return promptly after context cancellation")
+	}
+
+	close(releaseWinner)
+	require.NoError(t, <-winnerErrCh)
+	time.Sleep(30 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"winner"}, executedJobs, "canceled competing job must never execute")
+}
+
+func TestAddCommandToChannel_PromptDeliveryAfterWorkerBecomesIdle(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+
+	firstDone := make(chan struct{})
+	delivered := make(chan string, 2)
+	pool, err := ants.NewPoolWithFunc(1, func(i interface{}) {
+		j, ok := i.(Job)
+		if !ok || j.Obj().Command == nil {
+			return
+		}
+		name := string(j.Obj().Command.CommandName)
+		delivered <- name
+		if name == "first" {
+			close(firstDone)
+		}
+	}, ants.WithNonblocking(true), ants.WithExpiryDuration(10*time.Second))
+	require.NoError(t, err)
+	defer pool.Release()
+
+	require.NoError(t, AddCommandToChannel(context.Background(), operatorConfig, &apis.Command{CommandName: "first"}, pool))
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first command did not execute")
+	}
+
+	// Give ants a moment to return the finished worker to its idle queue.
+	// With ExpiryDuration=10s, ants still counts the idle live worker in Running() (Free() == 0).
+	time.Sleep(20 * time.Millisecond)
+	require.Equal(t, 0, pool.Free(), "expected idle live worker to keep ants Free() at 0")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- AddCommandToChannel(context.Background(), operatorConfig, &apis.Command{CommandName: "second"}, pool)
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("AddCommandToChannel stalled waiting for idle worker expiry")
+	}
+
+	assert.Equal(t, "first", <-delivered)
+	select {
+	case cmdName := <-delivered:
+		assert.Equal(t, "second", cmdName)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("second command was not delivered promptly to idle worker")
 	}
 }

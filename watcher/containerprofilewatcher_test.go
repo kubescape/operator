@@ -855,7 +855,7 @@ func TestContainerProfileWatch_ContextCancellationDuringRetry(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(300 * time.Millisecond):
 		t.Fatal("ContainerProfileWatch did not exit promptly during retry backoff")
 	}
 }
@@ -913,7 +913,7 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 			close(workerStarted)
 		}
 		<-releaseWorker
-	})
+	}, ants.WithNonblocking(true))
 	require.NoError(t, err)
 	defer pool.Release()
 
