@@ -80,26 +80,38 @@ func ExtractImageID(imageID string) string {
 
 const poolAdmissionPollInterval = 10 * time.Millisecond
 
+func InvokeJobWithContext(ctx context.Context, workerPool *ants.PoolWithFunc, job Job) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := workerPool.Invoke(job)
+	if !errors.Is(err, ants.ErrPoolOverload) {
+		return err
+	}
+	ticker := time.NewTicker(poolAdmissionPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			err := workerPool.Invoke(job)
+			if !errors.Is(err, ants.ErrPoolOverload) {
+				return err
+			}
+		}
+	}
+}
+
 func AddCommandToChannel(ctx context.Context, config config.IConfig, cmd *apis.Command, workerPool *ants.PoolWithFunc) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if workerPool.Cap() > 0 && workerPool.Free() <= 0 && !workerPool.IsClosed() {
-		ticker := time.NewTicker(poolAdmissionPollInterval)
-		defer ticker.Stop()
-		for workerPool.Free() <= 0 && !workerPool.IsClosed() {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ticker.C:
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	newSessionObj := NewSessionObj(ctx, config, cmd, "", "")
-	return workerPool.Invoke(Job{ctx: ctx, sessionObj: *newSessionObj})
+	return InvokeJobWithContext(ctx, workerPool, Job{ctx: ctx, sessionObj: *newSessionObj})
 }
 
 func ExtractContainersToImageIDsFromPod(pod *corev1.Pod) map[string]string {
