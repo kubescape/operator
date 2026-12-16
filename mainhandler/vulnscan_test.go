@@ -16,9 +16,12 @@ import (
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
+	apitypes "github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	exporters "github.com/kubescape/operator/admission/exporter"
 	"github.com/kubescape/operator/config"
+	"github.com/kubescape/operator/utils"
 	dockerregistry "github.com/moby/moby/api/types/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -367,4 +370,139 @@ func TestSendAllImagesToRegistryScan_EmptyAndNilCommands(t *testing.T) {
 		nil,
 		{ImageScanParams: apis.ImageScanParams{ImageTag: "registry.example.com/repo/img:v1", JobID: "job-1"}},
 	}))
+}
+
+func TestLoadRegistryFromSessionObj_InvalidArgs(t *testing.T) {
+	tests := []struct {
+		name       string
+		sessionObj *utils.SessionObj
+	}{
+		{
+			name:       "nil sessionObj",
+			sessionObj: nil,
+		},
+		{
+			name:       "nil command",
+			sessionObj: &utils.SessionObj{Command: nil},
+		},
+		{
+			name:       "nil args",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: nil}},
+		},
+		{
+			name:       "missing registryInfo key",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: map[string]interface{}{}}},
+		},
+		{
+			name: "wrong type for registryInfo",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistryInfoArgKey: "not-a-map"},
+				},
+			},
+		},
+		{
+			name: "nil map for registryInfo",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistryInfoArgKey: (map[string]interface{})(nil)},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &ActionHandler{sessionObj: tt.sessionObj}
+			var got apitypes.ContainerImageRegistry
+			var err error
+			require.NotPanics(t, func() {
+				got, err = h.loadRegistryFromSessionObj()
+			})
+			assert.Nil(t, got)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestLoadRegistrySecret_InvalidArgs(t *testing.T) {
+	tests := []struct {
+		name       string
+		sessionObj *utils.SessionObj
+	}{
+		{
+			name:       "nil sessionObj",
+			sessionObj: nil,
+		},
+		{
+			name:       "nil command",
+			sessionObj: &utils.SessionObj{Command: nil},
+		},
+		{
+			name:       "nil args",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: nil}},
+		},
+		{
+			name:       "missing registrySecretName key",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: map[string]interface{}{}}},
+		},
+		{
+			name: "wrong type for registrySecretName",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistrySecretNameArgKey: 12345},
+				},
+			},
+		},
+		{
+			name: "empty registrySecretName",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistrySecretNameArgKey: ""},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &ActionHandler{sessionObj: tt.sessionObj}
+			var err error
+			require.NotPanics(t, func() {
+				err = h.loadRegistrySecret(context.Background(), &apitypes.AWSImageRegistry{})
+			})
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestScanRegistriesV2AndUpdateStatus_InvalidArgs(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(
+		config.CapabilitiesConfig{
+			Components: config.Components{
+				Kubevuln: config.Component{Enabled: true},
+			},
+		},
+		armometadata.ClusterConfig{},
+		nil,
+		config.Config{Namespace: "kubescape"},
+	)
+	require.NoError(t, err)
+
+	h := &ActionHandler{
+		config:   cfg,
+		exporter: &exporters.MockExporter{},
+		sessionObj: &utils.SessionObj{
+			Command: &apis.Command{
+				CommandName: apis.TypeScanRegistryV2,
+				Args:        map[string]interface{}{},
+			},
+		},
+	}
+
+	var scanErr error
+	require.NotPanics(t, func() {
+		scanErr = h.scanRegistriesV2AndUpdateStatus(context.Background())
+	})
+	assert.Error(t, scanErr)
 }
