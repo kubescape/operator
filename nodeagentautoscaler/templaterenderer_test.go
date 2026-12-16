@@ -1,9 +1,11 @@
 package nodeagentautoscaler
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -523,5 +525,48 @@ spec:
 		ds, err := renderer.RenderDaemonSet(NodeGroup{LabelValue: "m5.large", SanitizedName: "m5-large", HasBottlerocket: false}, resources)
 		require.NoError(t, err)
 		assert.Equal(t, "spc_t", ds.Spec.Template.Spec.Containers[0].SecurityContext.SELinuxOptions.Type)
+	})
+}
+
+func TestTemplateRenderer_StartWatching_ContextCancelClosesWatcher(t *testing.T) {
+	t.Run("canceling context closes fsnotify watcher without StopWatching", func(t *testing.T) {
+		dir := t.TempDir()
+		templatePath := filepath.Join(dir, "daemonset-template.yaml")
+		require.NoError(t, os.WriteFile(templatePath, []byte("apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: \"{{ .Name }}\"\n"), 0644))
+
+		renderer, err := NewTemplateRenderer(templatePath, 0.8, "node.kubernetes.io/instance-type", "spc_t")
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		require.NoError(t, renderer.StartWatching(ctx))
+		watcher := renderer.watcher
+		require.NotNil(t, watcher)
+
+		cancel()
+		renderer.watchWG.Wait()
+
+		select {
+		case _, ok := <-watcher.Events:
+			assert.False(t, ok, "fsnotify watcher.Events should be closed after context cancellation")
+		case <-time.After(500 * time.Millisecond):
+			_ = watcher.Close()
+			t.Fatal("fsnotify watcher remained open after context cancellation")
+		}
+	})
+
+	t.Run("Add failure leaves watcher and stopCh nil", func(t *testing.T) {
+		dir := t.TempDir()
+		templatePath := filepath.Join(dir, "daemonset-template.yaml")
+		require.NoError(t, os.WriteFile(templatePath, []byte("apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: \"{{ .Name }}\"\n"), 0644))
+
+		renderer, err := NewTemplateRenderer(templatePath, 0.8, "node.kubernetes.io/instance-type", "spc_t")
+		require.NoError(t, err)
+
+		renderer.templatePath = filepath.Join(dir, "nonexistent-subdir", "daemonset-template.yaml")
+		err = renderer.StartWatching(context.Background())
+		require.Error(t, err)
+		assert.Nil(t, renderer.watcher)
+		assert.Nil(t, renderer.stopCh)
+		assert.NotPanics(t, func() { renderer.StopWatching() })
 	})
 }
