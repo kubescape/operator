@@ -42,8 +42,11 @@ func (wh *WatchHandler) watchRetry(ctx context.Context, watchOpts metav1.ListOpt
 			if event.Type == watch.Error {
 				return fmt.Errorf("watch error: %s", event.Object)
 			}
-			pod := event.Object.(*corev1.Pod)
-			if wh.cfg.SkipNamespace(pod.Namespace) {
+			pod, ok := event.Object.(*corev1.Pod)
+			if !ok || pod == nil {
+				continue
+			}
+			if wh.cfg != nil && wh.cfg.SkipNamespace(pod.Namespace) {
 				continue
 			}
 			wh.eventQueue.Enqueue(event)
