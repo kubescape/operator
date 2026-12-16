@@ -4,10 +4,12 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -690,4 +692,111 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+type callbackHTTPClient struct {
+	do func(req *http.Request) (*http.Response, error)
+}
+
+func (c *callbackHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	return c.do(req)
+}
+
+func TestSendWorkloadWithCredentials_RespectsContextCancellation(t *testing.T) {
+	origClient := VulnScanHttpClient
+	defer func() { VulnScanHttpClient = origClient }()
+
+	scanURL, err := url.Parse("http://127.0.0.1:8080/v1/scan")
+	require.NoError(t, err)
+
+	cmd := &apis.RegistryScanCommand{
+		ImageScanParams: apis.ImageScanParams{
+			ImageTag: "registry.example.com/repo/img:v1",
+			JobID:    "job-ctx-cancel",
+		},
+	}
+
+	t.Run("pre-canceled context aborts immediately", func(t *testing.T) {
+		VulnScanHttpClient = &callbackHTTPClient{
+			do: func(_ *http.Request) (*http.Response, error) {
+				t.Fatal("HTTP client should not be called when context is already canceled")
+				return nil, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- sendWorkloadWithCredentials(ctx, scanURL, cmd)
+		}()
+
+		select {
+		case gotErr := <-done:
+			require.ErrorIs(t, gotErr, context.Canceled)
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("sendWorkloadWithCredentials did not abort promptly on pre-canceled context")
+		}
+	})
+
+	t.Run("canceling during in-flight request aborts promptly", func(t *testing.T) {
+		started := make(chan struct{})
+		VulnScanHttpClient = &callbackHTTPClient{
+			do: func(req *http.Request) (*http.Response, error) {
+				close(started)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- sendWorkloadWithCredentials(ctx, scanURL, cmd)
+		}()
+
+		<-started
+		cancel()
+
+		select {
+		case gotErr := <-done:
+			require.ErrorIs(t, gotErr, context.Canceled)
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("sendWorkloadWithCredentials did not abort promptly when canceled mid-request")
+		}
+	})
+
+	t.Run("canceling during connection-refused retry wait aborts promptly", func(t *testing.T) {
+		attempted := make(chan struct{})
+		var calls atomic.Int32
+		VulnScanHttpClient = &callbackHTTPClient{
+			do: func(_ *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					close(attempted)
+				}
+				return nil, errors.New("dial tcp 127.0.0.1:8080: connect: connection refused")
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- sendWorkloadWithCredentials(ctx, scanURL, cmd)
+		}()
+
+		<-attempted
+		cancel()
+
+		select {
+		case gotErr := <-done:
+			require.ErrorIs(t, gotErr, context.Canceled)
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("sendWorkloadWithCredentials did not abort promptly during retry wait")
+		}
+	})
 }
