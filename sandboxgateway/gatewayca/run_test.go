@@ -2,6 +2,7 @@ package gatewayca
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -58,4 +59,32 @@ func TestEndpointNamesIgnoreLaterMutation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"operator.kubescape.svc", "operator.kubescape.svc.cluster.local"}, served.Leaf.DNSNames)
 	assert.Equal(t, served.Leaf.DNSNames, inter.ExcludedDNSDomains)
+}
+
+func TestRunStopsRefreshGoroutineWhenServeFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	client := fake.NewClientset()
+	store := NewStore(nil)
+	cfg := Config{
+		Namespace:       "kubescape",
+		Gateway:         gateway,
+		Addr:            ln.Addr().String(),
+		ServiceNames:    testServiceNames,
+		IntermediateTTL: time.Hour,
+		Policy:          testPolicy,
+		Refresh:         5 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err = Run(ctx, client, cfg, store, time.Millisecond)
+	require.Error(t, err)
+
+	actionsAfterReturn := len(client.Actions())
+	time.Sleep(40 * time.Millisecond)
+	assert.Equal(t, actionsAfterReturn, len(client.Actions()), "refresh goroutine continued running after Run returned")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -52,21 +53,28 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 	st, _ := store.Get()
 	logger.L().Info("sandbox gateway CA ready", helpers.String("rootFingerprint", Fingerprint(st.Current.Cert)),
 		helpers.String("rootNotAfter", st.Current.Cert.NotAfter.Format(time.RFC3339)), helpers.String("addr", cfg.Addr))
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(cfg.Refresh)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-t.C:
-				if err := refresh(ctx, client, cfg, store); err != nil {
-					logger.L().Ctx(ctx).Warning("sandbox gateway CA: refresh failed; keeping the last roots", helpers.Error(err))
+				if err := refresh(runCtx, client, cfg, store); err != nil {
+					logger.L().Ctx(runCtx).Warning("sandbox gateway CA: refresh failed; keeping the last roots", helpers.Error(err))
 				}
 			}
 		}
 	}()
-	return serve(ctx, cfg.Addr, h, sc)
+	err = serve(runCtx, cfg.Addr, h, sc)
+	cancel()
+	wg.Wait()
+	return err
 }
 
 // newEndpoint builds the signing handler and its serving certificate from the same service names.
