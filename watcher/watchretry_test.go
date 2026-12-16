@@ -218,9 +218,10 @@ func TestWatchRetry_SkipsNonPodOrNilObject(t *testing.T) {
 	go wh.watchRetry(context.Background(), metav1.ListOptions{Watch: true})
 
 	first, _ := watches.next(t)
-	// Non-Pod object and nil object must not panic watchRetry.
+	// Non-Pod, literal nil, and typed-nil Pod objects must not panic watchRetry or ResumeFrom.
 	first.Action(watch.Added, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cm", Namespace: "default"}})
 	first.Action(watch.Added, nil)
+	first.Action(watch.Added, (*corev1.Pod)(nil))
 
 	// A subsequent valid Pod must still be enqueued.
 	expectedPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "valid-pod", Namespace: "default", ResourceVersion: "10"}}
@@ -234,4 +235,10 @@ func TestWatchRetry_SkipsNonPodOrNilObject(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for valid pod event after non-pod event")
 	}
+
+	// Valid bookmark must still update the resume ResourceVersion.
+	first.Action(watch.Bookmark, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "11"}})
+	first.Stop()
+	_, version := watches.next(t)
+	assert.Equal(t, "11", version)
 }
