@@ -144,11 +144,11 @@ func (a *Autoscaler) Start(ctx context.Context) {
 	if err := a.initOwnerReference(ctx); err != nil {
 		logger.L().Error("failed to initialize owner reference, DaemonSets will not be garbage collected on helm uninstall", helpers.Error(err))
 	}
-	if err := a.templateRenderer.StartWatching(ctx); err != nil {
-		logger.L().Error("failed to start template file watcher, template changes will require operator restart", helpers.Error(err))
-	} else {
-		defer a.templateRenderer.StopWatching()
-	}
+	// Keep registration retries on a separate key so a successful reconciliation
+	// cannot reset their backoff. Queue shutdown cancels pending retries.
+	const watchTemplate = "watch-template"
+	queue.Add(watchTemplate)
+	defer a.templateRenderer.StopWatching()
 	informer := coreinformers.NewNodeInformer(a.client, 0, cache.Indexers{})
 	notify := func(_ interface{}) { queue.AddAfter("reconcile", time.Second) }
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -176,6 +176,16 @@ func (a *Autoscaler) Start(ctx context.Context) {
 		if ctx.Err() != nil {
 			queue.Done(key)
 			return
+		}
+		if key == watchTemplate {
+			if err := a.templateRenderer.StartWatching(ctx); err != nil {
+				logger.L().Error("failed to start template file watcher, retrying", helpers.Error(err))
+				queue.AddRateLimited(key)
+			} else {
+				queue.Forget(key)
+			}
+			queue.Done(key)
+			continue
 		}
 		if err := a.Reconcile(ctx); err != nil {
 			logger.L().Error("reconciliation failed", helpers.Error(err))
