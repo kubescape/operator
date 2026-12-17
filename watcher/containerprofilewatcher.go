@@ -29,15 +29,15 @@ import (
 // ContainerProfileWatch watches and processes changes on ContainerProfile resources
 func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
 	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
+	defer eventQueue.Stop()
+
 	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
-	apEvents := make(<-chan watch.Event)
+	var apEvents <-chan watch.Event
 
 	// The watcher is considered unavailable by default
-	apWatcherUnavailable := make(chan struct{})
-	go func() {
-		apWatcherUnavailable <- struct{}{}
-	}()
+	apWatcherUnavailable := make(chan struct{}, 1)
+	apWatcherUnavailable <- struct{}{}
 
 	go wh.HandleContainerProfileEvents(eventQueue, cmdCh, errorCh)
 
@@ -45,15 +45,26 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 	// is down and backs off for the retry interval to not produce
 	// unnecessary events
 	notifyWatcherDown := func(watcherDownCh chan<- struct{}) {
-		go func() { watcherDownCh <- struct{}{} }()
-		time.Sleep(retryInterval)
+		select {
+		case watcherDownCh <- struct{}{}:
+		default:
+		}
+		timer := time.NewTimer(retryInterval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
 	}
 
 	// get the initial profiles
 	if err := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 		return wh.storageClient.SpdxV1beta1().ContainerProfiles("").List(ctx, opts)
 	}).EachListItem(ctx, metav1.ListOptions{}, func(obj runtime.Object) error {
-		ap := obj.(*spdxv1beta1.ContainerProfile)
+		ap, ok := obj.(*spdxv1beta1.ContainerProfile)
+		if !ok {
+			return nil
+		}
 		// simulate "add" event
 		eventQueue.Enqueue(watch.Event{
 			Type:   watch.Added,
@@ -65,9 +76,17 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 	}
 
 	var watcher watch.Interface
+	defer func() {
+		if watcher != nil {
+			watcher.Stop()
+		}
+	}()
+
 	var err error
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case apEvent, ok := <-apEvents:
 			if ok {
 				eventQueue.Enqueue(apEvent)
@@ -91,7 +110,7 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 				watcher.Stop()
 			}
 
-			watcher, err = wh.getContainerProfileWatcher()
+			watcher, err = wh.getContainerProfileWatcher(ctx)
 			if err != nil {
 				notifyWatcherDown(apWatcherUnavailable)
 			} else {
@@ -200,9 +219,9 @@ func (wh *WatchHandler) nodeExists(node string) bool {
 	return err == nil
 }
 
-func (wh *WatchHandler) getContainerProfileWatcher() (watch.Interface, error) {
+func (wh *WatchHandler) getContainerProfileWatcher(ctx context.Context) (watch.Interface, error) {
 	// no need to support ExcludeNamespaces and IncludeNamespaces since node-agent will respect them as well
-	return wh.storageClient.SpdxV1beta1().ContainerProfiles("").Watch(context.Background(), metav1.ListOptions{})
+	return wh.storageClient.SpdxV1beta1().ContainerProfiles("").Watch(ctx, metav1.ListOptions{})
 }
 
 // hostProfileNode returns the node of a ContainerProfile written by node-agent's host

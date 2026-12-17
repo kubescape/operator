@@ -27,6 +27,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestHandleContainerProfileEvents(t *testing.T) {
@@ -749,4 +750,42 @@ func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 			require.Len(t, commands, tc.wantCommands)
 		})
 	}
+}
+
+func TestContainerProfileWatchStopsOnContextCancel(t *testing.T) {
+	storageClient := kssfake.NewSimpleClientset()
+	fakeWatcher := watch.NewFake()
+	watchStarted := make(chan struct{})
+	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		close(watchStarted)
+		return true, fakeWatcher, nil
+	})
+
+	wh := &WatchHandler{
+		storageClient: storageClient,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.ContainerProfileWatch(ctx, nil)
+	}()
+
+	select {
+	case <-watchStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for ContainerProfile watch to start")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ContainerProfileWatch did not exit after context cancellation")
+	}
+
+	assert.True(t, fakeWatcher.IsStopped(), "expected container profile watcher to be stopped on context cancellation")
 }
