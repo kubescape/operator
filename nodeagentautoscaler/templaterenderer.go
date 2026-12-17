@@ -61,7 +61,8 @@ type TemplateResourcePair struct {
 type TemplateRenderer struct {
 	templatePath         string
 	template             *template.Template
-	mu                   sync.RWMutex // Protects template during reload
+	mu                   sync.RWMutex // Protects the parsed template
+	reloadMu             sync.Mutex   // Serializes reloads from the autoscaler and watcher
 	watcher              *fsnotify.Watcher
 	watchWG              sync.WaitGroup
 	stopCh               chan struct{}
@@ -92,6 +93,9 @@ func NewTemplateRenderer(templatePath string, goMemLimitPercentage float64, node
 
 // loadTemplate loads the template from the file system
 func (tr *TemplateRenderer) loadTemplate() error {
+	tr.reloadMu.Lock()
+	defer tr.reloadMu.Unlock()
+
 	content, err := os.ReadFile(tr.templatePath)
 	if err != nil {
 		return fmt.Errorf("failed to read template file %s: %w", tr.templatePath, err)

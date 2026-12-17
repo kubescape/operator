@@ -147,6 +147,7 @@ func (a *Autoscaler) Start(ctx context.Context) {
 	// Keep registration retries on a separate key so a successful reconciliation
 	// cannot reset their backoff. Queue shutdown cancels pending retries.
 	const watchTemplate = "watch-template"
+	watchRegistered := false
 	queue.Add(watchTemplate)
 	defer a.templateRenderer.StopWatching()
 	informer := coreinformers.NewNodeInformer(a.client, 0, cache.Indexers{})
@@ -178,8 +179,20 @@ func (a *Autoscaler) Start(ctx context.Context) {
 			return
 		}
 		if key == watchTemplate {
-			if err := a.templateRenderer.StartWatching(ctx); err != nil {
-				logger.L().Error("failed to start template file watcher, retrying", helpers.Error(err))
+			if !watchRegistered {
+				if err := a.templateRenderer.StartWatching(ctx); err != nil {
+					logger.L().Error("failed to start template file watcher, retrying", helpers.Error(err))
+					queue.AddRateLimited(key)
+					queue.Done(key)
+					continue
+				}
+				watchRegistered = true
+				queue.Forget(key)
+			}
+			// Catch up on writes made before the directory was watched. Retry
+			// a failed reload with the existing watch still attached.
+			if err := a.templateRenderer.ReloadTemplate(); err != nil {
+				logger.L().Error("failed to reload template after watch registration, retrying", helpers.Error(err))
 				queue.AddRateLimited(key)
 			} else {
 				queue.Forget(key)

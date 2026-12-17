@@ -609,3 +609,47 @@ func TestAutoscalerRetriesTemplateWatch(t *testing.T) {
 		t.Logf("rendered node-agent:%s without restarting", tag)
 	}
 }
+
+func TestAutoscalerReloadsTemplatePublishedDuringWatchBackoff(t *testing.T) {
+	a, client := coverageAutoscaler(t, coverageNode("node", "m5.large", true))
+	path := a.config.TemplatePath
+	dir := filepath.Dir(path)
+	// Prepare image B off to the side. Restore the entire directory in one
+	// step so registration cannot succeed before B is already mounted.
+	replacement := filepath.Join(t.TempDir(), "replacement")
+	require.NoError(t, os.Mkdir(replacement, 0700))
+	content := strings.Replace(reconcileTestTemplate, "node-agent:test", "node-agent:replacement", 1)
+	require.NoError(t, os.WriteFile(filepath.Join(replacement, filepath.Base(path)), []byte(content), 0600))
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Remove(dir))
+
+	done := make(chan struct{})
+	go func() { defer close(done); a.Start(t.Context()) }()
+	t.Cleanup(func() {
+		a.Stop()
+		require.Eventually(t, func() bool {
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		}, 3*time.Second, 10*time.Millisecond, "Start did not drain")
+	})
+
+	// Only the cached template is available for the first reconciliation.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		ds, err := client.AppsV1().DaemonSets("kubescape").Get(t.Context(), "node-agent-m5-large", metav1.GetOptions{})
+		require.NoError(c, err)
+		require.Equal(c, "quay.io/kubescape/node-agent:test", ds.Spec.Template.Spec.Containers[0].Image)
+	}, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, os.Rename(replacement, dir))
+	t.Log("published node-agent:replacement before registration recovered; no further writes")
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		ds, err := a.templateRenderer.RenderDaemonSet(NodeGroup{}, CalculatedResources{})
+		require.NoError(c, err)
+		require.Equal(c, "quay.io/kubescape/node-agent:replacement", ds.Spec.Template.Spec.Containers[0].Image)
+	}, 5*time.Second, 50*time.Millisecond)
+	t.Log("rendered node-agent:replacement without a follow-up file event")
+}
