@@ -546,7 +546,7 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 		if resp != nil && resp.Body != nil {
 			resp.Body.Close()
 		}
-		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %s", command.GetImageTag(), err.Error())
+		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %w", command.GetImageTag(), err)
 	}
 	if resp == nil {
 		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: 'empty response'", command.GetImageTag())
