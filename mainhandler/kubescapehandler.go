@@ -271,7 +271,7 @@ func (actionHandler *ActionHandler) kubescapeScan(ctx context.Context) error {
 		data := &kubescapeResponseData{scanID: scanID, sessionObj: actionHandler.sessionObj}
 		if retry, delay := HandleKubescapeResponse(ctx, actionHandler.config, data); retry {
 			commandResponseData := createNewCommandResponseData(KubescapeResponse, HandleKubescapeResponse, data, delay)
-			insertNewCommandResponseData(actionHandler.commandResponseChannel, commandResponseData)
+			insertNewCommandResponseData(ctx, actionHandler.commandResponseChannel, commandResponseData)
 		}
 		return nil
 	}

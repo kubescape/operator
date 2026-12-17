@@ -236,6 +236,9 @@ fails, so the pod restarts instead of running with no issuer.
   sources to the CNI; if the gateway pods use the host network, admit the
   node addresses instead.
 - The Service `serviceName` with `issuerPort`, and the RBAC listed above.
+- An operator image released after v0.2.279. v0.2.279 has neither the CA nor
+  the trust webhook (#626), nor the in-cluster names and issuer-name checks
+  (#647, #648), nor the refresh shutdown fix (#654).
 
 ## Tests
 
