@@ -32,15 +32,15 @@ var (
 // SBOMWatch watches and processes changes on SBOMs
 func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
 	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
+	defer eventQueue.Stop()
+
 	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
-	sbomEvents := make(<-chan watch.Event)
+	var sbomEvents <-chan watch.Event
 
 	// The watcher is considered unavailable by default
-	sbomWatcherUnavailable := make(chan struct{})
-	go func() {
-		sbomWatcherUnavailable <- struct{}{}
-	}()
+	sbomWatcherUnavailable := make(chan struct{}, 1)
+	sbomWatcherUnavailable <- struct{}{}
 
 	// SBOM watcher needs pods to build a map of <image ID> : set of <wlid>
 	watchOpts := metav1.ListOptions{
@@ -62,15 +62,26 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 	// is down and backs off for the retry interval to not produce
 	// unnecessary events
 	notifyWatcherDown := func(watcherDownCh chan<- struct{}) {
-		go func() { watcherDownCh <- struct{}{} }()
-		time.Sleep(retryInterval)
+		select {
+		case watcherDownCh <- struct{}{}:
+		default:
+		}
+		timer := time.NewTimer(retryInterval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
 	}
 
 	// get the initial SBOMs
 	if err := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 		return wh.storageClient.SpdxV1beta1().SBOMSyfts("").List(ctx, opts)
 	}).EachListItem(ctx, metav1.ListOptions{}, func(obj runtime.Object) error {
-		sbom := obj.(*spdxv1beta1.SBOMSyft)
+		sbom, ok := obj.(*spdxv1beta1.SBOMSyft)
+		if !ok {
+			return nil
+		}
 		// simulate "add" event
 		eventQueue.Enqueue(watch.Event{
 			Type:   watch.Added,
@@ -82,8 +93,16 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 	}
 
 	var watcher watch.Interface
+	defer func() {
+		if watcher != nil {
+			watcher.Stop()
+		}
+	}()
+
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		// FIXME select processes the events randomly, so we might see the SBOM event before the pod event
 		case event := <-wh.eventQueue.ResultChan: // this is the event queue for pods
 			// skip non-pod objects
@@ -134,7 +153,7 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 			}
 
 			var err error
-			watcher, err = wh.getSBOMWatcher()
+			watcher, err = wh.getSBOMWatcher(ctx)
 			if err != nil {
 				notifyWatcherDown(sbomWatcherUnavailable)
 			} else {
@@ -249,9 +268,9 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 	}
 }
 
-func (wh *WatchHandler) getSBOMWatcher() (watch.Interface, error) {
+func (wh *WatchHandler) getSBOMWatcher(ctx context.Context) (watch.Interface, error) {
 	// no need to support ExcludeNamespaces and IncludeNamespaces since node-agent will respect them as well
-	return wh.storageClient.SpdxV1beta1().SBOMSyfts("").Watch(context.Background(), metav1.ListOptions{})
+	return wh.storageClient.SpdxV1beta1().SBOMSyfts("").Watch(ctx, metav1.ListOptions{})
 }
 
 func hashFromImageID(imageID string) string {
