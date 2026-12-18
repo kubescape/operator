@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -29,17 +30,22 @@ import (
 // ContainerProfileWatch watches and processes changes on ContainerProfile resources
 func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
 	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
-	defer eventQueue.Stop()
-
 	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
 	var apEvents <-chan watch.Event
 
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		wh.handleContainerProfileEvents(ctx, eventQueue, cmdCh, errorCh)
+	}()
+	defer wg.Wait()
+	defer eventQueue.Stop()
+
 	// The watcher is considered unavailable by default
 	apWatcherUnavailable := make(chan struct{}, 1)
 	apWatcherUnavailable <- struct{}{}
-
-	go wh.HandleContainerProfileEvents(eventQueue, cmdCh, errorCh)
 
 	// notifyWatcherDown notifies the appropriate channel that the watcher
 	// is down and backs off for the retry interval to not produce
@@ -122,15 +128,26 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 }
 
 func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
+	wh.handleContainerProfileEvents(context.Background(), eventQueue, producedCommands, errorCh)
+}
+
+func (wh *WatchHandler) handleContainerProfileEvents(ctx context.Context, eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	defer close(errorCh)
 
 	// This handler outlives individual watch connections.
 	lastSentVersion := make(map[types.UID]string)
 
 	for e := range eventQueue.ResultChan {
+		if ctx.Err() != nil {
+			return
+		}
 		obj, ok := e.Object.(*spdxv1beta1.ContainerProfile)
 		if !ok {
-			errorCh <- ErrUnsupportedObject
+			select {
+			case errorCh <- ErrUnsupportedObject:
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 
@@ -181,7 +198,10 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			}
 		}
 
-		wh.sendContainerProfileCommand(obj, pod, producedCommands)
+		wh.sendContainerProfileCommand(ctx, obj, pod, producedCommands)
+		if ctx.Err() != nil {
+			return
+		}
 		if versioned {
 			lastSentVersion[obj.UID] = obj.ResourceVersion
 		}
@@ -189,7 +209,7 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 }
 
 // sendContainerProfileCommand asks kubevuln to scan the profile, passing the pod when there is one.
-func (wh *WatchHandler) sendContainerProfileCommand(obj *spdxv1beta1.ContainerProfile, pod *corev1.Pod, producedCommands chan<- *apis.Command) {
+func (wh *WatchHandler) sendContainerProfileCommand(ctx context.Context, obj *spdxv1beta1.ContainerProfile, pod *corev1.Pod, producedCommands chan<- *apis.Command) {
 	// assemble command arguments
 	args := map[string]interface{}{
 		utils.ArgsName:      obj.Name,
@@ -207,7 +227,10 @@ func (wh *WatchHandler) sendContainerProfileCommand(obj *spdxv1beta1.ContainerPr
 	}
 	// send command
 	logger.L().Info("scanning container profile", helpers.String("wlid", cmd.Wlid), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace))
-	producedCommands <- cmd
+	select {
+	case producedCommands <- cmd:
+	case <-ctx.Done():
+	}
 }
 
 // nodeExists reports whether the Node a host profile was learned on is still present.
