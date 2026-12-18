@@ -32,10 +32,11 @@ type OperatorCommandDetails struct {
 }
 
 type patchStatus struct {
-	errors  []error
-	success bool
-	pending bool
-	payload []byte
+	errors    []error
+	success   bool
+	pending   bool
+	unstarted bool
+	payload   []byte
 }
 
 func WithPayload(payload []byte) func(*patchStatus) {
@@ -78,6 +79,14 @@ func WithPending() func(*patchStatus) {
 	}
 }
 
+// WithUnstarted marks a command as claimed by the operator without marking it started or completed.
+func WithUnstarted() func(*patchStatus) {
+	return func(s *patchStatus) {
+		s.unstarted = true
+		s.pending = true
+	}
+}
+
 func (s *SessionObj) SetOperatorCommandStatus(ctx context.Context, options ...func(*patchStatus)) error {
 	// if the command was not created by an OperatorCommand CRD, do nothing
 	if s == nil || s.ParentCommandDetails == nil || s.ParentCommandDetails.Command == nil ||
@@ -101,10 +110,12 @@ func (s *SessionObj) SetOperatorCommandStatus(ctx context.Context, options ...fu
 
 	status := v1alpha1.OperatorCommandStatus{
 		Executer:  "operator",
-		Started:   true,
-		StartedAt: &metav1.Time{Time: s.ParentCommandDetails.StartedAt},
+		Started:   !ps.unstarted,
 		Completed: !ps.pending,
 		Payload:   ps.payload,
+	}
+	if !ps.unstarted {
+		status.StartedAt = &metav1.Time{Time: s.ParentCommandDetails.StartedAt}
 	}
 	if !ps.pending {
 		status.CompletedAt = &metav1.Time{Time: time.Now()}

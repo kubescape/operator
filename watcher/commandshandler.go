@@ -89,6 +89,11 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 	if err := utils.InvokeJobWithContext(ctx, ch.pool, l); err != nil {
 		// Leave unsubmitted commands pending for the next startup list.
 		if ctx.Err() != nil {
+			if !opcmd.Status.Started && opcmd.Status.Executer != "operator" {
+				patchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				sessionObj.SetOperatorCommandStatus(patchCtx, utils.WithUnstarted())
+			}
 			return
 		}
 		logger.L().Ctx(ctx).Error("failed to invoke job", helpers.String("ID", cmd.GetID()), helpers.String("command", fmt.Sprintf("%v", cmd)), helpers.Error(err))
