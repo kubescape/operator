@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const (
@@ -451,4 +452,106 @@ func TestSBOMWatch_LearnsWorkloadsWithoutBackend(t *testing.T) {
 	assert.Eventuallyf(t, func() bool {
 		return wh.ImageToContainerData.Get(testImageHashOnly).Wlid != ""
 	}, 3*time.Second, 20*time.Millisecond, "the Wlid of image %s was never learned from its pod", testImageHashOnly)
+}
+
+func TestSBOMWatchStopsOnContextCancel(t *testing.T) {
+	wh := newTestHandler(t)
+	wh.eventQueue = NewCooldownQueueWithParams(50*time.Millisecond, 10*time.Millisecond)
+	t.Cleanup(wh.eventQueue.Stop)
+
+	fakeWatcher := watch.NewFake()
+	watchStarted := make(chan struct{})
+	wh.storageClient.(*kssfake.Clientset).PrependWatchReactor("sbomsyfts", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		close(watchStarted)
+		return true, fakeWatcher, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.SBOMWatch(ctx, nil)
+	}()
+
+	select {
+	case <-watchStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for SBOM watch to start")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SBOMWatch did not exit after context cancellation")
+	}
+
+	assert.True(t, fakeWatcher.IsStopped(), "expected SBOM watcher to be stopped on context cancellation")
+}
+
+func TestHandleSBOMEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
+	wh := newTestHandler(t)
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{
+		ContainerName: testContainerName,
+		Wlid:          testWlid,
+	})
+
+	sbom := &spdxv1beta1.SBOMSyft{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nginx-sbom",
+			Namespace: "default",
+			Annotations: map[string]string{
+				helpersv1.ImageIDMetadataKey:  testImageID,
+				helpersv1.ImageTagMetadataKey: testImageTag,
+			},
+		},
+	}
+
+	t.Run("blocked command send", func(t *testing.T) {
+		events := make(chan watch.Event, 1)
+		events <- watch.Event{Type: watch.Added, Object: sbom}
+		cmdCh := make(chan *apis.Command) // unbuffered, no receiver
+		errCh := make(chan error)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wh.handleSBOMEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleSBOMEvents remained blocked on command send after context cancellation")
+		}
+	})
+
+	t.Run("blocked error send", func(t *testing.T) {
+		events := make(chan watch.Event, 1)
+		events <- watch.Event{Type: watch.Added, Object: &corev1.Pod{}}
+		cmdCh := make(chan *apis.Command)
+		errCh := make(chan error) // unbuffered, no receiver
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wh.handleSBOMEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleSBOMEvents remained blocked on error send after context cancellation")
+		}
+	})
 }
