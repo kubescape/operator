@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -32,11 +33,13 @@ var (
 // SBOMWatch watches and processes changes on SBOMs
 func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
 	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
-	defer eventQueue.Stop()
-
 	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
 	var sbomEvents <-chan watch.Event
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer eventQueue.Stop()
 
 	// The watcher is considered unavailable by default
 	sbomWatcherUnavailable := make(chan struct{}, 1)
@@ -56,7 +59,11 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 	go wh.watchRetry(ctx, watchOpts)
 
 	// start watching SBOMs
-	go wh.HandleSBOMEvents(eventQueue, cmdCh, errorCh)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		wh.handleSBOMEvents(ctx, eventQueue, cmdCh, errorCh)
+	}()
 
 	// notifyWatcherDown notifies the appropriate channel that the watcher
 	// is down and backs off for the retry interval to not produce
@@ -167,12 +174,23 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 // HandleSBOMEvents passes SBOMSyft events to the SBOM observer, if any, and,
 // unless image scans are disabled, turns them into vulnerability scan commands.
 func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
+	wh.handleSBOMEvents(context.Background(), eventQueue, producedCommands, errorCh)
+}
+
+func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	defer close(errorCh)
 
 	for e := range eventQueue.ResultChan {
+		if ctx.Err() != nil {
+			return
+		}
 		obj, ok := e.Object.(*spdxv1beta1.SBOMSyft)
 		if !ok {
-			errorCh <- ErrUnsupportedObject
+			select {
+			case errorCh <- ErrUnsupportedObject:
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 
@@ -224,7 +242,11 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 						helpers.String("namespace", obj.ObjectMeta.Namespace),
 						helpers.String("imageID", containerData.ImageID),
 						helpers.Int("attempts", attempt))
-					errorCh <- err
+					select {
+					case errorCh <- err:
+					case <-ctx.Done():
+						return
+					}
 					continue
 				}
 				wh.sbomRetryAttempts.Set(key, attempt+1)
@@ -236,7 +258,13 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 					helpers.Int("attempt", attempt+1),
 					helpers.String("delay", delay.String()))
 				go func(ev watch.Event, d time.Duration) {
-					time.Sleep(d)
+					timer := time.NewTimer(d)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return
+					case <-timer.C:
+					}
 					if eventQueue.Closed() {
 						return
 					}
@@ -249,7 +277,11 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 				helpers.String("namespace", obj.ObjectMeta.Namespace),
 				helpers.Interface("annotations", obj.ObjectMeta.Annotations),
 				helpers.Error(err))
-			errorCh <- err
+			select {
+			case errorCh <- err:
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		// success: clear any retry bookkeeping for this SBOM
@@ -264,7 +296,11 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 		}
 		// send
 		logger.L().Info("scanning SBOM", helpers.String("wlid", cmd.Wlid), helpers.String("slug", containerData.Slug), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-		producedCommands <- cmd
+		select {
+		case producedCommands <- cmd:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
