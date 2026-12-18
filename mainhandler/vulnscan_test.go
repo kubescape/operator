@@ -17,6 +17,7 @@ import (
 
 	"github.com/armosec/armoapi-go/apis"
 	apitypes "github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -523,7 +524,7 @@ func TestScanRegistriesV2AndUpdateStatus_InvalidArgs(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	t.Run("missing registryInfo returns error without sending registry status", func(t *testing.T) {
+	t.Run("missing registryInfo with trusted registry ID sends Failed registry status", func(t *testing.T) {
 		exp := &recordingExporter{}
 		h := &ActionHandler{
 			config:   cfg,
@@ -531,7 +532,35 @@ func TestScanRegistriesV2AndUpdateStatus_InvalidArgs(t *testing.T) {
 			sessionObj: &utils.SessionObj{
 				Command: &apis.Command{
 					CommandName: apis.TypeScanRegistryV2,
-					Args:        map[string]interface{}{},
+					Args: map[string]interface{}{
+						identifiers.AttributeRegistryID: "reg-guid-standalone",
+					},
+				},
+			},
+		}
+
+		var scanErr error
+		require.NotPanics(t, func() {
+			scanErr = h.scanRegistriesV2AndUpdateStatus(context.Background())
+		})
+		require.Error(t, scanErr)
+		require.Len(t, exp.statuses, 1)
+		assert.Equal(t, "reg-guid-standalone", exp.statuses[0].guid)
+		assert.Equal(t, apitypes.Failed, exp.statuses[0].status)
+		assert.Contains(t, exp.statuses[0].statusMessage, apitypes.RegistryInfoArgKey)
+	})
+
+	t.Run("missing registryInfo with invalid trusted registry ID sends no registry status", func(t *testing.T) {
+		exp := &recordingExporter{}
+		h := &ActionHandler{
+			config:   cfg,
+			exporter: exp,
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					CommandName: apis.TypeScanRegistryV2,
+					Args: map[string]interface{}{
+						identifiers.AttributeRegistryID: "  ",
+					},
 				},
 			},
 		}
@@ -589,12 +618,26 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 		args               map[string]interface{}
 		withParentCommand  bool
 		wantRegistryStatus bool
+		wantRegistryGUID   string
 		wantOperatorPatch  bool
 		wantErrSubstring   string
 	}{
 		{
-			name:               "scheduled command without registryInfo reports neither registry status nor OperatorCommand status",
-			args:               map[string]interface{}{},
+			name: "scheduled command without registryInfo but with trusted registry ID sends Failed registry status",
+			args: map[string]interface{}{
+				identifiers.AttributeRegistryID: "reg-guid-scheduled",
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-scheduled",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   apitypes.RegistryInfoArgKey,
+		},
+		{
+			name: "scheduled command without registryInfo and invalid trusted registry ID reports no failure status",
+			args: map[string]interface{}{
+				identifiers.AttributeRegistryID: 42,
+			},
 			withParentCommand:  false,
 			wantRegistryStatus: false,
 			wantOperatorPatch:  false,
@@ -614,6 +657,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			},
 			withParentCommand:  false,
 			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-456",
 			wantOperatorPatch:  false,
 			wantErrSubstring:   apitypes.RegistrySecretNameArgKey,
 		},
@@ -624,6 +668,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			},
 			withParentCommand:  true,
 			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-789",
 			wantOperatorPatch:  true,
 			wantErrSubstring:   apitypes.RegistrySecretNameArgKey,
 		},
@@ -674,6 +719,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 
 			if tt.wantRegistryStatus {
 				require.Len(t, exp.statuses, 1)
+				assert.Equal(t, tt.wantRegistryGUID, exp.statuses[0].guid)
 				assert.Equal(t, apitypes.Failed, exp.statuses[0].status)
 				assert.Contains(t, exp.statuses[0].statusMessage, tt.wantErrSubstring)
 			} else {

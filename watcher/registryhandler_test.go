@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/armosec/armoapi-go/apis"
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/armosec/registryx/interfaces"
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/kubescape/backend/pkg/command"
@@ -127,6 +129,25 @@ func TestDeleteRegistryReportsTheFirstFailureAfterTryingEverything(t *testing.T)
 
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, map[string]bool{"secret": true, "configmap": false, "job": false, "cronjob": false}, remaining(t, client, "registry-a"), "the rest is still removed")
+}
+
+func TestGetCommandForConfigMap_IncludesStandaloneRegistryID(t *testing.T) {
+	registry := armotypes.AWSImageRegistry{
+		BaseContainerImageRegistry: armotypes.BaseContainerImageRegistry{
+			Provider:     armotypes.AWS,
+			GUID:         "reg-guid-configmap",
+			ResourceName: "registry-a",
+		},
+		RegistryURI: "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+	}
+
+	body, err := getCommandForConfigMap(&registry, registry.GetBase().ResourceName)
+	require.NoError(t, err)
+
+	var commands apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(body), &commands))
+	require.Len(t, commands.Commands, 1)
+	assert.Equal(t, "reg-guid-configmap", commands.Commands[0].Args[identifiers.AttributeRegistryID])
 }
 
 func checkRegistryCommand(t *testing.T, name string) v1alpha1.OperatorCommand {

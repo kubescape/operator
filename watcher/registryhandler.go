@@ -10,6 +10,7 @@ import (
 
 	"github.com/armosec/armoapi-go/apis"
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/armosec/registryx/interfaces"
 	"github.com/armosec/registryx/registryclients"
 	"github.com/kubescape/backend/pkg/command"
@@ -447,6 +448,9 @@ func getCommandForConfigMap(imageRegistry armotypes.ContainerImageRegistry, reso
 	scanRegistryCommand.Args = map[string]interface{}{}
 	scanRegistryCommand.Args[armotypes.RegistryInfoArgKey] = *imageRegistry.GetBase()
 	scanRegistryCommand.Args[armotypes.RegistrySecretNameArgKey] = resourceName
+	// Keep a trustworthy registry identity outside the scan payload so the
+	// operator can report failures even when registryInfo is missing/malformed.
+	scanRegistryCommand.Args[identifiers.AttributeRegistryID] = imageRegistry.GetBase().GUID
 
 	scanRegistryCommands := apis.Commands{}
 	scanRegistryCommands.Commands = append(scanRegistryCommands.Commands, scanRegistryCommand)
