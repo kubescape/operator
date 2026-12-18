@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -318,4 +319,94 @@ func TestSaturatedAdmissionCanceledThenDelayedRestart(t *testing.T) {
 		t.Fatalf("unrelated stale command should not be replayed, got %s", extra)
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+func TestInvokeCommandUnstartedPatchFailure(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	busy, releaseBusy := context.WithCancel(context.Background())
+	defer releaseBusy()
+	pool, err := ants.NewPoolWithFunc(1, func(v any) {
+		if v == "busy" {
+			<-busy.Done()
+		}
+	}, ants.WithNonblocking(true))
+	require.NoError(t, err)
+	defer pool.Release()
+	require.NoError(t, pool.Invoke("busy"))
+
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	patchAttempts := 0
+	client.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchAttempts++
+		return true, nil, errors.New("apiserver unavailable")
+	})
+	k8sAPI := &k8sinterface.KubernetesApi{DynamicClient: client}
+
+	cmd := v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{Name: "scan-patch-fail", Namespace: "kubescape"},
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "guid-patch-fail",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        []byte(`{"commandName":"kubescapeScan"}`),
+		},
+	}
+
+	handler := &OperatorCommandsHandler{pool: pool, k8sAPI: k8sAPI, config: cfg}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.invokeCommand(ctx, cmd)
+	}()
+
+	require.Eventually(t, func() bool {
+		return pool.Waiting() == 0 && pool.Running() == 1
+	}, time.Second, time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("invokeCommand did not return after cancellation when PATCH failed")
+	}
+	assert.Equal(t, 1, patchAttempts)
+}
+
+func TestOperatorCommandsHandlerStartStopsOnCanceledContextWithoutDrainingBuffer(t *testing.T) {
+	pool, err := ants.NewPoolWithFunc(1, func(v any) {
+		t.Fatalf("unexpected job invocation on canceled context: %v", v)
+	})
+	require.NoError(t, err)
+	defer pool.Release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	handler := &OperatorCommandsHandler{
+		ctx:      ctx,
+		pool:     pool,
+		commands: make(chan v1alpha1.OperatorCommand, 1),
+	}
+	handler.commands <- v1alpha1.OperatorCommand{
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "buffered-after-cancel",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        []byte(`{"commandName":"kubescapeScan"}`),
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.Start()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Start did not exit promptly when context was already canceled")
+	}
+	assert.Len(t, handler.commands, 1, "buffered command should not be consumed after context cancellation")
 }

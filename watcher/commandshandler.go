@@ -46,6 +46,10 @@ func (ch *OperatorCommandsHandler) Start() {
 	logger.L().Info("starting OperatorCommandsHandler")
 
 	for {
+		if ch.ctx.Err() != nil {
+			logger.L().Ctx(ch.ctx).Info("OperatorCommandsHandler: context done")
+			return
+		}
 		select {
 		case cmd := <-ch.commands:
 			if cmd.Spec.CommandType != string(command.OperatorCommandTypeOperatorAPI) {
@@ -92,7 +96,9 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 			if !opcmd.Status.Started && opcmd.Status.Executer != "operator" {
 				patchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				sessionObj.SetOperatorCommandStatus(patchCtx, utils.WithUnstarted())
+				if patchErr := sessionObj.SetOperatorCommandStatus(patchCtx, utils.WithUnstarted()); patchErr != nil {
+					logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", opcmd.Spec.GUID), helpers.Error(patchErr))
+				}
 			}
 			return
 		}
