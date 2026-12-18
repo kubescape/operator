@@ -64,9 +64,10 @@ func (resthandler *HTTPHandler) HandleActionRequest(ctx context.Context, receive
 			continue
 		}
 		l := utils.Job{}
-		l.SetContext(ctx)
+		// Only admission follows the request lifetime. Accepted jobs run asynchronously.
+		l.SetContext(context.WithoutCancel(ctx))
 		l.SetObj(*sessionObj)
-		if err := resthandler.pool.Invoke(l); err != nil {
+		if err := utils.InvokeJobWithContext(ctx, resthandler.pool, l); err != nil {
 			logger.L().Ctx(ctx).Error("failed to invoke job", helpers.String("ID", c.GetID()), helpers.Error(err))
 			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
 			errs = append(errs, err)
@@ -103,7 +104,7 @@ func (resthandler *HTTPHandler) ActionRequest(w http.ResponseWriter, r *http.Req
 	if err == nil {
 		switch r.Method {
 		case http.MethodPost:
-			err = resthandler.HandleActionRequest(context.WithoutCancel(r.Context()), readBuffer)
+			err = resthandler.HandleActionRequest(r.Context(), readBuffer)
 		default:
 			httpStatus = http.StatusMethodNotAllowed
 			err = fmt.Errorf("method '%s' not allowed", r.Method)
