@@ -17,15 +17,18 @@ import (
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	instanceidhandlerv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -356,5 +359,43 @@ func TestGetNamespaces(t *testing.T) {
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []string{"kube-system", "default"}, namespaces)
 	})
+}
+
+func TestWaitForWatchersBoundedShutdown(t *testing.T) {
+	handler := &MainHandler{}
+	allowFinish := make(chan struct{})
+
+	handler.watchersWG.Add(1)
+	go func() {
+		defer handler.watchersWG.Done()
+		<-allowFinish
+	}()
+
+	assert.False(t, handler.WaitForWatchers(25*time.Millisecond), "WaitForWatchers must time out while watcher goroutine is still finishing")
+
+	close(allowFinish)
+	assert.True(t, handler.WaitForWatchers(time.Second), "WaitForWatchers must succeed once watcher goroutine completes")
+}
+
+func TestHandleWatchersShutdownJoinsCommandHandler(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	pool, err := ants.NewPoolWithFunc(1, func(any) {})
+	require.NoError(t, err)
+	defer pool.Release()
+
+	dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	handler := &MainHandler{
+		eventWorkerPool: pool,
+		k8sAPI:          &k8sinterface.KubernetesApi{DynamicClient: dynClient},
+		config:          cfg,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	handler.HandleWatchers(ctx)
+	cancel()
+
+	assert.True(t, handler.WaitForWatchers(time.Second), "HandleWatchers command handler should exit cleanly on shutdown")
 }
 
