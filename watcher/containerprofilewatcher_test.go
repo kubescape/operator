@@ -775,7 +775,7 @@ func TestContainerProfileWatch_ContextCancellation(t *testing.T) {
 		KubernetesClient: k8sfake.NewClientset(),
 		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
 	}
-	storageClient := kssfake.NewSimpleClientset()
+	storageClient := kssfake.NewClientset()
 
 	watcher := &trackingContainerProfileWatcher{FakeWatcher: watch.NewFake()}
 	watchStarted := make(chan struct{})
@@ -821,7 +821,7 @@ func TestContainerProfileWatch_ContextCancellationDuringRetry(t *testing.T) {
 		KubernetesClient: k8sfake.NewClientset(),
 		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
 	}
-	storageClient := kssfake.NewSimpleClientset()
+	storageClient := kssfake.NewClientset()
 
 	watchAttempted := make(chan struct{})
 	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
@@ -890,7 +890,7 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 		KubernetesClient: k8sClient,
 		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
 	}
-	storageClient := kssfake.NewSimpleClientset()
+	storageClient := kssfake.NewClientset()
 
 	watcher := &trackingContainerProfileWatcher{FakeWatcher: watch.NewFake()}
 	watchStarted := make(chan struct{})
@@ -1008,7 +1008,7 @@ func TestHandleContainerProfileEvents_ContextCancellation(t *testing.T) {
 		KubernetesClient: k8sClient,
 		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
 	}
-	wh := NewWatchHandler(operatorConfig, k8sAPI, kssfake.NewSimpleClientset(), nil)
+	wh := NewWatchHandler(operatorConfig, k8sAPI, kssfake.NewClientset(), nil)
 
 	profile := &spdxv1beta1.ContainerProfile{
 		ObjectMeta: metav1.ObjectMeta{

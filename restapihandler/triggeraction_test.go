@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -132,4 +133,63 @@ func TestDisplayReceivedCommand(t *testing.T) {
 		assert.Contains(t, string(logged), "kubescapeScan")
 		assert.NotContains(t, string(logged), "secret-token-value")
 	})
+}
+
+func TestActionRequestSaturatedPool(t *testing.T) {
+	for _, tc := range []string{"capacity returns", "request canceled"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				busy, release := context.WithCancel(t.Context())
+				defer release()
+				jobs := make(chan utils.Job, 1)
+				pool, err := ants.NewPoolWithFunc(1, func(v any) {
+					if v == "busy" {
+						<-busy.Done()
+						return
+					}
+					jobs <- v.(utils.Job)
+				}, ants.WithNonblocking(true))
+				require.NoError(t, err)
+				defer pool.Release()
+				require.NoError(t, pool.Invoke("busy"))
+
+				handler := NewHTTPHandler(pool, telemetryConfig{})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/triggerAction", strings.NewReader(`{"commands":[{"commandName":"kubescapeScan"}]}`))
+				w := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					handler.ActionRequest(w, req)
+				}()
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("submission returned while the only worker was busy")
+				default:
+				}
+				if tc == "request canceled" {
+					cancel()
+				} else {
+					release()
+				}
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("request did not return")
+				}
+				synctest.Wait()
+				if tc == "request canceled" {
+					assert.Contains(t, w.Body.String(), context.Canceled.Error())
+					assert.Empty(t, jobs)
+				} else {
+					assert.Equal(t, http.StatusOK, w.Code)
+					require.Len(t, jobs, 1)
+					job := <-jobs
+					assert.Equal(t, apis.TypeRunKubescape, job.Obj().Command.CommandName)
+				}
+			})
+		})
+	}
 }

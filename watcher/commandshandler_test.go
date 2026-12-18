@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -66,102 +67,127 @@ func TestInvokeCommandCarriesTheJobTrackingOfTheBody(t *testing.T) {
 	}
 }
 
-func TestInvokeCommandPoolRejectionUpdatesCommandStatus(t *testing.T) {
-	tests := []struct {
-		name        string
-		setupPool   func(t *testing.T) *ants.PoolWithFunc
-		expectedErr string
-	}{
-		{
-			name: "closed worker pool",
-			setupPool: func(t *testing.T) *ants.PoolWithFunc {
-				p, err := ants.NewPoolWithFunc(1, func(i interface{}) {})
-				require.NoError(t, err)
-				p.Release()
-				return p
-			},
-			expectedErr: ants.ErrPoolClosed.Error(),
+func TestInvokeCommandClosedPoolUpdatesCommandStatus(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	pool, err := ants.NewPoolWithFunc(1, func(any) {})
+	require.NoError(t, err)
+	pool.Release()
+
+	dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	var patchedRaw []byte
+	dynClient.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchAction, ok := action.(clienttesting.PatchAction)
+		require.True(t, ok)
+		assert.Equal(t, "status", patchAction.GetSubresource())
+		assert.Equal(t, "kubescape", patchAction.GetNamespace())
+		assert.Equal(t, "test-cmd", patchAction.GetName())
+		patchedRaw = patchAction.GetPatch()
+		return true, nil, nil
+	})
+
+	k8sAPI := &k8sinterface.KubernetesApi{
+		DynamicClient: dynClient,
+	}
+
+	handler := &OperatorCommandsHandler{
+		ctx:    context.Background(),
+		pool:   pool,
+		config: cfg,
+		k8sAPI: k8sAPI,
+	}
+
+	body, err := json.Marshal(apis.Command{CommandName: apis.TypeRunKubescape})
+	require.NoError(t, err)
+
+	opcmd := v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-cmd",
+			Namespace: "kubescape",
 		},
-		{
-			name: "overloaded non-blocking worker pool",
-			setupPool: func(t *testing.T) *ants.PoolWithFunc {
-				blockCh := make(chan struct{})
-				t.Cleanup(func() { close(blockCh) })
-				p, err := ants.NewPoolWithFunc(1, func(i interface{}) {
-					<-blockCh
-				}, ants.WithNonblocking(true))
-				require.NoError(t, err)
-				t.Cleanup(p.Release)
-				// Occupy the single worker
-				err = p.Invoke(utils.Job{})
-				require.NoError(t, err)
-				return p
-			},
-			expectedErr: ants.ErrPoolOverload.Error(),
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "guid-pool-rejection",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        body,
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
-			require.NoError(t, err)
+	handler.invokeCommand(context.Background(), opcmd)
 
-			pool := tt.setupPool(t)
+	require.NotEmpty(t, patchedRaw, "expected OperatorCommand status to be patched on pool rejection")
 
-			dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-			var patchedRaw []byte
-			dynClient.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
-				patchAction, ok := action.(clienttesting.PatchAction)
-				require.True(t, ok)
-				assert.Equal(t, "status", patchAction.GetSubresource())
-				assert.Equal(t, "kubescape", patchAction.GetNamespace())
-				assert.Equal(t, "test-cmd", patchAction.GetName())
-				patchedRaw = patchAction.GetPatch()
-				return true, nil, nil
+	var statusPatch struct {
+		Status v1alpha1.OperatorCommandStatus `json:"status"`
+	}
+	err = json.Unmarshal(patchedRaw, &statusPatch)
+	require.NoError(t, err)
+
+	assert.True(t, statusPatch.Status.Started)
+	assert.True(t, statusPatch.Status.Completed)
+	assert.Equal(t, "operator", statusPatch.Status.Executer)
+	require.NotNil(t, statusPatch.Status.Error)
+	assert.Contains(t, statusPatch.Status.Error.Message, "failed to queue command for execution")
+	assert.Contains(t, statusPatch.Status.Error.Message, ants.ErrPoolClosed.Error())
+}
+
+func TestInvokeCommandSaturatedPool(t *testing.T) {
+	for _, tc := range []string{"capacity returns", "shutdown"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				busy, release := context.WithCancel(t.Context())
+				defer release()
+				jobs := make(chan string, 1)
+				pool, err := ants.NewPoolWithFunc(1, func(v any) {
+					if v == "busy" {
+						<-busy.Done()
+						return
+					}
+					job := v.(utils.Job)
+					jobs <- job.Obj().JobID
+				}, ants.WithNonblocking(true))
+				require.NoError(t, err)
+				defer pool.Release()
+				require.NoError(t, pool.Invoke("busy"))
+
+				client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+				handler := &OperatorCommandsHandler{pool: pool, k8sAPI: &k8sinterface.KubernetesApi{DynamicClient: client}}
+				cmd := v1alpha1.OperatorCommand{
+					ObjectMeta: metav1.ObjectMeta{Name: "scan", Namespace: "kubescape"},
+					Spec:       v1alpha1.OperatorCommandSpec{GUID: "scan", Body: []byte(`{"commandName":"kubescapeScan"}`)},
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					handler.invokeCommand(ctx, cmd)
+				}()
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("submission returned while the only worker was busy")
+				default:
+				}
+				if tc == "shutdown" {
+					cancel()
+				} else {
+					release()
+				}
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("command admission did not return")
+				}
+				synctest.Wait()
+				assert.Zero(t, len(client.Actions()), "a waiting command must not be marked completed")
+				if tc == "shutdown" {
+					assert.Empty(t, jobs)
+				} else {
+					require.Len(t, jobs, 1)
+					assert.Equal(t, "scan", <-jobs)
+				}
 			})
-
-			k8sAPI := &k8sinterface.KubernetesApi{
-				DynamicClient: dynClient,
-			}
-
-			handler := &OperatorCommandsHandler{
-				ctx:    context.Background(),
-				pool:   pool,
-				config: cfg,
-				k8sAPI: k8sAPI,
-			}
-
-			body, err := json.Marshal(apis.Command{CommandName: apis.TypeRunKubescape})
-			require.NoError(t, err)
-
-			opcmd := v1alpha1.OperatorCommand{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cmd",
-					Namespace: "kubescape",
-				},
-				Spec: v1alpha1.OperatorCommandSpec{
-					GUID:        "guid-pool-rejection",
-					CommandType: string(command.OperatorCommandTypeOperatorAPI),
-					Body:        body,
-				},
-			}
-
-			handler.invokeCommand(context.Background(), opcmd)
-
-			require.NotEmpty(t, patchedRaw, "expected OperatorCommand status to be patched on pool rejection")
-
-			var statusPatch struct {
-				Status v1alpha1.OperatorCommandStatus `json:"status"`
-			}
-			err = json.Unmarshal(patchedRaw, &statusPatch)
-			require.NoError(t, err)
-
-			assert.True(t, statusPatch.Status.Started)
-			assert.True(t, statusPatch.Status.Completed)
-			assert.Equal(t, "operator", statusPatch.Status.Executer)
-			require.NotNil(t, statusPatch.Status.Error)
-			assert.Contains(t, statusPatch.Status.Error.Message, "failed to queue command for execution")
-			assert.Contains(t, statusPatch.Status.Error.Message, tt.expectedErr)
 		})
 	}
 }
