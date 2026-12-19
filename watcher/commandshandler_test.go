@@ -371,7 +371,73 @@ func TestInvokeCommandUnstartedPatchFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("invokeCommand did not return after cancellation when PATCH failed")
 	}
-	assert.Equal(t, 1, patchAttempts)
+	assert.Equal(t, unstartedPatchMaxAttempts, patchAttempts)
+}
+
+func TestInvokeCommandUnstartedPatchRetrySucceeds(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	busy, releaseBusy := context.WithCancel(context.Background())
+	defer releaseBusy()
+	pool, err := ants.NewPoolWithFunc(1, func(v any) {
+		if v == "busy" {
+			<-busy.Done()
+		}
+	}, ants.WithNonblocking(true))
+	require.NoError(t, err)
+	defer pool.Release()
+	require.NoError(t, pool.Invoke("busy"))
+
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	patchAttempts := 0
+	var patchedStatus v1alpha1.OperatorCommandStatus
+	client.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchAttempts++
+		if patchAttempts == 1 {
+			return true, nil, errors.New("transient apiserver error")
+		}
+		patchAction := action.(clienttesting.PatchAction)
+		var body struct {
+			Status v1alpha1.OperatorCommandStatus `json:"status"`
+		}
+		require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &body))
+		patchedStatus = body.Status
+		return true, nil, nil
+	})
+	k8sAPI := &k8sinterface.KubernetesApi{DynamicClient: client}
+
+	cmd := v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{Name: "scan-patch-retry", Namespace: "kubescape"},
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "guid-patch-retry",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        []byte(`{"commandName":"kubescapeScan"}`),
+		},
+	}
+
+	handler := &OperatorCommandsHandler{pool: pool, k8sAPI: k8sAPI, config: cfg}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.invokeCommand(ctx, cmd)
+	}()
+
+	require.Eventually(t, func() bool {
+		return pool.Waiting() == 0 && pool.Running() == 1
+	}, time.Second, time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("invokeCommand did not return after cancellation when PATCH retried")
+	}
+	assert.Equal(t, 2, patchAttempts)
+	assert.Equal(t, "operator", patchedStatus.Executer)
+	assert.False(t, patchedStatus.Started)
+	assert.False(t, patchedStatus.Completed)
 }
 
 func TestOperatorCommandsHandlerStartStopsOnCanceledContextWithoutDrainingBuffer(t *testing.T) {
