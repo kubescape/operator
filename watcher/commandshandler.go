@@ -15,6 +15,13 @@ import (
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
 	"github.com/panjf2000/ants/v2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+)
+
+const (
+	unstartedPatchTimeout     = 5 * time.Second
+	unstartedPatchMaxAttempts = 3
+	unstartedPatchRetryDelay  = 100 * time.Millisecond
 )
 
 type OperatorCommandsHandler struct {
@@ -46,6 +53,10 @@ func (ch *OperatorCommandsHandler) Start() {
 	logger.L().Info("starting OperatorCommandsHandler")
 
 	for {
+		if ch.ctx.Err() != nil {
+			logger.L().Ctx(ch.ctx).Info("OperatorCommandsHandler: context done")
+			return
+		}
 		select {
 		case cmd := <-ch.commands:
 			if cmd.Spec.CommandType != string(command.OperatorCommandTypeOperatorAPI) {
@@ -86,8 +97,42 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 	l.SetObj(*sessionObj)
 
 	// invoke the job - status will be updated in the job
-	if err := ch.pool.Invoke(l); err != nil {
+	if err := utils.InvokeJobWithContext(ctx, ch.pool, l); err != nil {
+		// Leave unsubmitted commands pending for the next startup list.
+		if ctx.Err() != nil {
+			if !opcmd.Status.Started && opcmd.Status.Executer != "operator" {
+				markCommandUnstarted(sessionObj, opcmd.Spec.GUID)
+			}
+			return
+		}
 		logger.L().Ctx(ctx).Error("failed to invoke job", helpers.String("ID", cmd.GetID()), helpers.String("command", fmt.Sprintf("%v", cmd)), helpers.Error(err))
 		sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(fmt.Errorf("failed to queue command for execution: %w", err)))
 	}
+}
+
+func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) {
+	patchCtx, cancel := context.WithTimeout(context.Background(), unstartedPatchTimeout)
+	defer cancel()
+
+	var patchErr error
+	backoff := unstartedPatchRetryDelay
+	for attempt := 1; attempt <= unstartedPatchMaxAttempts; attempt++ {
+		patchErr = sessionObj.SetOperatorCommandStatus(patchCtx, utils.WithUnstarted())
+		if patchErr == nil {
+			return
+		}
+		if attempt == unstartedPatchMaxAttempts || apierrors.IsNotFound(patchErr) {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-patchCtx.Done():
+			timer.Stop()
+			logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+	}
+	logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
 }

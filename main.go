@@ -311,6 +311,9 @@ func main() {
 
 	// Wait for shutdown signal
 	<-ctx.Done()
+	if !mainHandler.WaitForWatchers(6 * time.Second) {
+		logger.L().Warning("timed out waiting for watchers to shut down")
+	}
 }
 
 // displayBuildTag logs the running image version from the RELEASE environment variable.
