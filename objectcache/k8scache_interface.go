@@ -14,7 +14,7 @@ type KubernetesCacheImpl struct {
 }
 
 func (kc KubernetesCacheImpl) GetClientset() kubernetes.Interface {
-	return kc.kubernetesClient.KubernetesClient
+	return nil
 }
 
 func NewKubernetesCache(kubernetesClient *k8sinterface.KubernetesApi) *KubernetesCacheImpl {
