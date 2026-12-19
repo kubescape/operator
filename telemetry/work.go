@@ -27,7 +27,7 @@ func Kind(command string) string {
 	case "setKubescapeCronJob", "updateKubescapeCronJob", "deleteKubescapeCronJob", "setVulnScanCronJob", "updateVulnScanCronJob", "deleteVulnScanCronJob":
 		return "schedule"
 	case "operatorAction":
-		return "remediation"
+		return "other"
 	default:
 		return "other"
 	}
