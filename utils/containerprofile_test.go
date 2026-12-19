@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/armosec/armoapi-go/apis"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
@@ -294,7 +295,7 @@ func TestGetContainerProfileScanCommand(t *testing.T) {
 	cmd := GetContainerProfileScanCommand(profile, pod)
 	require.NotNil(t, cmd)
 	assert.Equal(t, "wlid://cluster-c/namespace-payments/deployment-api", cmd.Wlid)
-	assert.Equal(t, CommandScanContainerProfile, cmd.CommandName)
+	assert.Equal(t, apis.NotificationPolicyType(CommandScanContainerProfile), cmd.CommandName)
 	assert.Equal(t, "profile-1", cmd.Args[ArgsName])
 	assert.Equal(t, "payments", cmd.Args[ArgsNamespace])
 	assert.Same(t, pod, cmd.Args[ArgsPod])
