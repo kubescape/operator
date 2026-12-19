@@ -196,7 +196,7 @@ func IsNamespacedKind(kind string) bool {
 	case "deployment", "statefulset", "daemonset", "pod":
 		return true
 	default:
-		return false
+		return true
 	}
 }
 
