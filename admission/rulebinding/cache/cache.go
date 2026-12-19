@@ -177,7 +177,10 @@ func (c *RBCache) ListRulesForObject(ctx context.Context, object *unstructured.U
 
 func (c *RBCache) getNamespace(ctx context.Context, name string) (*corev1.Namespace, error) {
 	if c.namespaceLister != nil && c.namespaceInformer != nil && c.namespaceInformer.HasSynced() {
-		return c.namespaceLister.Get(name)
+		ns, err := c.namespaceLister.Get(name)
+		if err == nil || !k8serrors.IsNotFound(err) {
+			return ns, err
+		}
 	}
 	if c.k8sClient == nil || c.k8sClient.GetKubernetesClient() == nil {
 		return nil, nil

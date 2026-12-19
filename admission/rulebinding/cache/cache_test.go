@@ -557,9 +557,14 @@ func TestListRulesForObject_NamespaceSelectorCached(t *testing.T) {
 
 	assert.ElementsMatch(t, []string{"R2000", "R2001"}, ruleIDs(c.ListRulesForObject(ctx, podIn("prod"))))
 	assert.Empty(t, c.ListRulesForObject(ctx, podIn("staging")))
-	assert.Empty(t, c.ListRulesForObject(ctx, podIn("missing")))
 	assert.Zero(t, listCalls.Load(), "synced cache must not call Namespaces().List")
-	assert.Zero(t, getCalls.Load(), "synced cache must not call Namespaces().Get")
+	assert.Zero(t, getCalls.Load(), "synced cache hit must not call Namespaces().Get")
+
+	// Missing namespace falls back to a single Get (in case watch hasn't caught up yet).
+	assert.Empty(t, c.ListRulesForObject(ctx, podIn("missing")))
+	assert.Zero(t, listCalls.Load())
+	assert.Equal(t, int32(1), getCalls.Load())
+	getCalls.Store(0)
 
 	// Update namespace labels and verify the informer updates the cached result.
 	updatedStaging := stagingNS.DeepCopy()
@@ -580,7 +585,6 @@ func TestListRulesForObject_NamespaceSelectorCached(t *testing.T) {
 		return len(c.ListRulesForObject(ctx, podIn("prod"))) == 0
 	}, 5*time.Second, 10*time.Millisecond)
 	assert.Zero(t, listCalls.Load())
-	assert.Zero(t, getCalls.Load())
 }
 
 func TestListRulesForObject_NamespaceSelectorUnsyncedFallback(t *testing.T) {
