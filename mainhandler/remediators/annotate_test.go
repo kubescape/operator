@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -181,4 +182,134 @@ func TestAnnotateRevertDryRun(t *testing.T) {
 	assert.True(t, res.DryRun)
 	assert.False(t, res.Applied)
 	assert.Equal(t, []string{metav1.DryRunAll}, dryRun, "a dry-run revert must request server-side dry-run")
+}
+
+func TestAnnotatePlanOmitsEmptyOptionalAnnotations(t *testing.T) {
+	r := NewAnnotateRemediator(k8sfake.NewClientset())
+	plan, err := r.Plan(context.Background(), Request{
+		Target: Target{Kind: "Deployment", Namespace: "payments", Name: "api"},
+	})
+	require.NoError(t, err)
+
+	var parsed struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(plan.Patch), &parsed))
+	assert.Equal(t, map[string]string{AnnotationRemediated: "true"}, parsed.Metadata.Annotations)
+}
+
+func TestAnnotateApplyAndRevertControllerKinds(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		kind           string
+		obj            runtime.Object
+		getAnnotations func(*k8sfake.Clientset) (map[string]string, error)
+	}{
+		{
+			kind: "StatefulSet",
+			obj: &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "payments", Name: "workload", Annotations: map[string]string{"unrelated": "keep-me"},
+			}},
+			getAnnotations: func(c *k8sfake.Clientset) (map[string]string, error) {
+				o, err := c.AppsV1().StatefulSets("payments").Get(ctx, "workload", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				return o.Annotations, nil
+			},
+		},
+		{
+			kind: "DaemonSet",
+			obj: &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "payments", Name: "workload", Annotations: map[string]string{"unrelated": "keep-me"},
+			}},
+			getAnnotations: func(c *k8sfake.Clientset) (map[string]string, error) {
+				o, err := c.AppsV1().DaemonSets("payments").Get(ctx, "workload", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				return o.Annotations, nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.kind, func(t *testing.T) {
+			client := k8sfake.NewClientset(tc.obj)
+			r := NewAnnotateRemediator(client)
+			target := Target{Kind: tc.kind, Namespace: "payments", Name: "workload"}
+
+			plan, err := r.Plan(ctx, Request{
+				Target:     target,
+				Reason:     "C-0016",
+				FindingRef: "workloadconfigurationscansummaries/payments/workload",
+			})
+			require.NoError(t, err)
+			res, err := r.Apply(ctx, plan, false)
+			require.NoError(t, err)
+			assert.True(t, res.Applied)
+
+			annotations, err := tc.getAnnotations(client)
+			require.NoError(t, err)
+			assert.Equal(t, "true", annotations[AnnotationRemediated])
+			assert.Equal(t, "C-0016", annotations[AnnotationReason])
+			assert.Equal(t, "workloadconfigurationscansummaries/payments/workload", annotations[AnnotationFindingRef])
+			assert.Equal(t, "keep-me", annotations["unrelated"])
+
+			res, err = r.Revert(ctx, target, false)
+			require.NoError(t, err)
+			assert.True(t, res.Applied)
+
+			annotations, err = tc.getAnnotations(client)
+			require.NoError(t, err)
+			assert.NotContains(t, annotations, AnnotationRemediated)
+			assert.NotContains(t, annotations, AnnotationReason)
+			assert.NotContains(t, annotations, AnnotationFindingRef)
+			assert.Equal(t, "keep-me", annotations["unrelated"])
+		})
+	}
+}
+
+func TestAnnotateRevertRejectsUnsupportedKind(t *testing.T) {
+	r := NewAnnotateRemediator(k8sfake.NewClientset())
+	_, err := r.Revert(context.Background(), Target{Kind: "Service", Namespace: "payments", Name: "api"}, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported target kind")
+}
+
+func TestAnnotateRevertPropagatesNotFound(t *testing.T) {
+	r := NewAnnotateRemediator(k8sfake.NewClientset())
+	_, err := r.Revert(context.Background(), Target{Kind: "Deployment", Namespace: "payments", Name: "api"}, false)
+	require.Error(t, err)
+	assert.True(t, apierrors.IsNotFound(err), "caller relies on NotFound to skip vanished targets: %v", err)
+}
+
+func TestIsNamespacedKind(t *testing.T) {
+	tests := []struct {
+		name string
+		kind string
+		want bool
+	}{
+		{"deployment lowercase", "deployment", true},
+		{"Deployment mixed case", "Deployment", true},
+		{"DEPLOYMENT uppercase", "DEPLOYMENT", true},
+		{"statefulset", "statefulset", true},
+		{"StatefulSet", "StatefulSet", true},
+		{"daemonset", "daemonset", true},
+		{"DaemonSet", "DaemonSet", true},
+		{"pod", "pod", true},
+		{"Pod", "Pod", true},
+		{"node", "node", false},
+		{"service", "Service", false},
+		{"configmap", "ConfigMap", false},
+		{"empty", "", false},
+		{"leading whitespace", " deployment", false},
+		{"trailing whitespace", "deployment ", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsNamespacedKind(tt.kind))
+		})
+	}
 }
