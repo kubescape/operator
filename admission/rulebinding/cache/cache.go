@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"sync"
 
 	"github.com/goradd/maps"
 	"github.com/kubescape/go-logger"
@@ -12,10 +13,15 @@ import (
 	"github.com/kubescape/node-agent/pkg/watcher"
 	"github.com/kubescape/operator/admission/rulebinding"
 	"github.com/kubescape/operator/admission/rules"
+	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	coreinformers "k8s.io/client-go/informers/core/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	k8scache "k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -42,9 +48,19 @@ type RBCache struct {
 	// when true and rule bindings are ignored, return no rules for
 	// cluster-scoped objects. Set from the operator config.
 	excludeClusterObjects bool
+
+	namespaceInformer k8scache.SharedIndexInformer
+	namespaceLister   corelisters.NamespaceLister
+	startOnce         sync.Once
 }
 
 func NewCache(k8sClient k8sclient.K8sClientInterface, ruleCreator rules.RuleCreator, ignoreRuleBindings, excludeClusterObjects bool) *RBCache {
+	var nsInformer k8scache.SharedIndexInformer
+	var nsLister corelisters.NamespaceLister
+	if k8sClient != nil && k8sClient.GetKubernetesClient() != nil {
+		nsInformer = coreinformers.NewNamespaceInformer(k8sClient.GetKubernetesClient(), 0, k8scache.Indexers{})
+		nsLister = corelisters.NewNamespaceLister(nsInformer.GetIndexer())
+	}
 	return &RBCache{
 		k8sClient:             k8sClient,
 		ruleCreator:           ruleCreator,
@@ -52,7 +68,23 @@ func NewCache(k8sClient k8sclient.K8sClientInterface, ruleCreator rules.RuleCrea
 		watchResources:        resourcesToWatch(),
 		ignoreRuleBindings:    ignoreRuleBindings,
 		excludeClusterObjects: excludeClusterObjects,
+		namespaceInformer:     nsInformer,
+		namespaceLister:       nsLister,
 	}
+}
+
+// Start runs the namespace informer until ctx is canceled and waits for the
+// initial cache sync before returning.
+func (c *RBCache) Start(ctx context.Context) {
+	if c.namespaceInformer == nil {
+		return
+	}
+	c.startOnce.Do(func() {
+		go c.namespaceInformer.Run(ctx.Done())
+		if !k8scache.WaitForCacheSync(ctx.Done(), c.namespaceInformer.HasSynced) {
+			logger.L().Ctx(ctx).Warning("RBCache namespace informer stopped before initial sync")
+		}
+	})
 }
 
 func (c *RBCache) RefreshRules() {
@@ -85,6 +117,9 @@ func (c *RBCache) ListRulesForObject(ctx context.Context, object *unstructured.U
 
 	var rulesSlice []rules.RuleEvaluator
 	var rbNames []string
+	var cachedNS *corev1.Namespace
+	var nsErr error
+	nsFetched := false
 
 	for _, rb := range c.rbNameToRB.Values() {
 		rbName := uniqueName(&rb)
@@ -114,15 +149,15 @@ func (c *RBCache) ListRulesForObject(ctx context.Context, object *unstructured.U
 			logger.L().Error("failed to parse namespace selector", helpers.String("ruleBiding", uniqueName(&rb)), helpers.Error(err))
 			continue
 		}
-		nsSelectorStr := nsSelector.String()
-		if len(nsSelectorStr) != 0 {
-			// get related namespaces
-			namespaces, err := c.k8sClient.GetKubernetesClient().CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: nsSelectorStr})
-			if err != nil {
-				logger.L().Error("failed to list namespaces", helpers.String("ruleBiding", uniqueName(&rb)), helpers.String("nsSelector", nsSelectorStr), helpers.Error(err))
-				continue
+		if !nsSelector.Empty() {
+			if !nsFetched {
+				cachedNS, nsErr = c.getNamespace(ctx, object.GetNamespace())
+				nsFetched = true
+				if nsErr != nil && !k8serrors.IsNotFound(nsErr) {
+					logger.L().Error("failed to get namespace", helpers.String("namespace", object.GetNamespace()), helpers.Error(nsErr))
+				}
 			}
-			if !namespaceListHasName(namespaces, object.GetNamespace()) {
+			if nsErr != nil || cachedNS == nil || !nsSelector.Matches(labels.Set(cachedNS.Labels)) {
 				// namespace selectors dont match
 				continue
 			}
@@ -138,6 +173,16 @@ func (c *RBCache) ListRulesForObject(ctx context.Context, object *unstructured.U
 	}
 
 	return rulesSlice
+}
+
+func (c *RBCache) getNamespace(ctx context.Context, name string) (*corev1.Namespace, error) {
+	if c.namespaceLister != nil && c.namespaceInformer != nil && c.namespaceInformer.HasSynced() {
+		return c.namespaceLister.Get(name)
+	}
+	if c.k8sClient == nil || c.k8sClient.GetKubernetesClient() == nil {
+		return nil, nil
+	}
+	return c.k8sClient.GetKubernetesClient().CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
 }
 
 func (c *RBCache) AddNotifier(n *chan rulebindingmanager.RuleBindingNotify) {
