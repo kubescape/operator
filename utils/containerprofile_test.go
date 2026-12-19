@@ -1,11 +1,17 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestSkipContainerProfile(t *testing.T) {
@@ -148,4 +154,148 @@ func TestContainerProfileFilterNamespace(t *testing.T) {
 	assert.Equal(t, HostNamespace, ContainerProfileFilterNamespace("wlid://cluster-unknown/namespace-host/host-worker-1", "kubescape"))
 	assert.Equal(t, "payments", ContainerProfileFilterNamespace("wlid://cluster-c/namespace-payments/deployment-api", "payments"))
 	assert.Equal(t, "", ContainerProfileFilterNamespace("wlid://cluster-c/namespace-payments/deployment-api", ""))
+}
+
+func TestGetContainerProfileForRelevancyScan(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name        string
+		profile     *spdxv1beta1.ContainerProfile
+		slug        string
+		namespace   string
+		wantProfile bool
+	}{
+		{
+			name: "returns profile with valid annotations",
+			profile: &spdxv1beta1.ContainerProfile{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "profile-1",
+					Namespace: "payments",
+					Annotations: map[string]string{
+						helpersv1.StatusMetadataKey:     helpersv1.Learning,
+						helpersv1.InstanceIDMetadataKey: "instance-id",
+						helpersv1.WlidMetadataKey:       "wlid://cluster-c/namespace-payments/deployment-api",
+					},
+				},
+			},
+			slug:        "profile-1",
+			namespace:   "payments",
+			wantProfile: true,
+		},
+		{
+			name: "skips profile with report series annotation",
+			profile: &spdxv1beta1.ContainerProfile{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "profile-ts",
+					Namespace: "payments",
+					Annotations: map[string]string{
+						helpersv1.StatusMetadataKey:         helpersv1.Learning,
+						helpersv1.InstanceIDMetadataKey:     "instance-id",
+						helpersv1.WlidMetadataKey:           "wlid://cluster-c/namespace-payments/deployment-api",
+						helpersv1.ReportSeriesIdMetadataKey: "series-id",
+					},
+				},
+			},
+			slug:      "profile-ts",
+			namespace: "payments",
+		},
+		{
+			name: "skips profile with invalid status",
+			profile: &spdxv1beta1.ContainerProfile{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "profile-invalid-status",
+					Namespace: "payments",
+					Annotations: map[string]string{
+						helpersv1.StatusMetadataKey:     "unknown",
+						helpersv1.InstanceIDMetadataKey: "instance-id",
+						helpersv1.WlidMetadataKey:       "wlid://cluster-c/namespace-payments/deployment-api",
+					},
+				},
+			},
+			slug:      "profile-invalid-status",
+			namespace: "payments",
+		},
+		{
+			name: "skips profile missing InstanceID annotation",
+			profile: &spdxv1beta1.ContainerProfile{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "profile-missing-instance-id",
+					Namespace: "payments",
+					Annotations: map[string]string{
+						helpersv1.StatusMetadataKey: helpersv1.Learning,
+						helpersv1.WlidMetadataKey:   "wlid://cluster-c/namespace-payments/deployment-api",
+					},
+				},
+			},
+			slug:      "profile-missing-instance-id",
+			namespace: "payments",
+		},
+		{
+			name: "skips profile missing WLID annotation",
+			profile: &spdxv1beta1.ContainerProfile{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "profile-missing-wlid",
+					Namespace: "payments",
+					Annotations: map[string]string{
+						helpersv1.StatusMetadataKey:     helpersv1.Learning,
+						helpersv1.InstanceIDMetadataKey: "instance-id",
+					},
+				},
+			},
+			slug:      "profile-missing-wlid",
+			namespace: "payments",
+		},
+		{
+			name:      "returns nil when profile does not exist",
+			slug:      "missing-profile",
+			namespace: "payments",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := kssfake.NewSimpleClientset()
+			if tt.profile != nil {
+				_, err := client.SpdxV1beta1().ContainerProfiles(tt.profile.Namespace).Create(ctx, tt.profile, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			got := GetContainerProfileForRelevancyScan(ctx, client, tt.slug, tt.namespace)
+			if !tt.wantProfile {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tt.profile.Name, got.Name)
+			assert.Equal(t, tt.profile.Namespace, got.Namespace)
+			assert.Equal(t, tt.profile.Annotations, got.Annotations)
+		})
+	}
+}
+
+func TestGetContainerProfileScanCommand(t *testing.T) {
+	profile := &spdxv1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "profile-1",
+			Namespace: "payments",
+			Annotations: map[string]string{
+				helpersv1.WlidMetadataKey: "wlid://cluster-c/namespace-payments/deployment-api",
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "api-pod",
+			Namespace: "payments",
+		},
+	}
+
+	cmd := GetContainerProfileScanCommand(profile, pod)
+	require.NotNil(t, cmd)
+	assert.Equal(t, "wlid://cluster-c/namespace-payments/deployment-api", cmd.Wlid)
+	assert.Equal(t, CommandScanContainerProfile, cmd.CommandName)
+	assert.Equal(t, "profile-1", cmd.Args[ArgsName])
+	assert.Equal(t, "payments", cmd.Args[ArgsNamespace])
+	assert.Same(t, pod, cmd.Args[ArgsPod])
 }
