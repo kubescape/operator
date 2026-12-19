@@ -2,6 +2,7 @@ package mainhandler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/armosec/armoapi-go/apis"
 	"github.com/armosec/armoapi-go/identifiers"
+	"github.com/kubescape/backend/pkg/command"
+	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	instanceidhandlerv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
@@ -27,7 +30,10 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
@@ -397,5 +403,135 @@ func TestHandleWatchersShutdownJoinsCommandHandler(t *testing.T) {
 	cancel()
 
 	assert.True(t, handler.WaitForWatchers(time.Second), "HandleWatchers command handler should exit cleanly on shutdown")
+}
+
+func TestHandleWatchersShutdownWaitsForUnstartedMarkerPatch(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	busy, releaseBusy := context.WithCancel(context.Background())
+	defer releaseBusy()
+	pool, err := ants.NewPoolWithFunc(1, func(v any) {
+		if v == "busy" {
+			<-busy.Done()
+		}
+	}, ants.WithNonblocking(true))
+	require.NoError(t, err)
+	defer pool.Release()
+	require.NoError(t, pool.Invoke("busy"))
+
+	opCmd := &v1alpha1.OperatorCommand{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: v1alpha1.SchemaGroupVersionResource.GroupVersion().String(),
+			Kind:       "OperatorCommand",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "cmd-shutdown-marker",
+			Namespace:         "kubescape",
+			CreationTimestamp: metav1.Now(),
+			Labels: map[string]string{
+				command.OperatorCommandAppNameLabelKey: "operator",
+			},
+		},
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "guid-shutdown-marker",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        []byte(`{"commandName":"kubescapeScan"}`),
+		},
+	}
+	unstructuredCmd, err := runtime.DefaultUnstructuredConverter.ToUnstructured(opCmd)
+	require.NoError(t, err)
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			v1alpha1.SchemaGroupVersionResource: "OperatorCommandList",
+		},
+	)
+
+	listReturned := make(chan struct{})
+	var listOnce sync.Once
+	dynClient.PrependReactor("list", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		listOnce.Do(func() { close(listReturned) })
+		return true, &unstructured.UnstructuredList{
+			Items: []unstructured.Unstructured{{Object: unstructuredCmd}},
+		}, nil
+	})
+
+	watchStarted := make(chan struct{})
+	var watchOnce sync.Once
+	dynClient.PrependWatchReactor("operatorcommands", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		watchOnce.Do(func() { close(watchStarted) })
+		return false, nil, nil
+	})
+
+	patchStarted := make(chan struct{})
+	releasePatch := make(chan struct{})
+	var patchOnce sync.Once
+	var patchedStatus v1alpha1.OperatorCommandStatus
+	dynClient.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchOnce.Do(func() { close(patchStarted) })
+		<-releasePatch
+		patchAction := action.(clienttesting.PatchAction)
+		var body struct {
+			Status v1alpha1.OperatorCommandStatus `json:"status"`
+		}
+		require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &body))
+		patchedStatus = body.Status
+		return true, nil, nil
+	})
+
+	handler := &MainHandler{
+		eventWorkerPool: pool,
+		k8sAPI:          &k8sinterface.KubernetesApi{DynamicClient: dynClient},
+		config:          cfg,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler.HandleWatchers(ctx)
+
+	select {
+	case <-watchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("CommandWatch did not start watching operatorcommands")
+	}
+	// CommandWatchHandler uses CooldownQueue with a 5s default expiration + 1s eviction interval.
+	// Wait for the seeded command to clear the cooldown and enter OperatorCommandsHandler.invokeCommand.
+	time.Sleep(6200 * time.Millisecond)
+
+	cancel()
+
+	select {
+	case <-patchStarted:
+	case <-time.After(time.Second):
+		close(releasePatch)
+		t.Fatal("unstarted marker patch did not start on shutdown")
+	}
+
+	waitDone := make(chan bool, 1)
+	go func() {
+		waitDone <- handler.WaitForWatchers(2 * time.Second)
+	}()
+
+	select {
+	case <-waitDone:
+		close(releasePatch)
+		t.Fatal("WaitForWatchers returned before unstarted marker patch completed")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releasePatch)
+
+	select {
+	case ok := <-waitDone:
+		assert.True(t, ok, "WaitForWatchers should succeed once the unstarted marker patch finishes")
+	case <-time.After(time.Second):
+		t.Fatal("WaitForWatchers did not return after unstarted marker patch completed")
+	}
+
+	assert.Equal(t, "operator", patchedStatus.Executer)
+	assert.False(t, patchedStatus.Started)
+	assert.False(t, patchedStatus.Completed)
 }
 
