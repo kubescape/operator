@@ -1083,3 +1083,66 @@ func TestPatchPlan_RejectsCanonicalPatchExceedingLimit(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "canonical patch is too large")
 }
+
+func TestPatchApply_ConfirmedWritesStatefulSetAndDaemonSet(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		kind       string
+		targetName string
+		client     *k8sfake.Clientset
+		wantPatch  string
+		getLabels  func(*k8sfake.Clientset) (map[string]string, error)
+	}{
+		{
+			kind:       "StatefulSet",
+			targetName: "db",
+			client: k8sfake.NewClientset(&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "payments", Name: "db", ResourceVersion: "7",
+			}}),
+			wantPatch: `{"metadata":{"labels":{"foo":"bar"},"resourceVersion":"7"}}`,
+			getLabels: func(c *k8sfake.Clientset) (map[string]string, error) {
+				o, err := c.AppsV1().StatefulSets("payments").Get(ctx, "db", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				return o.Labels, nil
+			},
+		},
+		{
+			kind:       "DaemonSet",
+			targetName: "agent",
+			client: k8sfake.NewClientset(&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "payments", Name: "agent", ResourceVersion: "9",
+			}}),
+			wantPatch: `{"metadata":{"labels":{"foo":"bar"},"resourceVersion":"9"}}`,
+			getLabels: func(c *k8sfake.Clientset) (map[string]string, error) {
+				o, err := c.AppsV1().DaemonSets("payments").Get(ctx, "agent", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				return o.Labels, nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.kind, func(t *testing.T) {
+			r := NewPatchRemediator(tc.client)
+			target := Target{Kind: tc.kind, Namespace: "payments", Name: tc.targetName}
+			plan, err := r.Plan(ctx, Request{
+				Target: target,
+				Patch:  `{"metadata":{"labels":{"foo":"bar"}}}`,
+			})
+			require.NoError(t, err)
+
+			result, err := r.Apply(ctx, plan, false)
+			require.NoError(t, err)
+			assert.True(t, result.Applied)
+			assert.False(t, result.DryRun)
+			assert.JSONEq(t, tc.wantPatch, result.Patch)
+
+			labels, err := tc.getLabels(tc.client)
+			require.NoError(t, err)
+			assert.Equal(t, "bar", labels["foo"])
+		})
+	}
+}
