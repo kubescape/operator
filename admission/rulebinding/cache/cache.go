@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/goradd/maps"
 	"github.com/kubescape/go-logger"
@@ -31,6 +32,11 @@ const (
 	// read from the binding, never from the admitted object, so whoever
 	// creates a cluster-scoped object cannot turn off its evaluation.
 	IncludeClusterObjects = "includeClusterObjects"
+
+	// defaultNamespaceSyncTimeout bounds how long Start waits for the initial
+	// namespace informer sync so admission server startup cannot hang if
+	// namespace LIST is blocked (for example by RBAC).
+	defaultNamespaceSyncTimeout = 5 * time.Second
 )
 
 var _ rulebinding.RuleBindingCache = (*RBCache)(nil)
@@ -52,12 +58,13 @@ type RBCache struct {
 	namespaceInformer k8scache.SharedIndexInformer
 	namespaceLister   corelisters.NamespaceLister
 	startOnce         sync.Once
+	syncTimeout       time.Duration
 }
 
 func NewCache(k8sClient k8sclient.K8sClientInterface, ruleCreator rules.RuleCreator, ignoreRuleBindings, excludeClusterObjects bool) *RBCache {
 	var nsInformer k8scache.SharedIndexInformer
 	var nsLister corelisters.NamespaceLister
-	if k8sClient != nil && k8sClient.GetKubernetesClient() != nil {
+	if !ignoreRuleBindings && k8sClient != nil && k8sClient.GetKubernetesClient() != nil {
 		nsInformer = coreinformers.NewNamespaceInformer(k8sClient.GetKubernetesClient(), 0, k8scache.Indexers{})
 		nsLister = corelisters.NewNamespaceLister(nsInformer.GetIndexer())
 	}
@@ -70,19 +77,28 @@ func NewCache(k8sClient k8sclient.K8sClientInterface, ruleCreator rules.RuleCrea
 		excludeClusterObjects: excludeClusterObjects,
 		namespaceInformer:     nsInformer,
 		namespaceLister:       nsLister,
+		syncTimeout:           defaultNamespaceSyncTimeout,
 	}
 }
 
-// Start runs the namespace informer until ctx is canceled and waits for the
-// initial cache sync before returning.
+// Start runs the namespace informer until ctx is canceled and waits up to
+// syncTimeout for the initial cache sync before returning.
 func (c *RBCache) Start(ctx context.Context) {
 	if c.namespaceInformer == nil {
 		return
 	}
 	c.startOnce.Do(func() {
 		go c.namespaceInformer.Run(ctx.Done())
-		if !k8scache.WaitForCacheSync(ctx.Done(), c.namespaceInformer.HasSynced) {
-			logger.L().Ctx(ctx).Warning("RBCache namespace informer stopped before initial sync")
+
+		timeout := c.syncTimeout
+		if timeout <= 0 {
+			timeout = defaultNamespaceSyncTimeout
+		}
+		syncCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		if !k8scache.WaitForCacheSync(syncCtx.Done(), c.namespaceInformer.HasSynced) {
+			logger.L().Ctx(ctx).Warning("RBCache namespace informer did not complete initial sync before timeout; falling back to direct namespace Get")
 		}
 	})
 }

@@ -15,9 +15,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -636,4 +638,86 @@ func TestListRulesForObject_NamespaceSelectorUnsyncedFallback(t *testing.T) {
 	missingPod.SetName("pod")
 	missingPod.SetNamespace("nonexistent")
 	assert.Empty(t, c.ListRulesForObject(t.Context(), missingPod))
+}
+
+func TestStart_BoundedWaitOnFailedSync(t *testing.T) {
+	prodNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "prod",
+			Labels: map[string]string{"env": "prod"},
+		},
+	}
+
+	client := k8sfake.NewClientset(prodNS)
+	var listCalls, getCalls atomic.Int32
+	client.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return true, nil, k8serrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", assert.AnError)
+	})
+	client.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls.Add(1)
+		return false, nil, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, false, false)
+	c.syncTimeout = 50 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() {
+		c.Start(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return within bounded syncTimeout when namespace LIST failed")
+	}
+
+	assert.False(t, c.namespaceInformer.HasSynced())
+	assert.GreaterOrEqual(t, listCalls.Load(), int32(1))
+
+	// Direct-Get fallback must still work while the informer is unsynced.
+	c.addRuleBinding(&typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-prod", Namespace: "kubescape"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			Rules:             []typesv1.RuntimeAlertRuleBindingRule{{RuleID: "R2000"}},
+		},
+	})
+
+	pod := &unstructured.Unstructured{}
+	pod.SetName("pod")
+	pod.SetNamespace("prod")
+
+	assert.Equal(t, []string{"R2000"}, ruleIDs(c.ListRulesForObject(ctx, pod)))
+	assert.Equal(t, int32(1), getCalls.Load())
+}
+
+func TestNewCache_IgnoreRuleBindingsSkipsNamespaceInformer(t *testing.T) {
+	client := k8sfake.NewClientset()
+	var listCalls atomic.Int32
+	client.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return true, nil, k8serrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", assert.AnError)
+	})
+
+	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, true, false)
+	assert.Nil(t, c.namespaceInformer)
+
+	done := make(chan struct{})
+	go func() {
+		c.Start(t.Context())
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Start should return immediately when ignoreRuleBindings is true")
+	}
+	assert.Zero(t, listCalls.Load())
 }
