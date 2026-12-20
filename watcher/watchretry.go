@@ -64,7 +64,7 @@ func (wh *WatchHandler) watchRetry(ctx context.Context, watchOpts metav1.ListOpt
 			}
 			wh.eventQueue.Enqueue(event)
 		}
-	}, backoff.WithContext(newBackOff(), ctx), func(err error, d time.Duration) {
+	}, backoff.WithContext(wh.podWatchRetryPolicy(), ctx), func(err error, d time.Duration) {
 		if !errors.Is(err, errWatchClosed) {
 			logger.L().Ctx(ctx).Warning("watch", helpers.Error(err),
 				helpers.String("resource", "pods"),
@@ -114,6 +114,13 @@ func DropGoneVersion(opts *metav1.ListOptions, err error) {
 	if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
 		opts.ResourceVersion = ""
 	}
+}
+
+func (wh *WatchHandler) podWatchRetryPolicy() backoff.BackOff {
+	if wh.podWatchBackOff != nil {
+		return wh.podWatchBackOff()
+	}
+	return newBackOff()
 }
 
 func newBackOff() backoff.BackOff {

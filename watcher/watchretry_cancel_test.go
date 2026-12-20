@@ -7,6 +7,7 @@ import (
 	"time"
 
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
+	"github.com/cenkalti/backoff/v4"
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
@@ -70,26 +71,41 @@ func TestWatchRetryStopsIdleWatchOnCancel(t *testing.T) {
 	}
 }
 
+// waitingBackOff never ends its wait on its own, and reports when watchRetry
+// asks for it, which is after a failed attempt and before the wait.
+type waitingBackOff struct {
+	waiting chan struct{}
+}
+
+func (b *waitingBackOff) NextBackOff() time.Duration {
+	b.waiting <- struct{}{}
+	return time.Hour
+}
+
+func (b *waitingBackOff) Reset() {}
+
 func TestWatchRetryStopsDuringBackoffOnCancel(t *testing.T) {
 	k8sClient := k8sfake.NewClientset()
-	attempted := make(chan struct{}, 16)
+	attempts := make(chan struct{}, 16)
 	k8sClient.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
-		attempted <- struct{}{}
+		attempts <- struct{}{}
 		return true, nil, errors.New("apiserver unavailable")
 	})
 	wh := newPodWatchHandler(t, k8sClient)
+	policy := &waitingBackOff{waiting: make(chan struct{}, 1)}
+	wh.podWatchBackOff = func() backoff.BackOff { return policy }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := runWatchRetry(ctx, wh)
 
 	select {
-	case <-attempted:
+	case <-policy.waiting:
 	case <-time.After(5 * time.Second):
-		t.Fatal("no pod watch was attempted")
+		t.Fatal("watchRetry did not back off after a failed pod watch")
 	}
-	// The failed attempt leaves watchRetry waiting out its backoff.
 	cancel()
 
-	requireReturns(t, done, "watchRetry kept retrying the pod watch after its context was canceled")
+	requireReturns(t, done, "watchRetry kept waiting out its backoff after its context was canceled")
+	assert.Len(t, attempts, 1, "no pod watch is retried after cancellation")
 }
