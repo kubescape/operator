@@ -23,18 +23,29 @@ type resourceVersionGetter interface {
 
 var errWatchClosed = errors.New("watch channel closed")
 
+// watchRetry watches pods and enqueues their events until ctx is canceled or the
+// event queue is closed, reconnecting with backoff when the watch ends.
 func (wh *WatchHandler) watchRetry(ctx context.Context, watchOpts metav1.ListOptions) {
 	if err := backoff.RetryNotify(func() error {
-		watcher, err := wh.k8sAPI.KubernetesClient.CoreV1().Pods("").Watch(context.Background(), watchOpts)
+		watcher, err := wh.k8sAPI.KubernetesClient.CoreV1().Pods("").Watch(ctx, watchOpts)
 		if err != nil {
+			if ctx.Err() != nil {
+				return backoff.Permanent(ctx.Err())
+			}
 			DropGoneVersion(&watchOpts, err)
 			return fmt.Errorf("client resource: %w", err)
 		}
+		defer watcher.Stop()
 		for {
-			event, chanActive := <-watcher.ResultChan()
+			var event watch.Event
+			var chanActive bool
+			select {
+			case <-ctx.Done():
+				return backoff.Permanent(ctx.Err())
+			case event, chanActive = <-watcher.ResultChan():
+			}
 			ResumeFrom(&watchOpts, event)
 			if wh.eventQueue.Closed() {
-				watcher.Stop()
 				return backoff.Permanent(errors.New("event queue closed"))
 			}
 			if !chanActive {
@@ -53,13 +64,17 @@ func (wh *WatchHandler) watchRetry(ctx context.Context, watchOpts metav1.ListOpt
 			}
 			wh.eventQueue.Enqueue(event)
 		}
-	}, newBackOff(), func(err error, d time.Duration) {
+	}, backoff.WithContext(newBackOff(), ctx), func(err error, d time.Duration) {
 		if !errors.Is(err, errWatchClosed) {
 			logger.L().Ctx(ctx).Warning("watch", helpers.Error(err),
 				helpers.String("resource", "pods"),
 				helpers.String("retry in", d.String()))
 		}
 	}); err != nil {
+		if ctx.Err() != nil {
+			// The caller is shutting down; stopping is not a failure.
+			return
+		}
 		logger.L().Ctx(ctx).Fatal("giving up watch", helpers.Error(err),
 			helpers.String("resource", "pods"))
 	}
