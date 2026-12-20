@@ -18,10 +18,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
-const (
-	unstartedPatchTimeout     = 5 * time.Second
-	unstartedPatchMaxAttempts = 3
-	unstartedPatchRetryDelay  = 100 * time.Millisecond
+var (
+	unstartedPatchTimeout    = 5 * time.Second
+	unstartedPatchRetryDelay = 100 * time.Millisecond
+	unstartedPatchMaxDelay   = time.Second
 )
 
 type OperatorCommandsHandler struct {
@@ -116,12 +116,12 @@ func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) {
 
 	var patchErr error
 	backoff := unstartedPatchRetryDelay
-	for attempt := 1; attempt <= unstartedPatchMaxAttempts; attempt++ {
+	for {
 		patchErr = sessionObj.SetOperatorCommandStatus(patchCtx, utils.WithUnstarted())
 		if patchErr == nil {
 			return
 		}
-		if attempt == unstartedPatchMaxAttempts || apierrors.IsNotFound(patchErr) {
+		if apierrors.IsNotFound(patchErr) || patchCtx.Err() != nil {
 			break
 		}
 		timer := time.NewTimer(backoff)
@@ -133,6 +133,9 @@ func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) {
 		case <-timer.C:
 		}
 		backoff *= 2
+		if backoff > unstartedPatchMaxDelay {
+			backoff = unstartedPatchMaxDelay
+		}
 	}
 	logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
 }
