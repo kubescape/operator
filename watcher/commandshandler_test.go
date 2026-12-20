@@ -283,6 +283,9 @@ func TestSaturatedAdmissionCanceledThenDelayedRestart(t *testing.T) {
 			CommandType: string(command.OperatorCommandTypeOperatorAPI),
 			Body:        []byte(`{"commandName":"kubescapeScan"}`),
 		},
+		Status: v1alpha1.OperatorCommandStatus{
+			Completed: true,
+		},
 	}
 
 	restartedJobs := make(chan string, 2)
@@ -322,6 +325,14 @@ func TestSaturatedAdmissionCanceledThenDelayedRestart(t *testing.T) {
 }
 
 func TestInvokeCommandUnstartedPatchFailure(t *testing.T) {
+	origTimeout, origDelay, origMaxDelay := unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay
+	unstartedPatchTimeout = 50 * time.Millisecond
+	unstartedPatchRetryDelay = 5 * time.Millisecond
+	unstartedPatchMaxDelay = 10 * time.Millisecond
+	defer func() {
+		unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay = origTimeout, origDelay, origMaxDelay
+	}()
+
 	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
 	require.NoError(t, err)
 
@@ -371,10 +382,18 @@ func TestInvokeCommandUnstartedPatchFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("invokeCommand did not return after cancellation when PATCH failed")
 	}
-	assert.Equal(t, unstartedPatchMaxAttempts, patchAttempts)
+	assert.GreaterOrEqual(t, patchAttempts, 3)
 }
 
 func TestInvokeCommandUnstartedPatchRetrySucceeds(t *testing.T) {
+	origTimeout, origDelay, origMaxDelay := unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay
+	unstartedPatchTimeout = 200 * time.Millisecond
+	unstartedPatchRetryDelay = 5 * time.Millisecond
+	unstartedPatchMaxDelay = 10 * time.Millisecond
+	defer func() {
+		unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay = origTimeout, origDelay, origMaxDelay
+	}()
+
 	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
 	require.NoError(t, err)
 
@@ -394,7 +413,7 @@ func TestInvokeCommandUnstartedPatchRetrySucceeds(t *testing.T) {
 	var patchedStatus v1alpha1.OperatorCommandStatus
 	client.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
 		patchAttempts++
-		if patchAttempts == 1 {
+		if patchAttempts <= 4 {
 			return true, nil, errors.New("transient apiserver error")
 		}
 		patchAction := action.(clienttesting.PatchAction)
@@ -434,10 +453,103 @@ func TestInvokeCommandUnstartedPatchRetrySucceeds(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("invokeCommand did not return after cancellation when PATCH retried")
 	}
-	assert.Equal(t, 2, patchAttempts)
+	assert.Equal(t, 5, patchAttempts)
 	assert.Equal(t, "operator", patchedStatus.Executer)
 	assert.False(t, patchedStatus.Started)
 	assert.False(t, patchedStatus.Completed)
+}
+
+func TestInvokeCommandUnstartedPatchExhaustedReplayedAfterDelayedRestart(t *testing.T) {
+	origTimeout, origDelay, origMaxDelay := unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay
+	unstartedPatchTimeout = 40 * time.Millisecond
+	unstartedPatchRetryDelay = 5 * time.Millisecond
+	unstartedPatchMaxDelay = 10 * time.Millisecond
+	defer func() {
+		unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay = origTimeout, origDelay, origMaxDelay
+	}()
+
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	busy, releaseBusy := context.WithCancel(context.Background())
+	defer releaseBusy()
+	saturatedPool, err := ants.NewPoolWithFunc(1, func(v any) {
+		if v == "busy" {
+			<-busy.Done()
+		}
+	}, ants.WithNonblocking(true))
+	require.NoError(t, err)
+	defer saturatedPool.Release()
+	require.NoError(t, saturatedPool.Invoke("busy"))
+
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	patchAttempts := 0
+	client.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchAttempts++
+		return true, nil, errors.New("apiserver outage")
+	})
+	k8sAPI := &k8sinterface.KubernetesApi{DynamicClient: client}
+
+	oldCreated := metav1.NewTime(time.Now().Add(-minOperatorCommandAge - 10*time.Minute))
+	unmarkedCmd := v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "scan-patch-exhausted",
+			Namespace:         "kubescape",
+			CreationTimestamp: oldCreated,
+		},
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "guid-patch-exhausted",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        []byte(`{"commandName":"kubescapeScan"}`),
+		},
+	}
+
+	handler := &OperatorCommandsHandler{pool: saturatedPool, k8sAPI: k8sAPI, config: cfg}
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.invokeCommand(shutdownCtx, unmarkedCmd)
+	}()
+
+	require.Eventually(t, func() bool {
+		return saturatedPool.Waiting() == 0 && saturatedPool.Running() == 1
+	}, time.Second, time.Millisecond)
+	cancelShutdown()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("abandoned admission did not return after shutdown")
+	}
+	assert.GreaterOrEqual(t, patchAttempts, 3)
+
+	// Simulate delayed restart (>30m after creation) when no marker was persisted.
+	restartedJobs := make(chan string, 1)
+	restartedPool, err := ants.NewPoolWithFunc(1, func(v any) {
+		job := v.(utils.Job)
+		restartedJobs <- job.Obj().JobID
+	}, ants.WithNonblocking(true))
+	require.NoError(t, err)
+	defer restartedPool.Release()
+
+	restartCtx, cancelRestart := context.WithCancel(context.Background())
+	defer cancelRestart()
+	cw := NewCommandWatchHandler(k8sAPI, cfg)
+	restartedHandler := NewOperatorCommandsHandler(restartCtx, restartedPool, k8sAPI, cw, cfg)
+	go restartedHandler.Start()
+
+	raw, err := json.Marshal(unmarkedCmd)
+	require.NoError(t, err)
+	var obj map[string]any
+	require.NoError(t, json.Unmarshal(raw, &obj))
+	cw.AddHandler(&unstructured.Unstructured{Object: obj})
+
+	select {
+	case jobID := <-restartedJobs:
+		assert.Equal(t, "guid-patch-exhausted", jobID)
+	case <-time.After(time.Second):
+		t.Fatal("unmarked incomplete command was skipped after delayed restart")
+	}
 }
 
 func TestOperatorCommandsHandlerStartStopsOnCanceledContextWithoutDrainingBuffer(t *testing.T) {
