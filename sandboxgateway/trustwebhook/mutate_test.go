@@ -578,6 +578,31 @@ func TestPrepareMeshAnnotations(t *testing.T) {
 	}
 }
 
+func TestPrepareMeshAnnotationsWithHandoffPort(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	settings := testSettings
+	settings.HandoffPort = 18445
+	cases := map[string]struct {
+		pod                 map[string]string
+		wantIstio, wantLink string
+	}{
+		"none":              {wantIstio: "18443,18445", wantLink: "18443,18445"},
+		"one already":       {pod: map[string]string{IstioExcludeOutboundPorts: "18443", LinkerdSkipOutboundPorts: "25"}, wantIstio: "18443,18445", wantLink: "25,18443,18445"},
+		"range covers both": {pod: map[string]string{IstioExcludeOutboundPorts: "18000-19000", LinkerdSkipOutboundPorts: "*"}, wantIstio: "18000-19000", wantLink: "*"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pod := testPod(corev1.Container{Name: "app"})
+			pod.Annotations = tc.pod
+			res := Prepare(pod, allRegular(), bundle, nil, settings)
+			require.True(t, res.Prepared)
+			assert.Equal(t, tc.wantIstio, res.Pod.Annotations[IstioExcludeOutboundPorts])
+			assert.Equal(t, tc.wantLink, res.Pod.Annotations[LinkerdSkipOutboundPorts])
+		})
+	}
+}
+
 func TestMergePorts(t *testing.T) {
 	t.Parallel()
 	for existing, want := range map[string]string{

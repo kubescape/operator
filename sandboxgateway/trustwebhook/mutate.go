@@ -57,6 +57,8 @@ type Settings struct {
 	// NSSInitImage runs the Chromium step; empty means the first selected container's image.
 	NSSInitImage string
 	GatewayPort  int
+	// HandoffPort is the gateway's second listener, for upgrades (0: none).
+	HandoffPort int
 }
 
 // Selection is which containers of a pod the covering policies name.
@@ -164,14 +166,20 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		out.Annotations = map[string]string{}
 	}
 	out.Annotations[PreparedAnnotation] = prepared
-	port := strconv.Itoa(s.GatewayPort)
+	ports := []string{strconv.Itoa(s.GatewayPort)}
+	if s.HandoffPort != 0 {
+		ports = append(ports, strconv.Itoa(s.HandoffPort))
+	}
 	// A pod annotation hides the namespace's and the mesh-wide default, so carry the namespace's value over.
 	for _, key := range []string{IstioExcludeOutboundPorts, LinkerdSkipOutboundPorts} {
 		value, ok := out.Annotations[key]
 		if !ok {
 			value = nsAnnotations[key]
 		}
-		out.Annotations[key] = mergePorts(value, port)
+		for _, port := range ports {
+			value = mergePorts(value, port)
+		}
+		out.Annotations[key] = value
 	}
 	return Result{Pod: out, Prepared: true, Warnings: warnings}
 }

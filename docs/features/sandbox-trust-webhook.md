@@ -98,8 +98,9 @@ On a prepared pod the webhook adds:
   unprepared: one no policy selects, one whose bundle is missing, stale or
   unreadable, one whose policy cache has not synced, and one the webhook
   declines (above), whatever init container it carries.
-- the mesh exclusions for the gateway port (`gatewayPort`, default 18443),
-  merged into any existing value:
+- the mesh exclusions for the gateway ports (`gatewayPort`, default 18443, and
+  `gatewayHandoffPort`, default 18445, the listener a new gateway pod takes
+  during an upgrade), merged into any existing value:
   `traffic.sidecar.istio.io/excludeOutboundPorts` (Istio) and
   `config.linkerd.io/skip-outbound-ports` (Linkerd). For each, when the pod
   has no value the namespace's annotation of the same name is carried over
@@ -235,6 +236,7 @@ cannot write its files at all.
 | `initImage` | (none, required) | Image with `/usr/bin/sandbox-trust-init` and the system roots; the chart sets the operator image |
 | `nssInitImage` | (empty) | Image with `certutil` for the Chromium step; empty uses the browser container's image, which also keeps that image's own NSS store |
 | `gatewayPort` | `18443` | Gateway listener port excluded from mesh sidecars |
+| `gatewayHandoffPort` | `18445` | The gateway's upgrade listener port, also excluded (0: none). A pod admitted before it was excluded needs a restart once a gateway upgrade moves the redirect to this port |
 
 RBAC the operator needs: get, list and watch on `sandboxpolicies` and
 `clustersandboxpolicies` (`kubescape.io`), on namespaces and on pods, and on

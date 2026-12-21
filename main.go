@@ -329,11 +329,11 @@ func sandboxTrustRoutes(ctx context.Context, k8sApi *k8sinterface.KubernetesApi,
 		return nil
 	}
 	tw := operatorConfig.SandboxGatewayConfig().TrustWebhook
-	if tw.InitImage == "" || tw.BundleConfigMap == "" || tw.BundleKey == "" || tw.GatewayPort < 1 || tw.GatewayPort > 65535 {
-		logger.L().Ctx(ctx).Error("sandbox trust webhook not served: initImage, bundleConfigMap, bundleKey and a valid gatewayPort are required")
+	if tw.InitImage == "" || tw.BundleConfigMap == "" || tw.BundleKey == "" || tw.GatewayPort < 1 || tw.GatewayPort > 65535 || tw.GatewayHandoffPort < 0 || tw.GatewayHandoffPort > 65535 || tw.GatewayHandoffPort == tw.GatewayPort {
+		logger.L().Ctx(ctx).Error("sandbox trust webhook not served: initImage, bundleConfigMap, bundleKey and a valid gatewayPort are required, and gatewayHandoffPort must be 0 or another valid port")
 		return nil
 	}
-	settings := trustwebhook.Settings{BundleConfigMap: tw.BundleConfigMap, BundleKey: tw.BundleKey, InitImage: tw.InitImage, NSSInitImage: tw.NSSInitImage, GatewayPort: tw.GatewayPort}
+	settings := trustwebhook.Settings{BundleConfigMap: tw.BundleConfigMap, BundleKey: tw.BundleKey, InitImage: tw.InitImage, NSSInitImage: tw.NSSInitImage, GatewayPort: tw.GatewayPort, HandoffPort: tw.GatewayHandoffPort}
 	source := trustwebhook.NewClusterSource(k8sApi.KubernetesClient, k8sApi.DynamicClient, tw.BundleConfigMap, tw.BundleKey, 10*time.Minute)
 	source.Start(ctx)
 	source.SyncBundles(ctx, ca.Bundle, 30*time.Second)
