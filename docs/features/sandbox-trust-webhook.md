@@ -245,7 +245,7 @@ cannot write its files at all.
 | `initImage` | (none, required) | Image with `/usr/bin/sandbox-trust-init` and the system roots; the chart sets the operator image |
 | `nssInitImage` | (empty) | Image with `certutil` for the Chromium step; empty uses the browser container's image, which also keeps that image's own NSS store |
 | `gatewayPort` | `18443` | Gateway listener port excluded from mesh sidecars |
-| `gatewayHandoffPort` | `0` | The gateway's upgrade listener port, also excluded (0: none). Opt in, for example 18445: the chart sets it only with the handoff on. A value equal to `gatewayPort` or out of range is logged and ignored, and the webhook still serves. Meshed pods admitted before it was set lack the exclusion: recreate them (a rollout restart of their owner; a container restart does not run admission again) after turning it on and before a gateway upgrade moves the redirect to this port |
+| `gatewayHandoffPort` | `0` | The gateway's upgrade listener port, also excluded (0: none). Opt in, for example 18445: the chart sets it only with the handoff on. A value equal to `gatewayPort` or out of range is logged and ignored, and the webhook still serves. The operator reads it once at start, so restart the operator after changing it and check it serves the new value before the next step. Meshed pods admitted before that lack the exclusion: recreate them (a rollout restart of their owner; a container restart does not run admission again) after the operator restart and before a gateway upgrade moves the redirect to this port |
 
 RBAC the operator needs: get, list and watch on `sandboxpolicies` and
 `clustersandboxpolicies` (`kubescape.io`), on namespaces and on pods, and on
