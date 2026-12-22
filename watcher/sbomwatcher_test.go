@@ -272,6 +272,55 @@ func TestSBOMRetryBackoff(t *testing.T) {
 	assert.Equal(t, 8*time.Second, sbomRetryBackoff(64))
 }
 
+func TestHandleSBOMEvents_ReconnectReplay(t *testing.T) {
+	wh := newTestHandler(t)
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+
+	sbom := testSBOM("nginx")
+	sbom.UID, sbom.ResourceVersion = "original", "1"
+	updated := sbom.DeepCopy()
+	updated.ResourceVersion = "2"
+	recreated := sbom.DeepCopy()
+	recreated.UID = "replacement"
+	noUID := sbom.DeepCopy()
+	noUID.UID = ""
+	noVersion := sbom.DeepCopy()
+	noVersion.ResourceVersion = ""
+
+	add := watch.Event{Type: watch.Added, Object: sbom}
+	for _, tc := range []struct {
+		name         string
+		events       []watch.Event
+		wantCommands int
+	}{
+		{"replayed add", []watch.Event{add, add}, 1},
+		{"unchanged modification", []watch.Event{add, {Type: watch.Modified, Object: sbom}}, 1},
+		{"updated version", []watch.Event{add, {Type: watch.Modified, Object: updated}}, 2},
+		{"same name with new UID", []watch.Event{add, {Type: watch.Added, Object: recreated}}, 2},
+		{"delete clears version", []watch.Event{add, {Type: watch.Deleted, Object: sbom}, add}, 2},
+		{"missing UID", []watch.Event{{Type: watch.Added, Object: noUID}, {Type: watch.Added, Object: noUID}}, 2},
+		{"missing version", []watch.Event{{Type: watch.Added, Object: noVersion}, {Type: watch.Added, Object: noVersion}}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observer := &recordingObserver{}
+			wh.SetSBOMObserver(observer)
+			// Deliver events after cooldown, as on successive watch connections.
+			events := make(chan watch.Event, len(tc.events))
+			for _, event := range tc.events {
+				events <- event
+			}
+			close(events)
+			commands := make(chan *apis.Command, len(tc.events))
+			errCh := make(chan error, len(tc.events))
+			wh.HandleSBOMEvents(&CooldownQueue{ResultChan: events}, commands, errCh)
+			assert.Empty(t, errCh)
+			assert.Len(t, commands, tc.wantCommands)
+			_, observed := observer.seen()
+			assert.Len(t, observed, len(tc.events))
+		})
+	}
+}
+
 // TestHandleSBOMEvents_WlidArrivesLate reproduces the issue: an SBOM event
 // arrives before the owning pod is observed. The handler must NOT dispatch a
 // scan command with Wlid="". Once the pod information lands, the re-enqueued
@@ -289,8 +338,10 @@ func TestHandleSBOMEvents_WlidArrivesLate(t *testing.T) {
 
 	sbom := &spdxv1beta1.SBOMSyft{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "replicaset-nginx-late-wlid",
-			Namespace: "default",
+			Name:            "replicaset-nginx-late-wlid",
+			UID:             "late-wlid",
+			ResourceVersion: "1",
+			Namespace:       "default",
 			Annotations: map[string]string{
 				helpersv1.ImageIDMetadataKey:  testImageID,
 				helpersv1.ImageTagMetadataKey: testImageTag,

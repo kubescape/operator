@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/pager"
 )
@@ -180,6 +181,9 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	defer close(errorCh)
 
+	// This handler outlives watch connections, which can replay unchanged SBOMs.
+	lastSentVersion := make(map[types.UID]string)
+
 	for e := range eventQueue.ResultChan {
 		if ctx.Err() != nil {
 			return
@@ -203,13 +207,16 @@ func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *Cooldo
 		}
 
 		switch e.Type {
-		case watch.Added:
-		//
-		case watch.Modified:
-		//
 		case watch.Deleted:
+			delete(lastSentVersion, obj.UID)
 			continue
-		case watch.Bookmark:
+		case watch.Added, watch.Modified:
+		default:
+			continue
+		}
+
+		versioned := obj.UID != "" && obj.ResourceVersion != ""
+		if versioned && lastSentVersion[obj.UID] == obj.ResourceVersion {
 			continue
 		}
 
@@ -298,6 +305,10 @@ func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *Cooldo
 		logger.L().Info("scanning SBOM", helpers.String("wlid", cmd.Wlid), helpers.String("slug", containerData.Slug), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
 		select {
 		case producedCommands <- cmd:
+			// An SBOM waiting for its Wlid must remain eligible for retries.
+			if versioned {
+				lastSentVersion[obj.UID] = obj.ResourceVersion
+			}
 		case <-ctx.Done():
 			return
 		}
