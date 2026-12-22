@@ -510,6 +510,8 @@ func TestHandleSBOMEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
 	}
 
 	t.Run("blocked command send", func(t *testing.T) {
+		observer := newSignalingObserver()
+		wh.SetSBOMObserver(observer)
 		events := make(chan watch.Event, 1)
 		events <- watch.Event{Type: watch.Added, Object: sbom}
 		cmdCh := make(chan *apis.Command) // unbuffered, no receiver
@@ -522,7 +524,9 @@ func TestHandleSBOMEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
 			wh.handleSBOMEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
 		}()
 
-		time.Sleep(20 * time.Millisecond)
+		// Cancel only once the handler is past its ctx.Err() check, so it can
+		// only return through the send's cancellation case.
+		observer.waitForSBOM(t)
 		cancel()
 
 		select {
@@ -533,8 +537,13 @@ func TestHandleSBOMEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
 	})
 
 	t.Run("blocked error send", func(t *testing.T) {
+		observer := newSignalingObserver()
+		wh.SetSBOMObserver(observer)
+		// No image tag, so validation fails and the handler reports the error.
+		untagged := sbom.DeepCopy()
+		delete(untagged.Annotations, helpersv1.ImageTagMetadataKey)
 		events := make(chan watch.Event, 1)
-		events <- watch.Event{Type: watch.Added, Object: &corev1.Pod{}}
+		events <- watch.Event{Type: watch.Added, Object: untagged}
 		cmdCh := make(chan *apis.Command)
 		errCh := make(chan error) // unbuffered, no receiver
 
@@ -545,7 +554,7 @@ func TestHandleSBOMEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
 			wh.handleSBOMEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
 		}()
 
-		time.Sleep(20 * time.Millisecond)
+		observer.waitForSBOM(t)
 		cancel()
 
 		select {
@@ -554,4 +563,29 @@ func TestHandleSBOMEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
 			t.Fatal("handleSBOMEvents remained blocked on error send after context cancellation")
 		}
 	})
+}
+
+// signalingObserver reports each SBOM handleSBOMEvents observes, which it does
+// after its ctx.Err() check and before it sends a command or an error.
+type signalingObserver struct {
+	sboms chan struct{}
+}
+
+func newSignalingObserver() *signalingObserver {
+	return &signalingObserver{sboms: make(chan struct{}, 1)}
+}
+
+func (o *signalingObserver) ObservePod(watch.EventType, *corev1.Pod) {}
+
+func (o *signalingObserver) ObserveSBOM(watch.EventType, *spdxv1beta1.SBOMSyft) {
+	o.sboms <- struct{}{}
+}
+
+func (o *signalingObserver) waitForSBOM(t *testing.T) {
+	t.Helper()
+	select {
+	case <-o.sboms:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleSBOMEvents did not take the SBOM event")
+	}
 }
