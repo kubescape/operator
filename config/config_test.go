@@ -242,10 +242,9 @@ func TestLoadConfig(t *testing.T) {
 					RootOverlap:      90 * 24 * time.Hour,
 					IssuerSourceRate: 1, IssuerSourceBurst: 5, IssuerMaxSources: 4096, RootNextGrace: 2 * time.Minute,
 					TrustWebhook: SandboxTrustWebhookConfig{
-						BundleConfigMap:    "sandbox-gateway-trust",
-						BundleKey:          "ca.crt",
-						GatewayPort:        18443,
-						GatewayHandoffPort: 18445,
+						BundleConfigMap: "sandbox-gateway-trust",
+						BundleKey:       "ca.crt",
+						GatewayPort:     18443,
 					},
 				},
 			},
@@ -821,6 +820,6 @@ func TestLoadConfigSandboxTrustWebhook(t *testing.T) {
 		`{"sandboxGateway":{"trustWebhook":{"bundleConfigMap":"gw-bundle","initImage":"quay.io/kubescape/operator:v1","nssInitImage":"nss:1"}}}`), 0600))
 	cfg, err := LoadConfig(dir)
 	require.NoError(t, err)
-	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", NSSInitImage: "nss:1", GatewayPort: 18443, GatewayHandoffPort: 18445},
+	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", NSSInitImage: "nss:1", GatewayPort: 18443},
 		cfg.SandboxGateway.TrustWebhook)
 }

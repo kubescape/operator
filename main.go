@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -328,18 +329,37 @@ func sandboxTrustRoutes(ctx context.Context, k8sApi *k8sinterface.KubernetesApi,
 	if !operatorConfig.SandboxGatewayEnabled() || ca == nil {
 		return nil
 	}
-	tw := operatorConfig.SandboxGatewayConfig().TrustWebhook
-	if tw.InitImage == "" || tw.BundleConfigMap == "" || tw.BundleKey == "" || tw.GatewayPort < 1 || tw.GatewayPort > 65535 || tw.GatewayHandoffPort < 0 || tw.GatewayHandoffPort > 65535 || tw.GatewayHandoffPort == tw.GatewayPort {
-		logger.L().Ctx(ctx).Error("sandbox trust webhook not served: initImage, bundleConfigMap, bundleKey and a valid gatewayPort are required, and gatewayHandoffPort must be 0 or another valid port")
+	settings, err := trustSettings(operatorConfig.SandboxGatewayConfig().TrustWebhook)
+	if errors.Is(err, errTrustWebhookOff) {
+		logger.L().Ctx(ctx).Error("sandbox trust webhook not served", helpers.Error(err))
 		return nil
 	}
-	settings := trustwebhook.Settings{BundleConfigMap: tw.BundleConfigMap, BundleKey: tw.BundleKey, InitImage: tw.InitImage, NSSInitImage: tw.NSSInitImage, GatewayPort: tw.GatewayPort, HandoffPort: tw.GatewayHandoffPort}
-	source := trustwebhook.NewClusterSource(k8sApi.KubernetesClient, k8sApi.DynamicClient, tw.BundleConfigMap, tw.BundleKey, 10*time.Minute)
+	if err != nil {
+		// Only the second port is dropped: without the webhook, new pods would get no trust preparation at all.
+		logger.L().Ctx(ctx).Error("sandbox trust webhook: gatewayHandoffPort ignored", helpers.Error(err))
+	}
+	source := trustwebhook.NewClusterSource(k8sApi.KubernetesClient, k8sApi.DynamicClient, settings.BundleConfigMap, settings.BundleKey, 10*time.Minute)
 	source.Start(ctx)
 	source.SyncBundles(ctx, ca.Bundle, 30*time.Second)
 	trustwebhook.StartReporter(ctx, k8sApi.KubernetesClient, 10*time.Minute)
 	trustwebhook.LogStartup(settings)
 	return []webhook.Route{{Path: trustwebhook.Path, Handler: trustwebhook.NewHandler(settings, source).RequireRoots(ca.RequiredRoots)}}
+}
+
+var errTrustWebhookOff = errors.New("initImage, bundleConfigMap, bundleKey and a valid gatewayPort are required")
+
+// trustSettings returns the webhook's settings. errTrustWebhookOff: none. Another error: a gatewayHandoffPort that is
+// out of range or equal to gatewayPort, left out of the settings.
+func trustSettings(tw config.SandboxTrustWebhookConfig) (trustwebhook.Settings, error) {
+	if tw.InitImage == "" || tw.BundleConfigMap == "" || tw.BundleKey == "" || tw.GatewayPort < 1 || tw.GatewayPort > 65535 {
+		return trustwebhook.Settings{}, errTrustWebhookOff
+	}
+	s := trustwebhook.Settings{BundleConfigMap: tw.BundleConfigMap, BundleKey: tw.BundleKey, InitImage: tw.InitImage, NSSInitImage: tw.NSSInitImage, GatewayPort: tw.GatewayPort}
+	if tw.GatewayHandoffPort < 0 || tw.GatewayHandoffPort > 65535 || tw.GatewayHandoffPort == tw.GatewayPort {
+		return s, fmt.Errorf("gatewayHandoffPort %d must be 0 or a port other than gatewayPort %d", tw.GatewayHandoffPort, tw.GatewayPort)
+	}
+	s.HandoffPort = tw.GatewayHandoffPort
+	return s, nil
 }
 
 // runSandboxGatewayCA serves node intermediates to the sandbox gateway; a listener failure stops the operator, like the admission server.

@@ -597,7 +597,8 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")
 	viper.SetDefault("sandboxGateway.trustWebhook.nssInitImage", "")
 	viper.SetDefault("sandboxGateway.trustWebhook.gatewayPort", 18443)
-	viper.SetDefault("sandboxGateway.trustWebhook.gatewayHandoffPort", 18445)
+	// Omitted: no second port, so an install that already uses 18445 as gatewayPort keeps its webhook.
+	viper.SetDefault("sandboxGateway.trustWebhook.gatewayHandoffPort", 0)
 
 	viper.AutomaticEnv()
 

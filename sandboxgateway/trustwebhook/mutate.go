@@ -114,6 +114,8 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 			out.Annotations[PreparedAnnotation] = prepared
 			warnings = append(warnings, "sandbox gateway: rewrote a "+PreparedAnnotation+" annotation the webhook did not set")
 		}
+		// A copy of a pod prepared before a port was added gets it too.
+		mergeMeshExclusions(out, nsAnnotations, s)
 		return Result{Pod: out, Prepared: true, Warnings: warnings}
 	}
 	var warnings []string
@@ -166,6 +168,15 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		out.Annotations = map[string]string{}
 	}
 	out.Annotations[PreparedAnnotation] = prepared
+	mergeMeshExclusions(out, nsAnnotations, s)
+	return Result{Pod: out, Prepared: true, Warnings: warnings}
+}
+
+// mergeMeshExclusions adds the gateway ports to the pod's mesh exclusion annotations.
+func mergeMeshExclusions(out *corev1.Pod, nsAnnotations map[string]string, s Settings) {
+	if out.Annotations == nil {
+		out.Annotations = map[string]string{}
+	}
 	ports := []string{strconv.Itoa(s.GatewayPort)}
 	if s.HandoffPort != 0 {
 		ports = append(ports, strconv.Itoa(s.HandoffPort))
@@ -181,7 +192,6 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 		}
 		out.Annotations[key] = value
 	}
-	return Result{Pod: out, Prepared: true, Warnings: warnings}
 }
 
 const forgedAnnotationWarning = "sandbox gateway: removed a " + PreparedAnnotation + " annotation the webhook did not set"
