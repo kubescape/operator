@@ -221,6 +221,8 @@ type SandboxTrustWebhookConfig struct {
 	NSSInitImage string `mapstructure:"nssInitImage"`
 	// GatewayPort is the gateway listener, excluded from mesh sidecars.
 	GatewayPort int `mapstructure:"gatewayPort"`
+	// GatewayHandoffPort is the gateway's second listener, used during upgrades, also excluded (0: none).
+	GatewayHandoffPort int `mapstructure:"gatewayHandoffPort"`
 }
 
 // SBOMExportConfig configures the export of node SBOMs to Dependency-Track,
@@ -595,6 +597,8 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")
 	viper.SetDefault("sandboxGateway.trustWebhook.nssInitImage", "")
 	viper.SetDefault("sandboxGateway.trustWebhook.gatewayPort", 18443)
+	// Omitted: no second port, so an install that already uses 18445 as gatewayPort keeps its webhook.
+	viper.SetDefault("sandboxGateway.trustWebhook.gatewayHandoffPort", 0)
 
 	viper.AutomaticEnv()
 

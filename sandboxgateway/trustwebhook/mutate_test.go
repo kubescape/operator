@@ -578,6 +578,53 @@ func TestPrepareMeshAnnotations(t *testing.T) {
 	}
 }
 
+func TestPrepareMeshAnnotationsWithHandoffPort(t *testing.T) {
+	t.Parallel()
+	bundle, _ := bundleFor(t)
+	settings := testSettings
+	settings.HandoffPort = 18445
+	cases := map[string]struct {
+		pod                 map[string]string
+		wantIstio, wantLink string
+	}{
+		"none":              {wantIstio: "18443,18445", wantLink: "18443,18445"},
+		"one already":       {pod: map[string]string{IstioExcludeOutboundPorts: "18443", LinkerdSkipOutboundPorts: "25"}, wantIstio: "18443,18445", wantLink: "25,18443,18445"},
+		"range covers both": {pod: map[string]string{IstioExcludeOutboundPorts: "18000-19000", LinkerdSkipOutboundPorts: "*"}, wantIstio: "18000-19000", wantLink: "*"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pod := testPod(corev1.Container{Name: "app"})
+			pod.Annotations = tc.pod
+			res := Prepare(pod, allRegular(), bundle, nil, settings)
+			require.True(t, res.Prepared)
+			assert.Equal(t, tc.wantIstio, res.Pod.Annotations[IstioExcludeOutboundPorts])
+			assert.Equal(t, tc.wantLink, res.Pod.Annotations[LinkerdSkipOutboundPorts])
+		})
+	}
+}
+
+// A copy of a pod prepared before the handoff port existed keeps its own init container and gets the port too.
+func TestPrepareAddsTheHandoffPortToACopiedPreparedPod(t *testing.T) {
+	t.Parallel()
+	bundle, fingerprint := bundleFor(t)
+	old := Prepare(testPod(corev1.Container{Name: "app"}), allRegular(), bundle, nil, testSettings)
+	require.True(t, old.Prepared)
+	require.Equal(t, "18443", old.Pod.Annotations[IstioExcludeOutboundPorts])
+	settings := testSettings
+	settings.HandoffPort = 18445
+	copied := old.Pod.DeepCopy()
+	res := Prepare(copied, allRegular(), bundle, nil, settings)
+	require.True(t, res.Prepared)
+	assert.Empty(t, res.Warnings)
+	assert.Equal(t, copied.Spec, res.Pod.Spec, "the own init container is kept as it is")
+	assert.Equal(t, fingerprint, res.Pod.Annotations[PreparedAnnotation])
+	assert.Equal(t, "18443,18445", res.Pod.Annotations[IstioExcludeOutboundPorts])
+	assert.Equal(t, "18443,18445", res.Pod.Annotations[LinkerdSkipOutboundPorts])
+	// Invoked again: nothing changes.
+	again := Prepare(res.Pod, allRegular(), bundle, nil, settings)
+	assert.Equal(t, res.Pod, again.Pod)
+}
+
 func TestMergePorts(t *testing.T) {
 	t.Parallel()
 	for existing, want := range map[string]string{
