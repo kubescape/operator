@@ -114,7 +114,8 @@ func Prepare(pod *corev1.Pod, sel Selection, bundle []byte, nsAnnotations map[st
 			out.Annotations[PreparedAnnotation] = prepared
 			warnings = append(warnings, "sandbox gateway: rewrote a "+PreparedAnnotation+" annotation the webhook did not set")
 		}
-		// A copy of a pod prepared before a port was added gets it too.
+		// A copy of a pod prepared before a port was added gets it in its annotations; a sidecar already injected into
+		// the copied spec keeps its own exclusions, so such a copy is recreated from its owner.
 		mergeMeshExclusions(out, nsAnnotations, s)
 		return Result{Pod: out, Prepared: true, Warnings: warnings}
 	}
