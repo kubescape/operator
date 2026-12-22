@@ -321,6 +321,13 @@ func (ch *RegistryCommandsHandler) upsertRegistry(ctx context.Context, cmd v1alp
 				logger.L().Error("upsertRegistry - failed to upsert job resource", helpers.Error(err))
 				return err
 			}
+			return nil
+		}
+		// No schedule: remove the CronJob that an earlier version of the registry had.
+		err := ch.k8sAPI.KubernetesClient.BatchV1().CronJobs(ch.config.Namespace()).Delete(groupCtx, registry.GetBase().ResourceName, metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationBackground)})
+		if err != nil && !apierrors.IsNotFound(err) {
+			logger.L().Error("upsertRegistry - failed to delete cron job resource", helpers.Error(err))
+			return fmt.Errorf("failed to delete cronjob %s: %w", registry.GetBase().ResourceName, err)
 		}
 		return nil
 	})
