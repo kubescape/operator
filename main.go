@@ -272,6 +272,7 @@ func main() {
 
 		// create ruleBinding cache with injected rule creator
 		ruleBindingCache := rulebindingcachev1.NewCache(k8sApi, celRuleCreator, operatorConfig.RulesUpdateEnabled(), cfg.RulesUpdateConfig.ExcludeClusterObjects)
+		ruleBindingCache.Start(ctx)
 		dWatcher.AddAdaptor(ruleBindingCache)
 
 		// Rules watcher — syncs k8s-admission rules from CRDs to the creator
