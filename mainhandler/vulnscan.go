@@ -141,6 +141,12 @@ func (actionHandler *ActionHandler) scanRegistriesV2AndUpdateStatus(ctx context.
 	scanTime := time.Now()
 	imageRegistry, err := actionHandler.loadRegistryFromSessionObj()
 	if err != nil {
+		// Scheduled registry scans have no parent OperatorCommand to patch. Use
+		// the registry identity carried alongside the command so a malformed
+		// scan payload still produces a durable failure status.
+		if guid, ok := actionHandler.standaloneRegistryGUID(); ok {
+			actionHandler.exporter.SendRegistryStatus(guid, apitypes.Failed, err.Error(), scanTime)
+		}
 		return fmt.Errorf("failed to load registry from sessionObj: %w", err)
 	}
 
@@ -239,6 +245,21 @@ func (actionHandler *ActionHandler) loadRegistrySecret(ctx context.Context, imag
 		return fmt.Errorf("loadRegistrySecret failed to fill registry secret: %w", err)
 	}
 	return nil
+}
+
+// standaloneRegistryGUID returns the registry identity carried independently
+// of registryInfo-v1. Scheduled scans include it when generating the command,
+// so a malformed registryInfo payload can still be reported against the right
+// registry. Invalid identities are ignored rather than guessed.
+func (actionHandler *ActionHandler) standaloneRegistryGUID() (string, bool) {
+	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil {
+		return "", false
+	}
+	guid, ok := actionHandler.sessionObj.Command.Args[identifiers.AttributeRegistryID].(string)
+	if !ok || strings.TrimSpace(guid) == "" {
+		return "", false
+	}
+	return guid, true
 }
 
 func (actionHandler *ActionHandler) loadRegistryFromSessionObj() (apitypes.ContainerImageRegistry, error) {
