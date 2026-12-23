@@ -97,10 +97,16 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 	l.SetObj(*sessionObj)
 
 	// invoke the job - status will be updated in the job
-	if err := utils.InvokeJobWithContext(ctx, ch.pool, l); err != nil {
+	markedUnstarted := opcmd.Status.Started || opcmd.Status.Executer == "operator"
+	err = utils.InvokeJobWithContextOnOverload(ctx, ch.pool, l, func() {
+		if !markedUnstarted {
+			markedUnstarted = markCommandUnstarted(sessionObj, opcmd.Spec.GUID)
+		}
+	})
+	if err != nil {
 		// Leave unsubmitted commands pending for the next startup list.
 		if ctx.Err() != nil {
-			if !opcmd.Status.Started && opcmd.Status.Executer != "operator" {
+			if !markedUnstarted {
 				markCommandUnstarted(sessionObj, opcmd.Spec.GUID)
 			}
 			return
@@ -110,7 +116,7 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 	}
 }
 
-func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) {
+func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) bool {
 	patchCtx, cancel := context.WithTimeout(context.Background(), unstartedPatchTimeout)
 	defer cancel()
 
@@ -119,7 +125,7 @@ func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) {
 	for {
 		patchErr = sessionObj.SetOperatorCommandStatus(patchCtx, utils.WithUnstarted())
 		if patchErr == nil {
-			return
+			return true
 		}
 		if apierrors.IsNotFound(patchErr) || patchCtx.Err() != nil {
 			break
@@ -129,7 +135,7 @@ func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) {
 		case <-patchCtx.Done():
 			timer.Stop()
 			logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
-			return
+			return false
 		case <-timer.C:
 		}
 		backoff *= 2
@@ -138,4 +144,5 @@ func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) {
 		}
 	}
 	logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
+	return false
 }

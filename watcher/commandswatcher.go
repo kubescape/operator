@@ -147,7 +147,7 @@ func (cwh *CommandWatchHandler) AddHandler(obj runtime.Object) {
 func isAbandonedAdmissionCommand(cmd *v1alpha1.OperatorCommand) bool {
 	return !cmd.Status.Started &&
 		!cmd.Status.Completed &&
-		(cmd.Status.Executer == "" || cmd.Status.Executer == "operator") &&
+		cmd.Status.Executer == "operator" &&
 		cmd.Spec.CommandType == string(command.OperatorCommandTypeOperatorAPI)
 }
 
