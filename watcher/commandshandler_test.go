@@ -153,6 +153,9 @@ func TestInvokeCommandSaturatedPool(t *testing.T) {
 				require.NoError(t, pool.Invoke("busy"))
 
 				client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+				client.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, nil
+				})
 				handler := &OperatorCommandsHandler{pool: pool, k8sAPI: &k8sinterface.KubernetesApi{DynamicClient: client}}
 				cmd := v1alpha1.OperatorCommand{
 					ObjectMeta: metav1.ObjectMeta{Name: "scan", Namespace: "kubescape"},
@@ -182,24 +185,23 @@ func TestInvokeCommandSaturatedPool(t *testing.T) {
 					t.Fatal("command admission did not return")
 				}
 				synctest.Wait()
+				require.Len(t, client.Actions(), 1, "waiting command must record unstarted claim status once before admission")
+				patchAction, ok := client.Actions()[0].(clienttesting.PatchAction)
+				require.True(t, ok)
+				assert.Equal(t, "status", patchAction.GetSubresource())
+				var statusPatch struct {
+					Status v1alpha1.OperatorCommandStatus `json:"status"`
+				}
+				require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &statusPatch))
+				assert.False(t, statusPatch.Status.Started)
+				assert.False(t, statusPatch.Status.Completed)
+				assert.Nil(t, statusPatch.Status.StartedAt)
+				assert.Nil(t, statusPatch.Status.CompletedAt)
+				assert.Nil(t, statusPatch.Status.Error)
+				assert.Equal(t, "operator", statusPatch.Status.Executer)
 				if tc == "shutdown" {
 					assert.Empty(t, jobs)
-					require.Len(t, client.Actions(), 1, "abandoned command must record claim status without marking started or completed")
-					patchAction, ok := client.Actions()[0].(clienttesting.PatchAction)
-					require.True(t, ok)
-					assert.Equal(t, "status", patchAction.GetSubresource())
-					var statusPatch struct {
-						Status v1alpha1.OperatorCommandStatus `json:"status"`
-					}
-					require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &statusPatch))
-					assert.False(t, statusPatch.Status.Started)
-					assert.False(t, statusPatch.Status.Completed)
-					assert.Nil(t, statusPatch.Status.StartedAt)
-					assert.Nil(t, statusPatch.Status.CompletedAt)
-					assert.Nil(t, statusPatch.Status.Error)
-					assert.Equal(t, "operator", statusPatch.Status.Executer)
 				} else {
-					assert.Zero(t, len(client.Actions()), "a waiting command must not be marked completed")
 					require.Len(t, jobs, 1)
 					assert.Equal(t, "scan", <-jobs)
 				}
@@ -459,9 +461,9 @@ func TestInvokeCommandUnstartedPatchRetrySucceeds(t *testing.T) {
 	assert.False(t, patchedStatus.Completed)
 }
 
-func TestInvokeCommandUnstartedPatchExhaustedReplayedAfterDelayedRestart(t *testing.T) {
+func TestInvokeCommandAbandonedAdmissionReplayedAndUnmarkedOldCommandSkipped(t *testing.T) {
 	origTimeout, origDelay, origMaxDelay := unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay
-	unstartedPatchTimeout = 40 * time.Millisecond
+	unstartedPatchTimeout = 100 * time.Millisecond
 	unstartedPatchRetryDelay = 5 * time.Millisecond
 	unstartedPatchMaxDelay = 10 * time.Millisecond
 	defer func() {
@@ -483,22 +485,27 @@ func TestInvokeCommandUnstartedPatchExhaustedReplayedAfterDelayedRestart(t *test
 	require.NoError(t, saturatedPool.Invoke("busy"))
 
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	patchAttempts := 0
+	patched := make(chan v1alpha1.OperatorCommandStatus, 1)
 	client.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		patchAttempts++
-		return true, nil, errors.New("apiserver outage")
+		patchAction := action.(clienttesting.PatchAction)
+		var body struct {
+			Status v1alpha1.OperatorCommandStatus `json:"status"`
+		}
+		require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &body))
+		patched <- body.Status
+		return true, nil, nil
 	})
 	k8sAPI := &k8sinterface.KubernetesApi{DynamicClient: client}
 
 	oldCreated := metav1.NewTime(time.Now().Add(-minOperatorCommandAge - 10*time.Minute))
-	unmarkedCmd := v1alpha1.OperatorCommand{
+	abandonedCmd := v1alpha1.OperatorCommand{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:              "scan-patch-exhausted",
+			Name:              "scan-abandoned-admission",
 			Namespace:         "kubescape",
 			CreationTimestamp: oldCreated,
 		},
 		Spec: v1alpha1.OperatorCommandSpec{
-			GUID:        "guid-patch-exhausted",
+			GUID:        "guid-abandoned-admission",
 			CommandType: string(command.OperatorCommandTypeOperatorAPI),
 			Body:        []byte(`{"commandName":"kubescapeScan"}`),
 		},
@@ -509,22 +516,28 @@ func TestInvokeCommandUnstartedPatchExhaustedReplayedAfterDelayedRestart(t *test
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handler.invokeCommand(shutdownCtx, unmarkedCmd)
+		handler.invokeCommand(shutdownCtx, abandonedCmd)
 	}()
 
-	require.Eventually(t, func() bool {
-		return saturatedPool.Waiting() == 0 && saturatedPool.Running() == 1
-	}, time.Second, time.Millisecond)
+	var persistedStatus v1alpha1.OperatorCommandStatus
+	select {
+	case persistedStatus = <-patched:
+	case <-time.After(time.Second):
+		t.Fatal("expected pre-admission unstarted status patch before waiting")
+	}
+	assert.Equal(t, "operator", persistedStatus.Executer)
+	assert.False(t, persistedStatus.Started)
+	assert.False(t, persistedStatus.Completed)
+
 	cancelShutdown()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("abandoned admission did not return after shutdown")
 	}
-	assert.GreaterOrEqual(t, patchAttempts, 3)
 
-	// Simulate delayed restart (>30m after creation) when no marker was persisted.
-	restartedJobs := make(chan string, 1)
+	// Simulate delayed restart (>30m after creation).
+	restartedJobs := make(chan string, 2)
 	restartedPool, err := ants.NewPoolWithFunc(1, func(v any) {
 		job := v.(utils.Job)
 		restartedJobs <- job.Obj().JobID
@@ -538,17 +551,43 @@ func TestInvokeCommandUnstartedPatchExhaustedReplayedAfterDelayedRestart(t *test
 	restartedHandler := NewOperatorCommandsHandler(restartCtx, restartedPool, k8sAPI, cw, cfg)
 	go restartedHandler.Start()
 
-	raw, err := json.Marshal(unmarkedCmd)
+	// Unrelated old, unstarted, unmarked command left while offline must remain skipped.
+	unrelatedOldCmd := v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "old-unmarked-command",
+			Namespace:         "kubescape",
+			CreationTimestamp: oldCreated,
+		},
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "guid-old-unmarked",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        []byte(`{"commandName":"kubescapeScan"}`),
+		},
+	}
+	rawUnrelated, err := json.Marshal(unrelatedOldCmd)
 	require.NoError(t, err)
-	var obj map[string]any
-	require.NoError(t, json.Unmarshal(raw, &obj))
-	cw.AddHandler(&unstructured.Unstructured{Object: obj})
+	var unrelatedObj map[string]any
+	require.NoError(t, json.Unmarshal(rawUnrelated, &unrelatedObj))
+	cw.AddHandler(&unstructured.Unstructured{Object: unrelatedObj})
+
+	// Command marked before admission wait is recovered and replayed.
+	abandonedCmd.Status = persistedStatus
+	rawAbandoned, err := json.Marshal(abandonedCmd)
+	require.NoError(t, err)
+	var abandonedObj map[string]any
+	require.NoError(t, json.Unmarshal(rawAbandoned, &abandonedObj))
+	cw.AddHandler(&unstructured.Unstructured{Object: abandonedObj})
 
 	select {
 	case jobID := <-restartedJobs:
-		assert.Equal(t, "guid-patch-exhausted", jobID)
+		assert.Equal(t, "guid-abandoned-admission", jobID)
 	case <-time.After(time.Second):
-		t.Fatal("unmarked incomplete command was skipped after delayed restart")
+		t.Fatal("marked abandoned-admission command was skipped after delayed restart")
+	}
+	select {
+	case unexpected := <-restartedJobs:
+		t.Fatalf("unexpectedly dispatched unrelated old unmarked command: %s", unexpected)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

@@ -81,12 +81,21 @@ func ExtractImageID(imageID string) string {
 const poolAdmissionPollInterval = 10 * time.Millisecond
 
 func InvokeJobWithContext(ctx context.Context, workerPool *ants.PoolWithFunc, job Job) error {
+	return InvokeJobWithContextOnOverload(ctx, workerPool, job, nil)
+}
+
+// InvokeJobWithContextOnOverload submits job to workerPool, invoking onOverload
+// once before polling if the first submission hits pool overload.
+func InvokeJobWithContextOnOverload(ctx context.Context, workerPool *ants.PoolWithFunc, job Job, onOverload func()) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	err := workerPool.Invoke(job)
 	if !errors.Is(err, ants.ErrPoolOverload) {
 		return err
+	}
+	if onOverload != nil {
+		onOverload()
 	}
 	ticker := time.NewTicker(poolAdmissionPollInterval)
 	defer ticker.Stop()
