@@ -129,6 +129,33 @@ func TestDeleteRegistryReportsTheFirstFailureAfterTryingEverything(t *testing.T)
 	assert.Equal(t, map[string]bool{"secret": true, "configmap": false, "job": false, "cronjob": false}, remaining(t, client, "registry-a"), "the rest is still removed")
 }
 
+// An update carries the whole registry, so one without a scan frequency has no schedule
+// any more, and the CronJob of the earlier schedule must not go on scanning.
+func TestUpdateRegistryWithoutScanFrequencyRemovesTheSchedule(t *testing.T) {
+	for _, withSchedule := range []bool{true, false} {
+		name := "had no schedule"
+		if withSchedule {
+			name = "had a schedule"
+		}
+		t.Run(name, func(t *testing.T) {
+			objects := append(registryObjects("registry-a", withSchedule), registryObjects("registry-b", true)...)
+			h, client := newRegistryHandler(t, objects...)
+			dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			dynamicClient.PrependReactor("patch", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, nil // the fake tracker does not support server-side apply
+			})
+			h.k8sAPI.DynamicClient = dynamicClient
+			cmd := deleteRegistryCommand(t, "registry-a") // same body, no scan frequency
+			cmd.Spec.CommandType = string(command.OperatorCommandTypeUpdateRegistry)
+
+			require.NoError(t, h.upsertRegistry(context.Background(), cmd, false))
+
+			assert.Equal(t, map[string]bool{"secret": true, "configmap": true, "job": true, "cronjob": false}, remaining(t, client, "registry-a"))
+			assert.True(t, remaining(t, client, "registry-b")["cronjob"], "another registry's schedule stays")
+		})
+	}
+}
+
 func checkRegistryCommand(t *testing.T, name string) v1alpha1.OperatorCommand {
 	t.Helper()
 	registry := armotypes.AWSImageRegistry{
