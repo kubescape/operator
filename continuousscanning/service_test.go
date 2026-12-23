@@ -385,7 +385,7 @@ func TestServiceListen_DropsNilAndTypedNilObjects(t *testing.T) {
 		cfg: cfg,
 	}
 
-	go s.listenEvents(shutdownCh, resourceEventsCh, q)
+	go s.listenEvents(context.Background(), shutdownCh, resourceEventsCh, q)
 
 	var typedNilUnstructured *unstructured.Unstructured
 	var typedNilPod *corev1.Pod
@@ -407,5 +407,94 @@ func TestServiceListen_DropsNilAndTypedNilObjects(t *testing.T) {
 	case extra := <-q.ResultChan:
 		t.Fatalf("unexpected extra event received: %v", extra)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestContinuousScanningService_DoubleStop(t *testing.T) {
+	ctx := context.Background()
+	dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	loader := NewTargetLoader(&stubFetcher{data: podMatchRules})
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	css := NewContinuousScanningService(operatorConfig, dynClient, loader)
+	require.NoError(t, css.Launch(ctx))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		css.Stop()
+		css.Stop()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for double Stop()")
+	}
+}
+
+func TestContinuousScanningService_StopAfterFailedLaunch(t *testing.T) {
+	t.Run("stop after failed launch", func(t *testing.T) {
+		ctx := context.Background()
+		dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		loader := NewTargetLoader(NewFileFetcher(strings.NewReader("null")))
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+		require.NoError(t, err)
+
+		css := NewContinuousScanningService(operatorConfig, dynClient, loader)
+		require.Error(t, css.Launch(ctx))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			css.Stop()
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Stop() deadlocked after failed Launch()")
+		}
+	})
+
+	t.Run("stop without launch", func(t *testing.T) {
+		dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		loader := NewTargetLoader(&stubFetcher{data: podMatchRules})
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+		require.NoError(t, err)
+
+		css := NewContinuousScanningService(operatorConfig, dynClient, loader)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			css.Stop()
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Stop() deadlocked when Launch() was never called")
+		}
+	})
+}
+
+func TestContinuousScanningService_ContextCancelStopsWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	loader := NewTargetLoader(&stubFetcher{data: podMatchRules})
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	css := NewContinuousScanningService(operatorConfig, dynClient, loader)
+	require.NoError(t, css.Launch(ctx))
+
+	cancel()
+
+	select {
+	case <-css.workDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("work did not exit after context cancellation without Stop()")
 	}
 }

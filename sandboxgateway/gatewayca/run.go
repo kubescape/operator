@@ -3,6 +3,8 @@ package gatewayca
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -15,7 +17,7 @@ type Config struct {
 	Namespace       string
 	Gateway         GatewayIdentity
 	Addr            string
-	ServiceNames    []string
+	ServiceNames    []string // the serving certificate's names, which intermediates may not sign
 	IntermediateTTL time.Duration
 	Policy          Policy
 	MinInterval     time.Duration
@@ -32,6 +34,10 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 	if cfg.Refresh <= 0 {
 		cfg.Refresh = defaultRefresh
 	}
+	h, sc, err := newEndpoint(client, cfg, store)
+	if err != nil {
+		return err
+	}
 	for {
 		err := refresh(ctx, client, cfg, store)
 		if err == nil {
@@ -47,24 +53,40 @@ func Run(ctx context.Context, client kubernetes.Interface, cfg Config, store *St
 	st, _ := store.Get()
 	logger.L().Info("sandbox gateway CA ready", helpers.String("rootFingerprint", Fingerprint(st.Current.Cert)),
 		helpers.String("rootNotAfter", st.Current.Cert.NotAfter.Format(time.RFC3339)), helpers.String("addr", cfg.Addr))
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(cfg.Refresh)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-t.C:
-				if err := refresh(ctx, client, cfg, store); err != nil {
-					logger.L().Ctx(ctx).Warning("sandbox gateway CA: refresh failed; keeping the last roots", helpers.Error(err))
+				if err := refresh(runCtx, client, cfg, store); err != nil {
+					logger.L().Ctx(runCtx).Warning("sandbox gateway CA: refresh failed; keeping the last roots", helpers.Error(err))
 				}
 			}
 		}
 	}()
-	issuer := NewIssuer(cfg.IntermediateTTL, nil)
+	err = serve(runCtx, cfg.Addr, h, sc)
+	cancel()
+	wg.Wait()
+	return err
+}
+
+// newEndpoint builds the signing handler and its serving certificate from the same service names.
+func newEndpoint(client kubernetes.Interface, cfg Config, store *Store) (*Handler, *servingCert, error) {
+	names := slices.Clone(cfg.ServiceNames)
+	issuer, err := NewIssuer(cfg.IntermediateTTL, names, nil)
+	if err != nil {
+		return nil, nil, err
+	}
 	h := NewHandler(NewAuthenticator(client, cfg.Gateway), issuer, store, PodsCarry(client), cfg.MinInterval).LimitSources(cfg.SourceLimit)
 	h.nextGrace = cfg.NextRootGrace
-	return Serve(ctx, cfg.Addr, h, cfg.ServiceNames)
+	return h, &servingCert{store: store, names: names, ttl: 24 * time.Hour, now: h.now}, nil
 }
 
 // refresh applies the rotation schedule to the root Secret, publishes the trust ConfigMap and updates store.

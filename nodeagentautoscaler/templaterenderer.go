@@ -61,7 +61,8 @@ type TemplateResourcePair struct {
 type TemplateRenderer struct {
 	templatePath         string
 	template             *template.Template
-	mu                   sync.RWMutex // Protects template during reload
+	mu                   sync.RWMutex // Protects the parsed template
+	reloadMu             sync.Mutex   // Serializes reloads from the autoscaler and watcher
 	watcher              *fsnotify.Watcher
 	watchWG              sync.WaitGroup
 	stopCh               chan struct{}
@@ -92,6 +93,9 @@ func NewTemplateRenderer(templatePath string, goMemLimitPercentage float64, node
 
 // loadTemplate loads the template from the file system
 func (tr *TemplateRenderer) loadTemplate() error {
+	tr.reloadMu.Lock()
+	defer tr.reloadMu.Unlock()
+
 	content, err := os.ReadFile(tr.templatePath)
 	if err != nil {
 		return fmt.Errorf("failed to read template file %s: %w", tr.templatePath, err)
@@ -123,9 +127,6 @@ func (tr *TemplateRenderer) StartWatching(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to create file watcher: %w", err)
 	}
-	tr.watcher = watcher
-	tr.stopCh = make(chan struct{})
-
 	// Watch the directory containing the template (ConfigMap mount point)
 	// Kubernetes ConfigMaps are mounted as symlinks, so we watch the directory
 	dir := filepath.Dir(tr.templatePath)
@@ -135,6 +136,9 @@ func (tr *TemplateRenderer) StartWatching(ctx context.Context) error {
 		}
 		return fmt.Errorf("failed to watch directory %s: %w", dir, err)
 	}
+
+	tr.watcher = watcher
+	tr.stopCh = make(chan struct{})
 
 	logger.L().Info("started watching template file for changes",
 		helpers.String("path", tr.templatePath),
@@ -148,6 +152,11 @@ func (tr *TemplateRenderer) StartWatching(ctx context.Context) error {
 // watchLoop watches for file changes and reloads the template
 func (tr *TemplateRenderer) watchLoop(ctx context.Context, watcher *fsnotify.Watcher, stopCh <-chan struct{}) {
 	defer tr.watchWG.Done()
+	defer func() {
+		if err := watcher.Close(); err != nil {
+			logger.L().Warning("failed to close template watcher", helpers.Error(err))
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -191,6 +200,7 @@ func (tr *TemplateRenderer) watchLoop(ctx context.Context, watcher *fsnotify.Wat
 func (tr *TemplateRenderer) StopWatching() {
 	if tr.stopCh != nil {
 		close(tr.stopCh)
+		tr.stopCh = nil
 	}
 	if tr.watcher != nil {
 		if err := tr.watcher.Close(); err != nil {
@@ -198,7 +208,6 @@ func (tr *TemplateRenderer) StopWatching() {
 		}
 	}
 	tr.watchWG.Wait()
-	tr.stopCh = nil
 	tr.watcher = nil
 }
 

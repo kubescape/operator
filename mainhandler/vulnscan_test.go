@@ -16,16 +16,24 @@ import (
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
+	apitypes "github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/utils-k8s-go/armometadata"
+	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	exporters "github.com/kubescape/operator/admission/exporter"
+	"github.com/kubescape/operator/admission/rules"
 	"github.com/kubescape/operator/config"
+	"github.com/kubescape/operator/utils"
 	dockerregistry "github.com/moby/moby/api/types/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -367,4 +375,319 @@ func TestSendAllImagesToRegistryScan_EmptyAndNilCommands(t *testing.T) {
 		nil,
 		{ImageScanParams: apis.ImageScanParams{ImageTag: "registry.example.com/repo/img:v1", JobID: "job-1"}},
 	}))
+}
+
+func TestLoadRegistryFromSessionObj_InvalidArgs(t *testing.T) {
+	tests := []struct {
+		name       string
+		sessionObj *utils.SessionObj
+	}{
+		{
+			name:       "nil sessionObj",
+			sessionObj: nil,
+		},
+		{
+			name:       "nil command",
+			sessionObj: &utils.SessionObj{Command: nil},
+		},
+		{
+			name:       "nil args",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: nil}},
+		},
+		{
+			name:       "missing registryInfo key",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: map[string]interface{}{}}},
+		},
+		{
+			name: "wrong type for registryInfo",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistryInfoArgKey: "not-a-map"},
+				},
+			},
+		},
+		{
+			name: "nil map for registryInfo",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistryInfoArgKey: (map[string]interface{})(nil)},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &ActionHandler{sessionObj: tt.sessionObj}
+			var got apitypes.ContainerImageRegistry
+			var err error
+			require.NotPanics(t, func() {
+				got, err = h.loadRegistryFromSessionObj()
+			})
+			assert.Nil(t, got)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestLoadRegistrySecret_InvalidArgs(t *testing.T) {
+	tests := []struct {
+		name       string
+		sessionObj *utils.SessionObj
+	}{
+		{
+			name:       "nil sessionObj",
+			sessionObj: nil,
+		},
+		{
+			name:       "nil command",
+			sessionObj: &utils.SessionObj{Command: nil},
+		},
+		{
+			name:       "nil args",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: nil}},
+		},
+		{
+			name:       "missing registrySecretName key",
+			sessionObj: &utils.SessionObj{Command: &apis.Command{Args: map[string]interface{}{}}},
+		},
+		{
+			name: "wrong type for registrySecretName",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistrySecretNameArgKey: 12345},
+				},
+			},
+		},
+		{
+			name: "empty registrySecretName",
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					Args: map[string]interface{}{apitypes.RegistrySecretNameArgKey: ""},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &ActionHandler{sessionObj: tt.sessionObj}
+			var err error
+			require.NotPanics(t, func() {
+				err = h.loadRegistrySecret(context.Background(), &apitypes.AWSImageRegistry{})
+			})
+			assert.Error(t, err)
+		})
+	}
+}
+
+type recordedRegistryStatus struct {
+	guid          string
+	status        apitypes.RegistryScanStatus
+	statusMessage string
+}
+
+type recordingExporter struct {
+	statuses []recordedRegistryStatus
+}
+
+var _ exporters.Exporter = (*recordingExporter)(nil)
+
+func (r *recordingExporter) SendAdmissionAlert(_ rules.RuleFailure) {}
+
+func (r *recordingExporter) SendRegistryStatus(guid string, status apitypes.RegistryScanStatus, statusMessage string, _ time.Time) {
+	r.statuses = append(r.statuses, recordedRegistryStatus{
+		guid:          guid,
+		status:        status,
+		statusMessage: statusMessage,
+	})
+}
+
+func validRegistryInfoMap(guid string) map[string]interface{} {
+	return map[string]interface{}{
+		"guid":     guid,
+		"provider": string(apitypes.Quay),
+	}
+}
+
+func TestScanRegistriesV2AndUpdateStatus_InvalidArgs(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(
+		config.CapabilitiesConfig{
+			Components: config.Components{
+				Kubevuln: config.Component{Enabled: true},
+			},
+		},
+		armometadata.ClusterConfig{},
+		nil,
+		config.Config{Namespace: "kubescape"},
+	)
+	require.NoError(t, err)
+
+	t.Run("missing registryInfo returns error without sending registry status", func(t *testing.T) {
+		exp := &recordingExporter{}
+		h := &ActionHandler{
+			config:   cfg,
+			exporter: exp,
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					CommandName: apis.TypeScanRegistryV2,
+					Args:        map[string]interface{}{},
+				},
+			},
+		}
+
+		var scanErr error
+		require.NotPanics(t, func() {
+			scanErr = h.scanRegistriesV2AndUpdateStatus(context.Background())
+		})
+		require.Error(t, scanErr)
+		assert.Empty(t, exp.statuses)
+	})
+
+	t.Run("valid registryInfo with missing registrySecretName sends Failed registry status", func(t *testing.T) {
+		exp := &recordingExporter{}
+		h := &ActionHandler{
+			config:   cfg,
+			exporter: exp,
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					CommandName: apis.TypeScanRegistryV2,
+					Args: map[string]interface{}{
+						apitypes.RegistryInfoArgKey: validRegistryInfoMap("reg-guid-123"),
+					},
+				},
+			},
+		}
+
+		var scanErr error
+		require.NotPanics(t, func() {
+			scanErr = h.scanRegistriesV2AndUpdateStatus(context.Background())
+		})
+		require.Error(t, scanErr)
+		require.Len(t, exp.statuses, 1)
+		assert.Equal(t, "reg-guid-123", exp.statuses[0].guid)
+		assert.Equal(t, apitypes.Failed, exp.statuses[0].status)
+		assert.Contains(t, exp.statuses[0].statusMessage, apitypes.RegistrySecretNameArgKey)
+	})
+}
+
+func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(
+		config.CapabilitiesConfig{
+			Components: config.Components{
+				Kubevuln: config.Component{Enabled: true},
+			},
+		},
+		armometadata.ClusterConfig{},
+		nil,
+		config.Config{Namespace: "kubescape"},
+	)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name               string
+		args               map[string]interface{}
+		withParentCommand  bool
+		wantRegistryStatus bool
+		wantOperatorPatch  bool
+		wantErrSubstring   string
+	}{
+		{
+			name:               "scheduled command without registryInfo reports neither registry status nor OperatorCommand status",
+			args:               map[string]interface{}{},
+			withParentCommand:  false,
+			wantRegistryStatus: false,
+			wantOperatorPatch:  false,
+		},
+		{
+			name:               "OperatorCommand without registryInfo patches OperatorCommand error only",
+			args:               map[string]interface{}{},
+			withParentCommand:  true,
+			wantRegistryStatus: false,
+			wantOperatorPatch:  true,
+			wantErrSubstring:   apitypes.RegistryInfoArgKey,
+		},
+		{
+			name: "scheduled command with valid registryInfo and missing secretName sends Failed registry status",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey: validRegistryInfoMap("reg-guid-456"),
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantOperatorPatch:  false,
+			wantErrSubstring:   apitypes.RegistrySecretNameArgKey,
+		},
+		{
+			name: "OperatorCommand with valid registryInfo and missing secretName reports both registry and OperatorCommand failure",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey: validRegistryInfoMap("reg-guid-789"),
+			},
+			withParentCommand:  true,
+			wantRegistryStatus: true,
+			wantOperatorPatch:  true,
+			wantErrSubstring:   apitypes.RegistrySecretNameArgKey,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exp := &recordingExporter{}
+			dynamic := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			var patches []v1alpha1.OperatorCommandStatus
+			dynamic.PrependReactor("patch", v1alpha1.SchemaGroupVersionResource.Resource, func(action ktesting.Action) (bool, runtime.Object, error) {
+				var body struct {
+					Status v1alpha1.OperatorCommandStatus `json:"status"`
+				}
+				if err := json.Unmarshal(action.(ktesting.PatchAction).GetPatch(), &body); err != nil {
+					return true, nil, err
+				}
+				patches = append(patches, body.Status)
+				return true, &unstructured.Unstructured{}, nil
+			})
+
+			session := utils.SessionObj{
+				Command: &apis.Command{
+					CommandName: apis.TypeScanRegistryV2,
+					Args:        tt.args,
+				},
+			}
+			if tt.withParentCommand {
+				session.ParentCommandDetails = &utils.OperatorCommandDetails{
+					Command:   &v1alpha1.OperatorCommand{ObjectMeta: metav1.ObjectMeta{Namespace: "kubescape", Name: "registry-scan-cmd"}},
+					StartedAt: time.Now(),
+					Client:    &k8sinterface.KubernetesApi{DynamicClient: dynamic},
+				}
+			}
+
+			h := &MainHandler{
+				config:   cfg,
+				exporter: exp,
+				k8sAPI:   &k8sinterface.KubernetesApi{DynamicClient: dynamic},
+			}
+			job := utils.Job{}
+			job.SetContext(context.Background())
+			job.SetObj(session)
+
+			require.NotPanics(t, func() {
+				h.handleRequest(job)
+			})
+
+			if tt.wantRegistryStatus {
+				require.Len(t, exp.statuses, 1)
+				assert.Equal(t, apitypes.Failed, exp.statuses[0].status)
+				assert.Contains(t, exp.statuses[0].statusMessage, tt.wantErrSubstring)
+			} else {
+				assert.Empty(t, exp.statuses)
+			}
+
+			if tt.wantOperatorPatch {
+				require.Len(t, patches, 1)
+				assert.True(t, patches[0].Completed)
+				require.NotNil(t, patches[0].Error)
+				assert.Contains(t, patches[0].Error.Message, tt.wantErrSubstring)
+			} else {
+				assert.Empty(t, patches)
+			}
+		})
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -34,13 +35,15 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
 	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
-	sbomEvents := make(<-chan watch.Event)
+	var sbomEvents <-chan watch.Event
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer eventQueue.Stop()
 
 	// The watcher is considered unavailable by default
-	sbomWatcherUnavailable := make(chan struct{})
-	go func() {
-		sbomWatcherUnavailable <- struct{}{}
-	}()
+	sbomWatcherUnavailable := make(chan struct{}, 1)
+	sbomWatcherUnavailable <- struct{}{}
 
 	// SBOM watcher needs pods to build a map of <image ID> : set of <wlid>
 	watchOpts := metav1.ListOptions{
@@ -56,21 +59,36 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 	go wh.watchRetry(ctx, watchOpts)
 
 	// start watching SBOMs
-	go wh.HandleSBOMEvents(eventQueue, cmdCh, errorCh)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		wh.handleSBOMEvents(ctx, eventQueue, cmdCh, errorCh)
+	}()
 
 	// notifyWatcherDown notifies the appropriate channel that the watcher
 	// is down and backs off for the retry interval to not produce
 	// unnecessary events
 	notifyWatcherDown := func(watcherDownCh chan<- struct{}) {
-		go func() { watcherDownCh <- struct{}{} }()
-		time.Sleep(retryInterval)
+		select {
+		case watcherDownCh <- struct{}{}:
+		default:
+		}
+		timer := time.NewTimer(retryInterval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
 	}
 
 	// get the initial SBOMs
 	if err := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 		return wh.storageClient.SpdxV1beta1().SBOMSyfts("").List(ctx, opts)
 	}).EachListItem(ctx, metav1.ListOptions{}, func(obj runtime.Object) error {
-		sbom := obj.(*spdxv1beta1.SBOMSyft)
+		sbom, ok := obj.(*spdxv1beta1.SBOMSyft)
+		if !ok {
+			return nil
+		}
 		// simulate "add" event
 		eventQueue.Enqueue(watch.Event{
 			Type:   watch.Added,
@@ -82,8 +100,16 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 	}
 
 	var watcher watch.Interface
+	defer func() {
+		if watcher != nil {
+			watcher.Stop()
+		}
+	}()
+
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		// FIXME select processes the events randomly, so we might see the SBOM event before the pod event
 		case event := <-wh.eventQueue.ResultChan: // this is the event queue for pods
 			// skip non-pod objects
@@ -134,7 +160,7 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 			}
 
 			var err error
-			watcher, err = wh.getSBOMWatcher()
+			watcher, err = wh.getSBOMWatcher(ctx)
 			if err != nil {
 				notifyWatcherDown(sbomWatcherUnavailable)
 			} else {
@@ -148,12 +174,23 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 // HandleSBOMEvents passes SBOMSyft events to the SBOM observer, if any, and,
 // unless image scans are disabled, turns them into vulnerability scan commands.
 func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
+	wh.handleSBOMEvents(context.Background(), eventQueue, producedCommands, errorCh)
+}
+
+func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	defer close(errorCh)
 
 	for e := range eventQueue.ResultChan {
+		if ctx.Err() != nil {
+			return
+		}
 		obj, ok := e.Object.(*spdxv1beta1.SBOMSyft)
 		if !ok {
-			errorCh <- ErrUnsupportedObject
+			select {
+			case errorCh <- ErrUnsupportedObject:
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 
@@ -205,7 +242,11 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 						helpers.String("namespace", obj.ObjectMeta.Namespace),
 						helpers.String("imageID", containerData.ImageID),
 						helpers.Int("attempts", attempt))
-					errorCh <- err
+					select {
+					case errorCh <- err:
+					case <-ctx.Done():
+						return
+					}
 					continue
 				}
 				wh.sbomRetryAttempts.Set(key, attempt+1)
@@ -217,7 +258,13 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 					helpers.Int("attempt", attempt+1),
 					helpers.String("delay", delay.String()))
 				go func(ev watch.Event, d time.Duration) {
-					time.Sleep(d)
+					timer := time.NewTimer(d)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return
+					case <-timer.C:
+					}
 					if eventQueue.Closed() {
 						return
 					}
@@ -230,7 +277,11 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 				helpers.String("namespace", obj.ObjectMeta.Namespace),
 				helpers.Interface("annotations", obj.ObjectMeta.Annotations),
 				helpers.Error(err))
-			errorCh <- err
+			select {
+			case errorCh <- err:
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		// success: clear any retry bookkeeping for this SBOM
@@ -245,13 +296,17 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 		}
 		// send
 		logger.L().Info("scanning SBOM", helpers.String("wlid", cmd.Wlid), helpers.String("slug", containerData.Slug), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-		producedCommands <- cmd
+		select {
+		case producedCommands <- cmd:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
-func (wh *WatchHandler) getSBOMWatcher() (watch.Interface, error) {
+func (wh *WatchHandler) getSBOMWatcher(ctx context.Context) (watch.Interface, error) {
 	// no need to support ExcludeNamespaces and IncludeNamespaces since node-agent will respect them as well
-	return wh.storageClient.SpdxV1beta1().SBOMSyfts("").Watch(context.Background(), metav1.ListOptions{})
+	return wh.storageClient.SpdxV1beta1().SBOMSyfts("").Watch(ctx, metav1.ListOptions{})
 }
 
 func hashFromImageID(imageID string) string {

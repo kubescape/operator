@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +27,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -218,18 +223,34 @@ func TestRegistryCommandsHandler_StopsOnClosedCommandsChannel(t *testing.T) {
 }
 
 func TestDeleteRegistry_RespectsContextCancellation(t *testing.T) {
-	h, client := newRegistryHandler(t, registryObjects("registry-a", true)...)
-
-	ctx, cancel := context.WithCancel(context.Background())
+	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	client.PrependReactor("delete", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
-		if ctx.Err() != nil {
-			return true, nil, ctx.Err()
-		}
-		return false, nil, nil
-	})
+	for _, tc := range []struct {
+		name        string
+		ctx         context.Context
+		wantErr     error
+		wantDeletes int32
+	}{
+		{"canceled", canceled, context.Canceled, 0},
+		{"background", context.Background(), nil, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Fake client actions omit the context. Let client-go handle cancellation.
+			var deletes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodDelete, r.Method)
+				deletes.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(server.Close)
 
-	err := h.deleteRegistry(ctx, deleteRegistryCommand(t, "registry-a"))
-	require.ErrorIs(t, err, context.Canceled)
+			h, _ := newRegistryHandler(t)
+			h.k8sAPI.KubernetesClient = kubernetes.NewForConfigOrDie(&rest.Config{Host: server.URL})
+
+			err := h.deleteRegistry(tc.ctx, deleteRegistryCommand(t, "registry-a"))
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.wantDeletes, deletes.Load())
+		})
+	}
 }

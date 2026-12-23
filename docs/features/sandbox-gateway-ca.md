@@ -145,10 +145,22 @@ Who gets one:
 The intermediate takes only the key from the CSR; the CSR's subject and names
 are ignored. It lives 24 hours (`intermediateTTL`, at most 7 days), never past
 its root, has path length 0 (it can sign leaves, not further CAs), and its
-common name is the node name (cut at 64 characters). It may not sign names
-under `svc` or `cluster.local`: the issuer's own serving certificate is for
-such a name and is signed by the root, so a leaked node key cannot
-impersonate the issuer. The node controller renews at half its life. Every
+common name is the node name (cut at 64 characters). It may sign any name,
+in-cluster ones included, except the issuer's own service names
+`<serviceName>.<namespace>.svc` and `<serviceName>.<namespace>.svc.cluster.local`
+(and names under them; the match ignores case and covers wildcards). The
+issuer's serving certificate is for those names and is signed by the root.
+The node controller already accepts only a serving certificate signed directly
+by the root (a verified chain of length 2), so a leaf from a node intermediate
+is refused there first; the name exclusion is a second defense, for any client
+that trusts the root without that check. Renaming `serviceName` should be
+paired with an emergency root rotation (`sandbox.kubescape.io/rotate-root=emergency`),
+which cuts off intermediates issued under the old name; the first defense does
+not depend on names. Both lists come from the same
+configuration, and the operator refuses to start with a blank or invalid
+`serviceName`. An intermediate issued by an older operator
+excludes all of `svc` and `cluster.local` until it is renewed. The node
+controller renews at half its life. Every
 issue is logged with the node, pod, serial and root, and the previous one this
 replica issued for the node.
 
@@ -170,8 +182,8 @@ rate limits are in memory and per replica. Nothing is revoked: an older intermed
 until it expires.
 
 What this does not bound: an intermediate has no name constraints beyond the
-in-cluster suffixes, so a leaked node key can mint any public name for any
-prepared pod in the cluster until it expires. Whoever can create pods in the
+issuer's names, so a leaked node key can mint any public or in-cluster name
+for any prepared pod in the cluster until it expires. Whoever can create pods in the
 operator's namespace can run a pod as the gateway's service account, set an
 owner reference and a node name, and pass these checks; treat that namespace
 like the root Secret.
@@ -224,6 +236,9 @@ fails, so the pod restarts instead of running with no issuer.
   sources to the CNI; if the gateway pods use the host network, admit the
   node addresses instead.
 - The Service `serviceName` with `issuerPort`, and the RBAC listed above.
+- An operator image released after v0.2.279. v0.2.279 has neither the CA nor
+  the trust webhook (#626), nor the in-cluster names and issuer-name checks
+  (#647, #648), nor the refresh shutdown fix (#654).
 
 ## Tests
 

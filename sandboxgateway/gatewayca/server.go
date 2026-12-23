@@ -319,12 +319,9 @@ func (s *servingCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return s.cert, nil
 }
 
-// Serve runs the signing endpoint over TLS on addr, with a root-signed certificate for serviceNames, until ctx ends.
-func Serve(ctx context.Context, addr string, h *Handler, serviceNames []string) error {
-	if len(serviceNames) == 0 {
-		return errors.New("no service names for the serving certificate")
-	}
-	srv := newServer(addr, h, &servingCert{store: h.store, names: serviceNames, ttl: 24 * time.Hour, now: h.now})
+// serve runs the signing endpoint over TLS on addr with sc's root-signed certificate until ctx ends.
+func serve(ctx context.Context, addr string, h *Handler, sc *servingCert) error {
+	srv := newServer(addr, h, sc)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
 	select {

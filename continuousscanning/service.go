@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -28,6 +29,9 @@ type ContinuousScanningService struct {
 	tl                TargetLoader
 	shutdownRequested chan struct{}
 	workDone          chan struct{}
+	stopOnce          sync.Once
+	mu                sync.Mutex
+	started           bool
 	k8sdynamic        dynamic.Interface
 	eventHandlers     []EventHandler
 	eventQueue        *watcher.CooldownQueue
@@ -49,12 +53,12 @@ func (s *ContinuousScanningService) listen(ctx context.Context) error {
 	wp.Run(ctx, resourceEventsCh)
 	logger.L().Info("ran watch pool")
 
-	go s.listenEvents(s.shutdownRequested, resourceEventsCh, s.eventQueue)
+	go s.listenEvents(ctx, s.shutdownRequested, resourceEventsCh, s.eventQueue)
 
 	return nil
 }
 
-func (s *ContinuousScanningService) listenEvents(shutdownCh <-chan struct{}, resourceEventsCh <-chan watch.Event, out *watcher.CooldownQueue) {
+func (s *ContinuousScanningService) listenEvents(ctx context.Context, shutdownCh <-chan struct{}, resourceEventsCh <-chan watch.Event, out *watcher.CooldownQueue) {
 	defer out.Stop()
 
 	for {
@@ -77,6 +81,8 @@ func (s *ContinuousScanningService) listenEvents(shutdownCh <-chan struct{}, res
 			}
 			out.Enqueue(e)
 		case <-shutdownCh:
+			return
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -121,6 +127,9 @@ func (s *ContinuousScanningService) Launch(ctx context.Context) error {
 	if err := s.listen(ctx); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.started = true
+	s.mu.Unlock()
 	go s.work(ctx)
 	return nil
 }
@@ -130,8 +139,15 @@ func (s *ContinuousScanningService) AddEventHandler(fn EventHandler) {
 }
 
 func (s *ContinuousScanningService) Stop() {
-	close(s.shutdownRequested)
-	<-s.workDone
+	s.stopOnce.Do(func() {
+		close(s.shutdownRequested)
+	})
+	s.mu.Lock()
+	started := s.started
+	s.mu.Unlock()
+	if started {
+		<-s.workDone
+	}
 }
 
 func NewContinuousScanningService(cfg config.IConfig, client dynamic.Interface, tl TargetLoader, h ...EventHandler) *ContinuousScanningService {

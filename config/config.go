@@ -16,6 +16,7 @@ import (
 	exporters "github.com/kubescape/operator/admission/exporter"
 	"github.com/kubescape/operator/admission/rulesupdate"
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type Component struct {
@@ -220,6 +221,8 @@ type SandboxTrustWebhookConfig struct {
 	NSSInitImage string `mapstructure:"nssInitImage"`
 	// GatewayPort is the gateway listener, excluded from mesh sidecars.
 	GatewayPort int `mapstructure:"gatewayPort"`
+	// GatewayHandoffPort is the gateway's second listener, used during upgrades, also excluded (0: none).
+	GatewayHandoffPort int `mapstructure:"gatewayHandoffPort"`
 }
 
 // SBOMExportConfig configures the export of node SBOMs to Dependency-Track,
@@ -594,6 +597,8 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("sandboxGateway.trustWebhook.initImage", "")
 	viper.SetDefault("sandboxGateway.trustWebhook.nssInitImage", "")
 	viper.SetDefault("sandboxGateway.trustWebhook.gatewayPort", 18443)
+	// Omitted: no second port, so an install that already uses 18445 as gatewayPort keeps its webhook.
+	viper.SetDefault("sandboxGateway.trustWebhook.gatewayHandoffPort", 0)
 
 	viper.AutomaticEnv()
 
@@ -622,6 +627,11 @@ func LoadConfig(path string) (Config, error) {
 		if strings.TrimSpace(control) == "" {
 			return Config{}, fmt.Errorf("excludeControls contains an empty control identifier")
 		}
+	}
+
+	// The issuer's DNS names, and so what node intermediates may not sign, are built from this Service name.
+	if errs := validation.IsDNS1035Label(c.SandboxGateway.ServiceName); len(errs) > 0 {
+		return Config{}, fmt.Errorf("invalid sandboxGateway.serviceName %q: %s", c.SandboxGateway.ServiceName, strings.Join(errs, "; "))
 	}
 
 	if _, err := compileRegexes(c.IncludeNamespacesRegex); err != nil {

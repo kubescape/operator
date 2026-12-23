@@ -217,7 +217,13 @@ func resolveRepositoriesForScan(ctx context.Context, client interfaces.RegistryC
 }
 
 func (actionHandler *ActionHandler) loadRegistrySecret(ctx context.Context, imageRegistry apitypes.ContainerImageRegistry) error {
-	secretName := actionHandler.sessionObj.Command.Args[apitypes.RegistrySecretNameArgKey].(string)
+	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil {
+		return errors.New("loadRegistrySecret: missing command in sessionObj")
+	}
+	secretName, ok := actionHandler.sessionObj.Command.Args[apitypes.RegistrySecretNameArgKey].(string)
+	if !ok || secretName == "" {
+		return fmt.Errorf("loadRegistrySecret: missing or invalid %q command arg", apitypes.RegistrySecretNameArgKey)
+	}
 	secret, err := actionHandler.k8sAPI.KubernetesClient.CoreV1().Secrets(actionHandler.config.Namespace()).Get(ctx, secretName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("loadRegistrySecret failed to get secret: %w", err)
@@ -236,7 +242,13 @@ func (actionHandler *ActionHandler) loadRegistrySecret(ctx context.Context, imag
 }
 
 func (actionHandler *ActionHandler) loadRegistryFromSessionObj() (apitypes.ContainerImageRegistry, error) {
-	regInfo := actionHandler.sessionObj.Command.Args[apitypes.RegistryInfoArgKey].(map[string]interface{})
+	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil {
+		return nil, errors.New("scanRegistriesV2: missing command in sessionObj")
+	}
+	regInfo, ok := actionHandler.sessionObj.Command.Args[apitypes.RegistryInfoArgKey].(map[string]interface{})
+	if !ok || regInfo == nil {
+		return nil, fmt.Errorf("scanRegistriesV2: missing or invalid %q command arg", apitypes.RegistryInfoArgKey)
+	}
 	regInfoBytes, err := json.Marshal(regInfo)
 	if err != nil {
 		return nil, fmt.Errorf("scanRegistriesV2 failed to marshal command arg: %w", err)

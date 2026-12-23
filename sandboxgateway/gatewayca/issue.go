@@ -9,7 +9,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // ErrBadRequest marks a signing request the issuer refuses.
@@ -26,9 +30,6 @@ func rootExpiring(root *x509.Certificate, now time.Time) bool {
 	return root.NotAfter.Sub(now) < rootWarnWindow
 }
 
-// excludedDomains keeps intermediates from minting in-cluster names, such as the issuer's own service.
-var excludedDomains = []string{"svc", "cluster.local"}
-
 // maxCNLength is the X.520 upper bound on a common name.
 const maxCNLength = 64
 
@@ -37,12 +38,21 @@ const maxIntermediateTTL = 7 * 24 * time.Hour
 
 // Issuer signs node intermediates.
 type Issuer struct {
-	ttl time.Duration
-	now func() time.Time
+	ttl      time.Duration
+	reserved []string // the issuer's own service names, which intermediates may not sign
+	now      func() time.Time
 }
 
-// NewIssuer returns an issuer of ttl-long intermediates (24h if ttl <= 0, at most 7 days); now nil means time.Now.
-func NewIssuer(ttl time.Duration, now func() time.Time) *Issuer {
+// NewIssuer returns an issuer of ttl-long intermediates (24h if ttl <= 0, at most 7 days) that may not sign reserved; now nil means time.Now.
+func NewIssuer(ttl time.Duration, reserved []string, now func() time.Time) (*Issuer, error) {
+	if len(reserved) == 0 {
+		return nil, errors.New("no issuer names to exclude from intermediates")
+	}
+	for _, name := range reserved {
+		if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+			return nil, fmt.Errorf("issuer name %q: %s", name, strings.Join(errs, "; "))
+		}
+	}
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
@@ -50,7 +60,7 @@ func NewIssuer(ttl time.Duration, now func() time.Time) *Issuer {
 	if now == nil {
 		now = time.Now
 	}
-	return &Issuer{ttl: ttl, now: now}
+	return &Issuer{ttl: ttl, reserved: slices.Clone(reserved), now: now}, nil
 }
 
 // Issue signs a node intermediate with root over the CSR's key only; errors wrap ErrBadRequest for a refused CSR.
@@ -95,7 +105,7 @@ func (i *Issuer) Issue(csrPEM []byte, node string, root Root) (*x509.Certificate
 		IsCA:                  true,
 		MaxPathLen:            0,
 		MaxPathLenZero:        true,
-		ExcludedDNSDomains:    excludedDomains,
+		ExcludedDNSDomains:    i.reserved,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, root.Cert, pub, root.Key)
 	if err != nil {

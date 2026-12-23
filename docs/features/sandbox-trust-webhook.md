@@ -98,8 +98,11 @@ On a prepared pod the webhook adds:
   unprepared: one no policy selects, one whose bundle is missing, stale or
   unreadable, one whose policy cache has not synced, and one the webhook
   declines (above), whatever init container it carries.
-- the mesh exclusions for the gateway port (`gatewayPort`, default 18443),
-  merged into any existing value:
+- the mesh exclusions for the gateway ports (`gatewayPort`, default 18443, and
+  `gatewayHandoffPort`, the listener a new gateway pod takes during a
+  blue/green upgrade: opt in, for example 18445; the chart leaves it 0, so the
+  webhook adds only the primary port, unless the handoff is on), merged
+  into any existing value:
   `traffic.sidecar.istio.io/excludeOutboundPorts` (Istio) and
   `config.linkerd.io/skip-outbound-ports` (Linkerd). For each, when the pod
   has no value the namespace's annotation of the same name is carried over
@@ -109,7 +112,11 @@ On a prepared pod the webhook adds:
   mesh-wide exclusion you rely on in the namespace annotation (or the pod's
   own); adding 18443 to the mesh-wide default does not help, because the pod
   value still hides it. A port already covered, by itself, a range or `*`, is
-  left as it is. The annotations are added to every prepared pod; a pod
+  left as it is. An excluded port is excluded for every destination, not only the gateway's
+  address: the mesh no longer captures outbound traffic to that port (18443, and 18445 when
+  `gatewayHandoffPort` is set, which the chart does only with the handoff on). The annotations
+  are added to every prepared pod, also a copy
+  of one prepared before a port was added (see reinvocation below); a pod
   without a mesh ignores them.
 - a check in the init container: the webhook passes the annotation's
   fingerprints (`--expect-roots`), and the init container fails if the bundle
@@ -208,8 +215,11 @@ cannot write its files at all.
 - `reinvocationPolicy: IfNeeded`, so the webhook runs again after a later
   webhook changes the pod. A selected pod that already has the webhook's own
   init container is left as it is, except that its prepared annotation is
-  rewritten from the bundle, so a reinvocation changes nothing and a sidecar
-  added later gets no trust settings.
+  rewritten from the bundle and the gateway ports are merged into its mesh
+  annotations (a copy of a pod prepared before `gatewayHandoffPort` was set
+  gets it). A reinvocation then changes nothing, and a sidecar added later
+  gets no trust settings. A copy whose sidecar was injected into the copied
+  spec keeps that sidecar's exclusions: recreate it from its owner.
 - "Its own" means an init container named `kubescape-sandbox-trust` with the
   configured `initImage`, the webhook's command, whose `--expect-roots` must
   be the current bundle's fingerprints, and no arguments, its two
@@ -235,6 +245,7 @@ cannot write its files at all.
 | `initImage` | (none, required) | Image with `/usr/bin/sandbox-trust-init` and the system roots; the chart sets the operator image |
 | `nssInitImage` | (empty) | Image with `certutil` for the Chromium step; empty uses the browser container's image, which also keeps that image's own NSS store |
 | `gatewayPort` | `18443` | Gateway listener port excluded from mesh sidecars |
+| `gatewayHandoffPort` | `0` | The gateway's upgrade listener port, also excluded (0: none). Opt in, for example 18445: the chart sets it only with the handoff on. A value equal to `gatewayPort` or out of range is logged and ignored, and the webhook still serves. The operator reads it once at start, so restart the operator after changing it and check it serves the new value before the next step. Meshed pods admitted before that lack the exclusion: recreate them (a rollout restart of their owner; a container restart does not run admission again) after the operator restart and before a gateway upgrade moves the redirect to this port |
 
 RBAC the operator needs: get, list and watch on `sandboxpolicies` and
 `clustersandboxpolicies` (`kubescape.io`), on namespaces and on pods, and on
