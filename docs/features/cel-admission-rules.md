@@ -148,6 +148,31 @@ The label is read from the binding and the setting from the operator config,
 never from the admitted object. A label on a ClusterRoleBinding or Namespace
 has no effect, so whoever creates the object cannot turn off its evaluation.
 
+## Namespace Labels
+
+`RBCache` matches a binding's `namespaceSelector` against namespace labels from
+an informer, not against a fresh read from the API.
+
+**Freshness.** Each operator replica has its own cache, filled by a watch. After
+a label change there is a short delay before a replica sees it, and a longer one
+while the watch reconnects. In that time a namespace that just came into scope
+can miss a rule, and one that just left it can still get one. An evaluation that
+is finished is not repeated when the cache catches up. This affects alerts, not
+whether the request is admitted. If a workload must be covered from its first
+request, label the namespace before you create the workload.
+
+**Permissions.** The operator needs `get`, `list` and `watch` on `namespaces`.
+The Helm chart grants all three.
+
+| Missing | Effect |
+|---|---|
+| `list` or `watch` | The cache may never fill, or label changes are seen late. Until the first sync, the namespace is read from the API with `get` |
+| `get` | A namespace that is not in the cache yet cannot be read. Bindings with a `namespaceSelector` are skipped for that evaluation, and the operator logs `failed to get namespace` |
+
+**Startup.** The admission server does not wait for the first sync. Until then
+an evaluation that has to check a `namespaceSelector` reads its namespace with
+one GET. If the sync takes longer than five seconds, the operator logs a warning.
+
 ## Event Type Constant
 
 `admission/cel/cel.go` defines:

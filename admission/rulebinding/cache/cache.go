@@ -33,9 +33,9 @@ const (
 	// creates a cluster-scoped object cannot turn off its evaluation.
 	IncludeClusterObjects = "includeClusterObjects"
 
-	// defaultNamespaceSyncTimeout bounds how long Start waits for the initial
-	// namespace informer sync so admission server startup cannot hang if
-	// namespace LIST is blocked (for example by RBAC).
+	// defaultNamespaceSyncTimeout is how long the initial namespace informer
+	// sync may take before Start logs a warning (for example when RBAC blocks
+	// namespace LIST).
 	defaultNamespaceSyncTimeout = 5 * time.Second
 )
 
@@ -81,8 +81,9 @@ func NewCache(k8sClient k8sclient.K8sClientInterface, ruleCreator rules.RuleCrea
 	}
 }
 
-// Start runs the namespace informer until ctx is canceled and waits up to
-// syncTimeout for the initial cache sync before returning.
+// Start runs the namespace informer until ctx is canceled. It does not wait for
+// the initial sync: the admission listener also serves the sandbox trust route,
+// and getNamespace reads from the API until the informer has synced.
 func (c *RBCache) Start(ctx context.Context) {
 	if c.namespaceInformer == nil {
 		return
@@ -94,12 +95,14 @@ func (c *RBCache) Start(ctx context.Context) {
 		if timeout <= 0 {
 			timeout = defaultNamespaceSyncTimeout
 		}
-		syncCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
+		go func() {
+			syncCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
 
-		if !k8scache.WaitForCacheSync(syncCtx.Done(), c.namespaceInformer.HasSynced) {
-			logger.L().Ctx(ctx).Warning("RBCache namespace informer did not complete initial sync before timeout; falling back to direct namespace Get")
-		}
+			if !k8scache.WaitForCacheSync(syncCtx.Done(), c.namespaceInformer.HasSynced) && ctx.Err() == nil {
+				logger.L().Ctx(ctx).Warning("RBCache namespace informer did not complete initial sync before timeout; falling back to direct namespace Get")
+			}
+		}()
 	})
 }
 
