@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/armosec/armoapi-go/apis"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -55,6 +57,9 @@ const (
 //     isolates every pod matching them — including pods owned by other workloads
 //     that reuse the same labels (blue/green, canary, a second Deployment reusing
 //     "app="). Quarantine assumes the selector identifies the intended pods.
+//   - Other policies: NetworkPolicies only add up, so traffic that another policy
+//     allows for the same pods stays allowed. The plan names those policies; it
+//     does not change them.
 //   - Pod targets: a NetworkPolicy selects pods by label, not by name. A
 //     controller-managed pod's labels are shared by every replica of its template
 //     (pod-template-hash, etc.), so quarantining a Pod isolates the whole
@@ -75,7 +80,7 @@ func (r *QuarantineRemediator) Plan(ctx context.Context, req Request) (Plan, err
 	if err := validateTarget(req.Target); err != nil {
 		return Plan{}, err
 	}
-	selector, err := r.resolvePodSelector(ctx, req.Target)
+	selector, podLabels, err := r.resolvePodSelector(ctx, req.Target)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -84,10 +89,18 @@ func (r *QuarantineRemediator) Plan(ctx context.Context, req Request) (Plan, err
 	if err != nil {
 		return Plan{}, err
 	}
+	desc := fmt.Sprintf("deny-all NetworkPolicy %q isolating %s (podSelector %s); %s", np.Name, req.Target, metav1.FormatLabelSelector(selector), quarantineCaveat)
+	allowing, err := r.allowingPolicies(ctx, np, podLabels)
+	switch {
+	case err != nil:
+		desc += fmt.Sprintf("; could not check whether other NetworkPolicies allow traffic for these pods: %v", err)
+	case len(allowing) > 0:
+		desc += fmt.Sprintf("; NOT fully isolated: other NetworkPolicies still allow traffic for these pods: %s", strings.Join(allowing, ", "))
+	}
 	return Plan{
 		Action:      string(apis.OperatorActionQuarantine),
 		Target:      req.Target,
-		Description: fmt.Sprintf("deny-all NetworkPolicy %q isolating %s (podSelector %s); %s", np.Name, req.Target, metav1.FormatLabelSelector(selector), quarantineCaveat),
+		Description: desc,
 		Patch:       string(body),
 	}, nil
 }
@@ -193,50 +206,99 @@ func (r *QuarantineRemediator) Revert(ctx context.Context, t Target, dryRun bool
 	}, nil
 }
 
+// allowingPolicies returns the names of the NetworkPolicies, other than planned,
+// that have an allow rule and select a pod of the target. A deny-all policy
+// cannot take back what they allow. Pods can have labels that their template
+// does not show, such as statefulset.kubernetes.io/pod-name, so the running pods
+// are compared too.
+func (r *QuarantineRemediator) allowingPolicies(ctx context.Context, planned *networkingv1.NetworkPolicy, templateLabels map[string]string) ([]string, error) {
+	policies, err := r.client.NetworkingV1().NetworkPolicies(planned.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	pods, err := r.client.CoreV1().Pods(planned.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: metav1.FormatLabelSelector(&planned.Spec.PodSelector),
+	})
+	if err != nil {
+		return nil, err
+	}
+	podLabels := []labels.Set{templateLabels}
+	for i := range pods.Items {
+		podLabels = append(podLabels, pods.Items[i].Labels)
+	}
+
+	var names []string
+	for i := range policies.Items {
+		np := &policies.Items[i]
+		if np.Name == planned.Name || !hasAllowRule(&np.Spec) {
+			continue
+		}
+		selector, err := metav1.LabelSelectorAsSelector(&np.Spec.PodSelector)
+		if err != nil {
+			return nil, fmt.Errorf("NetworkPolicy %q: %w", np.Name, err)
+		}
+		if slices.ContainsFunc(podLabels, func(l labels.Set) bool { return selector.Matches(l) }) {
+			names = append(names, np.Name)
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// hasAllowRule reports whether spec has a rule for a direction it applies to.
+func hasAllowRule(spec *networkingv1.NetworkPolicySpec) bool {
+	applies := func(t networkingv1.PolicyType) bool {
+		return len(spec.PolicyTypes) == 0 || slices.Contains(spec.PolicyTypes, t)
+	}
+	return len(spec.Ingress) > 0 && applies(networkingv1.PolicyTypeIngress) ||
+		len(spec.Egress) > 0 && applies(networkingv1.PolicyTypeEgress)
+}
+
 // resolvePodSelector returns the label selector that selects the target's
-// running pods, read from the live object so quarantine isolates the existing
+// running pods and the labels of those pods, read from the live object so quarantine isolates the existing
 // pods without recreating them. The full selector (both matchLabels and
 // matchExpressions) is preserved so workloads using set-based selectors are
 // isolated correctly.
-func (r *QuarantineRemediator) resolvePodSelector(ctx context.Context, t Target) (*metav1.LabelSelector, error) {
+func (r *QuarantineRemediator) resolvePodSelector(ctx context.Context, t Target) (*metav1.LabelSelector, map[string]string, error) {
 	var selector *metav1.LabelSelector
+	var podLabels map[string]string
 	switch strings.ToLower(t.Kind) {
 	case "deployment":
 		o, err := r.client.AppsV1().Deployments(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		selector = o.Spec.Selector
+		selector, podLabels = o.Spec.Selector, o.Spec.Template.Labels
 	case "statefulset":
 		o, err := r.client.AppsV1().StatefulSets(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		selector = o.Spec.Selector
+		selector, podLabels = o.Spec.Selector, o.Spec.Template.Labels
 	case "daemonset":
 		o, err := r.client.AppsV1().DaemonSets(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		selector = o.Spec.Selector
+		selector, podLabels = o.Spec.Selector, o.Spec.Template.Labels
 	case "pod":
 		o, err := r.client.CoreV1().Pods(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		// The pod's full label set is used as the selector. For a
 		// controller-managed pod those labels (pod-template-hash, etc.) are shared
 		// by every replica of the template, so this isolates the whole
 		// ReplicaSet/template — a NetworkPolicy cannot select one pod by name. See
 		// the type doc for the isolation-semantics rationale.
-		selector = &metav1.LabelSelector{MatchLabels: o.Labels}
+		selector, podLabels = &metav1.LabelSelector{MatchLabels: o.Labels}, o.Labels
 	default:
-		return nil, fmt.Errorf("quarantine: unsupported target kind %q (supported: Deployment, StatefulSet, DaemonSet, Pod)", t.Kind)
+		return nil, nil, fmt.Errorf("quarantine: unsupported target kind %q (supported: Deployment, StatefulSet, DaemonSet, Pod)", t.Kind)
 	}
 	if selector == nil || (len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
-		return nil, fmt.Errorf("quarantine: %s has no pod selector labels to isolate; cannot build a NetworkPolicy", t)
+		return nil, nil, fmt.Errorf("quarantine: %s has no pod selector labels to isolate; cannot build a NetworkPolicy", t)
 	}
-	return selector, nil
+	return selector, podLabels, nil
 }
 
 // buildNetworkPolicy assembles the deny-all NetworkPolicy: it selects the
