@@ -90,7 +90,7 @@ func (r *QuarantineRemediator) Plan(ctx context.Context, req Request) (Plan, err
 		return Plan{}, err
 	}
 	desc := fmt.Sprintf("deny-all NetworkPolicy %q isolating %s (podSelector %s); %s", np.Name, req.Target, metav1.FormatLabelSelector(selector), quarantineCaveat)
-	allowing, err := r.allowingPolicies(ctx, req.Target.Namespace, podLabels)
+	allowing, err := r.allowingPolicies(ctx, np, podLabels)
 	switch {
 	case err != nil:
 		desc += fmt.Sprintf("; could not check whether other NetworkPolicies allow traffic for these pods: %v", err)
@@ -206,25 +206,38 @@ func (r *QuarantineRemediator) Revert(ctx context.Context, t Target, dryRun bool
 	}, nil
 }
 
-// allowingPolicies returns the names of the NetworkPolicies in namespace that
-// select a pod with podLabels and have an allow rule. A deny-all policy cannot
-// take back what they allow.
-func (r *QuarantineRemediator) allowingPolicies(ctx context.Context, namespace string, podLabels map[string]string) ([]string, error) {
-	policies, err := r.client.NetworkingV1().NetworkPolicies(namespace).List(ctx, metav1.ListOptions{})
+// allowingPolicies returns the names of the NetworkPolicies, other than planned,
+// that have an allow rule and select a pod of the target. A deny-all policy
+// cannot take back what they allow. Pods can have labels that their template
+// does not show, such as statefulset.kubernetes.io/pod-name, so the running pods
+// are compared too.
+func (r *QuarantineRemediator) allowingPolicies(ctx context.Context, planned *networkingv1.NetworkPolicy, templateLabels map[string]string) ([]string, error) {
+	policies, err := r.client.NetworkingV1().NetworkPolicies(planned.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
+	pods, err := r.client.CoreV1().Pods(planned.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: metav1.FormatLabelSelector(&planned.Spec.PodSelector),
+	})
+	if err != nil {
+		return nil, err
+	}
+	podLabels := []labels.Set{templateLabels}
+	for i := range pods.Items {
+		podLabels = append(podLabels, pods.Items[i].Labels)
+	}
+
 	var names []string
 	for i := range policies.Items {
 		np := &policies.Items[i]
-		if !hasAllowRule(&np.Spec) {
+		if np.Name == planned.Name || !hasAllowRule(&np.Spec) {
 			continue
 		}
 		selector, err := metav1.LabelSelectorAsSelector(&np.Spec.PodSelector)
 		if err != nil {
 			return nil, fmt.Errorf("NetworkPolicy %q: %w", np.Name, err)
 		}
-		if selector.Matches(labels.Set(podLabels)) {
+		if slices.ContainsFunc(podLabels, func(l labels.Set) bool { return selector.Matches(l) }) {
 			names = append(names, np.Name)
 		}
 	}
