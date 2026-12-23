@@ -1,6 +1,7 @@
 package exporters
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -43,7 +44,7 @@ func TestSendAdmissionAlert_EnforcesMaxAlertsPerMinute(t *testing.T) {
 	require.NoError(t, err)
 
 	for i := 0; i < 10; i++ {
-		exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+		exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 			BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "exec"},
 			RuleID:           "R2000",
 		})
@@ -102,7 +103,7 @@ func TestSendAdmissionAlert_ConcurrentAlertsSendOneLimitNotice(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+			exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 				BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "exec"},
 				RuleID:           "R2000",
 			})

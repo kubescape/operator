@@ -434,7 +434,7 @@ func (av *AdmissionValidator) evaluate(ctx context.Context, attrs admission.Attr
 		logger.L().Info("Rule matched",
 			helpers.String("ruleID", failure.GetRuleId()),
 			helpers.Interface("failure", failure))
-		av.exporter.SendAdmissionAlert(failure)
+		av.exporter.SendAdmissionAlert(ctx, failure)
 	}
 }
 

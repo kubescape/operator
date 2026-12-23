@@ -147,14 +147,14 @@ func (actionHandler *ActionHandler) scanRegistriesV2AndUpdateStatus(ctx context.
 	err = actionHandler.scanRegistriesV2(ctx, imageRegistry)
 	if err != nil {
 		if err.Error() == noImagesToScanError { // nothing to scan
-			actionHandler.exporter.SendRegistryStatus(imageRegistry.GetBase().GUID, apitypes.Completed, "", scanTime)
+			actionHandler.exporter.SendRegistryStatus(ctx, imageRegistry.GetBase().GUID, apitypes.Completed, "", scanTime)
 			return nil
 		}
-		actionHandler.exporter.SendRegistryStatus(imageRegistry.GetBase().GUID, apitypes.Failed, err.Error(), scanTime)
+		actionHandler.exporter.SendRegistryStatus(ctx, imageRegistry.GetBase().GUID, apitypes.Failed, err.Error(), scanTime)
 		return err
 	}
 
-	actionHandler.exporter.SendRegistryStatus(imageRegistry.GetBase().GUID, apitypes.InProgress, "", scanTime)
+	actionHandler.exporter.SendRegistryStatus(ctx, imageRegistry.GetBase().GUID, apitypes.InProgress, "", scanTime)
 	return nil
 }
 
