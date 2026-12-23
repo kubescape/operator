@@ -529,7 +529,7 @@ func TestListRulesForObject_NamespaceSelectorCached(t *testing.T) {
 
 	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, false, false)
 	c.Start(ctx)
-	require.True(t, c.namespaceInformer.HasSynced())
+	require.Eventually(t, c.namespaceInformer.HasSynced, 5*time.Second, 10*time.Millisecond)
 
 	// Reset counters after initial informer sync.
 	listCalls.Store(0)
@@ -640,7 +640,7 @@ func TestListRulesForObject_NamespaceSelectorUnsyncedFallback(t *testing.T) {
 	assert.Empty(t, c.ListRulesForObject(t.Context(), missingPod))
 }
 
-func TestStart_BoundedWaitOnFailedSync(t *testing.T) {
+func TestStart_DoesNotWaitForNamespaceSync(t *testing.T) {
 	prodNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "prod",
@@ -663,7 +663,7 @@ func TestStart_BoundedWaitOnFailedSync(t *testing.T) {
 	defer cancel()
 
 	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, false, false)
-	c.syncTimeout = 50 * time.Millisecond
+	c.syncTimeout = time.Minute
 
 	done := make(chan struct{})
 	go func() {
@@ -674,11 +674,11 @@ func TestStart_BoundedWaitOnFailedSync(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Start did not return within bounded syncTimeout when namespace LIST failed")
+		t.Fatal("Start waited for the namespace sync")
 	}
 
 	assert.False(t, c.namespaceInformer.HasSynced())
-	assert.GreaterOrEqual(t, listCalls.Load(), int32(1))
+	require.Eventually(t, func() bool { return listCalls.Load() >= 1 }, 5*time.Second, 10*time.Millisecond)
 
 	// Direct-Get fallback must still work while the informer is unsynced.
 	c.addRuleBinding(&typesv1.RuntimeAlertRuleBinding{
