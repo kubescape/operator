@@ -350,6 +350,16 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 			authConfigs = append(authConfigs, secrets[i]...)
 		}
 	}
+	// kubevuln pulls the image when it has no SBOM of it, so it needs the credentials of the
+	// registry scan secrets too. It uses the first entry for a registry: the pull secrets
+	// stay in front. A host has no image to pull.
+	if _, isHost := utils.HostNodeFromWlid(actionHandler.wlid); !isHost {
+		imageScanConfig, err := getImageScanConfig(actionHandler.k8sAPI, actionHandler.config.Namespace(), nil, "")
+		if err != nil {
+			return fmt.Errorf("failed to get registry scan credentials: %w", err)
+		}
+		authConfigs = append(authConfigs, imageScanConfig.authConfigs...)
+	}
 
 	span.AddEvent("scanning", trace.WithAttributes(attribute.String("wlid", actionHandler.wlid)))
 	cmd := &apis.WebsocketScanCommand{
