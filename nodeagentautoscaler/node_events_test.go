@@ -794,11 +794,14 @@ func TestReconcileOwnerRefreshFailureWithNewGroup(t *testing.T) {
 			}, metav1.CreateOptions{})
 			require.NoError(t, err)
 			require.NoError(t, a.initOwnerReference(ctx))
-			switch scenario {
-			case "transient error":
-				client.PrependReactor("get", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+			failLookup := scenario == "transient error"
+			client.PrependReactor("get", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+				if failLookup {
 					return true, nil, apierrors.NewServiceUnavailable("retry later")
-				})
+				}
+				return false, nil, nil
+			})
+			switch scenario {
 			case "deleted":
 				require.NoError(t, deployments.Delete(ctx, operator.Name, metav1.DeleteOptions{}))
 			case "terminating":
@@ -816,27 +819,65 @@ func TestReconcileOwnerRefreshFailureWithNewGroup(t *testing.T) {
 			require.Empty(t, retained.OwnerReferences, "adoption needs a fresh, live owner")
 			created, err := sets.Get(ctx, "node-agent-b", metav1.GetOptions{})
 			require.NoError(t, err)
-			if scenario == "transient error" {
-				require.True(t, metav1.IsControlledBy(created, operator), "new groups keep the cached owner")
-			} else {
-				require.Empty(t, created.OwnerReferences, "do not reuse a retired UID")
+			require.Empty(t, created.OwnerReferences, "do not reuse an unverified UID")
+
+			if scenario != "deleted" {
+				require.NoError(t, deployments.Delete(ctx, operator.Name, metav1.DeleteOptions{}))
+			}
+			failLookup = false
+			replacement, err := deployments.Create(ctx, &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: operator.Name, Namespace: a.namespace, UID: "new-uid"},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, a.Reconcile(ctx))
+			for _, name := range []string{retained.Name, created.Name} {
+				ds, err := sets.Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.True(t, metav1.IsControlledBy(ds, replacement), name)
 			}
 		})
 	}
 }
 
-func TestCreateConflictDoesNotAdoptUsingCachedOwner(t *testing.T) {
+func TestReconcileNewGroupAfterDeploymentReplacement(t *testing.T) {
 	ctx := t.Context()
-	a, client := coverageAutoscaler(t, coverageNode("a", "a", true))
+	operator := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "kubescape", UID: "old-uid"}}
+	a, client := coverageAutoscaler(t, coverageNode("a", "a", true), operator)
+	a.operatorDeployment = operator.Name
+	require.NoError(t, a.initOwnerReference(ctx))
+
+	// There is no existing DaemonSet to trigger an ownerless-object repair.
+	deployments := client.AppsV1().Deployments(a.namespace)
+	require.NoError(t, deployments.Delete(ctx, operator.Name, metav1.DeleteOptions{}))
+	operator.UID = "new-uid"
+	replacement, err := deployments.Create(ctx, operator, metav1.CreateOptions{})
+	require.NoError(t, err)
 	require.NoError(t, a.Reconcile(ctx))
-	sets := client.AppsV1().DaemonSets(a.namespace)
-	existing, err := sets.Get(ctx, "node-agent-a", metav1.GetOptions{})
+	created, err := client.AppsV1().DaemonSets(a.namespace).Get(ctx, "node-agent-a", metav1.GetOptions{})
 	require.NoError(t, err)
-	require.Empty(t, existing.OwnerReferences)
-	a.ownerRef = &metav1.OwnerReference{Kind: "Deployment", Name: "operator", UID: "cached"}
-	// Simulate a concurrent create between listing the group and creating it.
-	require.NoError(t, a.createDaemonSet(ctx, existing.DeepCopy()))
-	updated, err := sets.Get(ctx, existing.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Empty(t, updated.OwnerReferences)
+	require.True(t, metav1.IsControlledBy(created, replacement), "a cached UID can refer to a deleted Deployment")
+}
+
+func TestOwnerLookupRetriesWithoutAnotherNodeEvent(t *testing.T) {
+	operator := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "operator", Namespace: "kubescape", UID: "operator-uid"}}
+	a, client := coverageAutoscaler(t, coverageNode("a", "a", true), operator)
+	a.operatorDeployment = operator.Name
+	// Fail both the initial reconciliation and the initial node notification.
+	var attempts atomic.Int32
+	client.PrependReactor("get", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		if attempts.Add(1) <= 2 {
+			return true, nil, apierrors.NewServiceUnavailable("retry later")
+		}
+		return false, nil, nil
+	})
+
+	done := make(chan struct{})
+	go func() { defer close(done); a.Start(t.Context()) }()
+	defer func() { a.Stop(); <-done }()
+
+	// Periodic recovery is an hour away. Only the queue can repair the owner.
+	require.Eventually(t, func() bool {
+		ds, err := client.AppsV1().DaemonSets(a.namespace).Get(t.Context(), "node-agent-a", metav1.GetOptions{})
+		return err == nil && metav1.IsControlledBy(ds, operator)
+	}, 6*time.Second, 50*time.Millisecond)
 }
