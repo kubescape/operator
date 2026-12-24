@@ -142,7 +142,7 @@ func (a *Autoscaler) Start(ctx context.Context) {
 	defer func() { cancel(); queue.ShutDown(); <-stopped }()
 	logger.L().Info("starting node agent autoscaler", helpers.String("namespace", a.namespace), helpers.String("reconcileInterval", interval.String()))
 	if err := a.initOwnerReference(ctx); err != nil {
-		logger.L().Error("failed to initialize owner reference, DaemonSets will not be garbage collected on helm uninstall", helpers.Error(err))
+		logger.L().Error("failed to initialize owner reference, retrying on the next reconciliation", helpers.Error(err))
 	}
 	// Keep registration retries on a separate key so a successful reconciliation
 	// cannot reset their backoff. Queue shutdown cancels pending retries.
@@ -230,6 +230,14 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 	ctx, finish := telemetry.Reconcile(ctx)
 	defer func() { finish(err) }()
 	logger.L().Debug("starting reconciliation")
+
+	// Retry a lookup that failed before. Without the owner reference the managed
+	// DaemonSets are not garbage collected on helm uninstall.
+	if a.ownerRef == nil && a.operatorDeployment != "" {
+		if err := a.initOwnerReference(ctx); err != nil {
+			logger.L().Error("failed to initialize owner reference, DaemonSets are not garbage collected on helm uninstall until a retry succeeds", helpers.Error(err))
+		}
+	}
 
 	// Get current node groups
 	nodeGroups, err := a.nodeGrouper.getNodeGroups(ctx, true)
@@ -481,6 +489,10 @@ func (a *Autoscaler) updateDaemonSetIfNeeded(ctx context.Context, existing, desi
 	desired.ObjectMeta.ResourceVersion = existing.ObjectMeta.ResourceVersion
 	desired.ObjectMeta.UID = existing.ObjectMeta.UID
 	desired.ObjectMeta.CreationTimestamp = existing.ObjectMeta.CreationTimestamp
+	// An unknown owner must not remove the owner reference set earlier.
+	if len(desired.OwnerReferences) == 0 {
+		desired.OwnerReferences = existing.OwnerReferences
+	}
 
 	// Ensure our management labels are set
 	if desired.Labels == nil {
