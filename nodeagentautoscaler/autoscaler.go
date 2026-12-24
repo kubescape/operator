@@ -97,7 +97,14 @@ func (a *Autoscaler) initOwnerReference(ctx context.Context) error {
 
 	deployment, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, a.operatorDeployment, metav1.GetOptions{})
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			a.ownerRef = nil
+		}
 		return err
+	}
+	if deployment.DeletionTimestamp != nil {
+		a.ownerRef = nil
+		return fmt.Errorf("operator Deployment %s is terminating", deployment.Name)
 	}
 
 	blockOwnerDeletion := true
@@ -257,10 +264,11 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 
 	// Retry failed lookups and refresh the UID before adopting an ownerless
 	// DaemonSet. A Deployment recreated under the same name has a new UID.
+	ownerLookupFailed := false
 	if refreshOwner && a.operatorDeployment != "" {
 		if err := a.initOwnerReference(ctx); err != nil {
-			a.ownerRef = nil
-			logger.L().Error("failed to initialize owner reference, DaemonSets are not garbage collected on helm uninstall until a retry succeeds", helpers.Error(err))
+			ownerLookupFailed = true
+			logger.L().Error("failed to refresh owner reference, deferring ownership repair", helpers.Error(err))
 		}
 	}
 
@@ -292,7 +300,7 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 				processedNames[name] = true
 				// Ownership can recover before sizing data does. Preserve the
 				// retained template and never take over an existing owner.
-				if a.ownerRef != nil && len(ds.OwnerReferences) == 0 {
+				if !ownerLookupFailed && a.ownerRef != nil && len(ds.OwnerReferences) == 0 {
 					desired := ds.DeepCopy()
 					desired.OwnerReferences = []metav1.OwnerReference{*a.ownerRef}
 					if err := a.updateDaemonSetIfNeeded(ctx, ds, desired); err != nil {
@@ -339,8 +347,8 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 		desiredDS.Annotations[ArgoCDCompareOptionsAnnotation] = "IgnoreExtraneous"
 		desiredDS.Annotations[ArgoCDSyncOptionsAnnotation] = "Prune=false"
 
-		// Set owner reference to operator deployment for garbage collection
-		if a.ownerRef != nil {
+		// Never adopt an existing group using an unverified cached owner.
+		if !ownerLookupFailed && a.ownerRef != nil {
 			desiredDS.OwnerReferences = []metav1.OwnerReference{*a.ownerRef}
 		}
 
@@ -462,7 +470,14 @@ func (a *Autoscaler) createDaemonSet(ctx context.Context, ds *appsv1.DaemonSet) 
 		helpers.String("name", ds.Name),
 		helpers.String("namespace", a.namespace))
 
-	createdDS, err := a.client.AppsV1().DaemonSets(a.namespace).Create(ctx, ds, metav1.CreateOptions{})
+	// Preserve the cached owner for new groups on a transient refresh failure.
+	// If creation races with another writer, the update below must not use it.
+	toCreate := ds
+	if len(ds.OwnerReferences) == 0 && a.ownerRef != nil {
+		toCreate = ds.DeepCopy()
+		toCreate.OwnerReferences = []metav1.OwnerReference{*a.ownerRef}
+	}
+	createdDS, err := a.client.AppsV1().DaemonSets(a.namespace).Create(ctx, toCreate, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			// Check if the existing DaemonSet is managed by us before updating
