@@ -283,8 +283,18 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 			// Canonical names can change when another colliding group appears
 			// or disappears. Retain old coverage by group identity, not name.
 			for name, ds := range existingByName {
-				if a.daemonSetTargetsGroup(ds, group) {
-					processedNames[name] = true
+				if !a.daemonSetTargetsGroup(ds, group) {
+					continue
+				}
+				processedNames[name] = true
+				// Ownership can recover before sizing data does. Preserve the
+				// retained template and never take over an existing owner.
+				if a.ownerRef != nil && len(ds.OwnerReferences) == 0 {
+					desired := ds.DeepCopy()
+					desired.OwnerReferences = []metav1.OwnerReference{*a.ownerRef}
+					if err := a.updateDaemonSetIfNeeded(ctx, ds, desired); err != nil {
+						failures = append(failures, fmt.Errorf("restore owner of %s: %w", name, err))
+					}
 				}
 			}
 			continue

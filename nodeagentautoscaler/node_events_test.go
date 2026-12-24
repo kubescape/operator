@@ -695,3 +695,39 @@ func TestReconcileRecoversOwnerReferenceAfterFailedLookup(t *testing.T) {
 		require.Equal(t, deployment.UID, refs[0].UID, name)
 	}
 }
+
+func TestReconcileRestoresOwnerOfRetainedDaemonSet(t *testing.T) {
+	ctx := context.Background()
+	node := coverageNode("node", "a", true)
+	a, client := coverageAutoscaler(t, node)
+	a.operatorDeployment = "operator"
+	sets := client.AppsV1().DaemonSets(a.namespace)
+
+	// The Deployment lookup fails while the group is ready for sizing.
+	require.NoError(t, a.Reconcile(ctx))
+	original, err := sets.Get(ctx, "node-agent-a", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, original.OwnerReferences)
+
+	// The operator becomes visible only after the last ready node is lost.
+	node.Status.Conditions[0].Status = corev1.ConditionFalse
+	node.Status.Allocatable = nil
+	_, err = client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	operator, err := client.AppsV1().Deployments(a.namespace).Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: a.operatorDeployment, Namespace: a.namespace, UID: "operator-uid"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, a.Reconcile(ctx))
+	retained, err := sets.Get(ctx, original.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, original.Spec, retained.Spec)
+	require.True(t, metav1.IsControlledBy(retained, operator), "uninstall must collect the retained DaemonSet")
+
+	client.ClearActions()
+	require.NoError(t, a.Reconcile(ctx))
+	for _, action := range client.Actions() {
+		require.False(t, action.Matches("update", "daemonsets"), "ownership is already current")
+	}
+}
