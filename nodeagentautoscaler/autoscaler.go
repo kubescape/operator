@@ -231,14 +231,6 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 	defer func() { finish(err) }()
 	logger.L().Debug("starting reconciliation")
 
-	// Retry a lookup that failed before. Without the owner reference the managed
-	// DaemonSets are not garbage collected on helm uninstall.
-	if a.ownerRef == nil && a.operatorDeployment != "" {
-		if err := a.initOwnerReference(ctx); err != nil {
-			logger.L().Error("failed to initialize owner reference, DaemonSets are not garbage collected on helm uninstall until a retry succeeds", helpers.Error(err))
-		}
-	}
-
 	// Get current node groups
 	nodeGroups, err := a.nodeGrouper.getNodeGroups(ctx, true)
 	if err != nil {
@@ -256,9 +248,20 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 	// identity. The kubescape.io/node-group label value is NOT unique: the default
 	// group and a real group can legitimately share a label value (e.g. "default").
 	existingByName := make(map[string]*appsv1.DaemonSet, len(existingDaemonSets))
+	refreshOwner := a.ownerRef == nil
 	for i := range existingDaemonSets {
 		ds := &existingDaemonSets[i]
 		existingByName[ds.Name] = ds
+		refreshOwner = refreshOwner || len(ds.OwnerReferences) == 0
+	}
+
+	// Retry failed lookups and refresh the UID before adopting an ownerless
+	// DaemonSet. A Deployment recreated under the same name has a new UID.
+	if refreshOwner && a.operatorDeployment != "" {
+		if err := a.initOwnerReference(ctx); err != nil {
+			a.ownerRef = nil
+			logger.L().Error("failed to initialize owner reference, DaemonSets are not garbage collected on helm uninstall until a retry succeeds", helpers.Error(err))
+		}
 	}
 
 	// Provision new groups before spending API calls updating existing groups.
@@ -272,7 +275,7 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 	processedNames := make(map[string]bool)
 	provisionedNames := make(map[string]bool)
 	nameConflicts := make(map[string]NodeGroup)
-	var failures []error
+	var failures, maintenanceErrors []error
 
 	// Create or update DaemonSets for each node group
 	for _, group := range nodeGroups {
@@ -293,7 +296,7 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 					desired := ds.DeepCopy()
 					desired.OwnerReferences = []metav1.OwnerReference{*a.ownerRef}
 					if err := a.updateDaemonSetIfNeeded(ctx, ds, desired); err != nil {
-						failures = append(failures, fmt.Errorf("restore owner of %s: %w", name, err))
+						maintenanceErrors = append(maintenanceErrors, fmt.Errorf("restore owner of %s: %w", name, err))
 					}
 				}
 			}
@@ -402,8 +405,9 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 
 	// A partial desired-state transition (for example a naming collision change)
 	// must not remove old coverage before its replacement was provisioned.
+	// A failed ownership update alone does not change node coverage.
 	if len(failures) > 0 {
-		return errors.Join(failures...)
+		return errors.Join(append(failures, maintenanceErrors...)...)
 	}
 
 	// Delete orphaned DaemonSets (node groups that no longer exist)
@@ -413,7 +417,7 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 				logger.L().Error("failed to delete orphaned DaemonSet",
 					helpers.String("name", ds.Name),
 					helpers.Error(err))
-				failures = append(failures, fmt.Errorf("delete %s: %w", ds.Name, err))
+				maintenanceErrors = append(maintenanceErrors, fmt.Errorf("delete %s: %w", ds.Name, err))
 			}
 		}
 	}
@@ -422,7 +426,7 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 		helpers.Int("nodeGroups", len(nodeGroups)),
 		helpers.Int("existingDaemonSets", len(existingDaemonSets)))
 
-	return errors.Join(failures...)
+	return errors.Join(maintenanceErrors...)
 }
 
 // daemonSetTargetsGroup distinguishes the synthetic label-less group from a

@@ -731,3 +731,46 @@ func TestReconcileRestoresOwnerOfRetainedDaemonSet(t *testing.T) {
 		require.False(t, action.Matches("update", "daemonsets"), "ownership is already current")
 	}
 }
+
+func TestReconcileRetriesOwnershipWithoutBlockingOrphanCleanup(t *testing.T) {
+	ctx := context.Background()
+	node := coverageNode("node", "a", true)
+	a, client := coverageAutoscaler(t, node, coverageNode("old", "b", true))
+	a.operatorDeployment = "operator"
+	sets := client.AppsV1().DaemonSets(a.namespace)
+	require.NoError(t, a.Reconcile(ctx))
+
+	node.Status.Conditions[0].Status = corev1.ConditionFalse
+	_, err := client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, client.CoreV1().Nodes().Delete(ctx, "old", metav1.DeleteOptions{}))
+	deployments := client.AppsV1().Deployments(a.namespace)
+	_, err = deployments.Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: a.operatorDeployment, Namespace: a.namespace, UID: "old-uid"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	denied := errors.New("update denied")
+	reject := true
+	client.PrependReactor("update", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+		if reject {
+			return true, nil, denied
+		}
+		return false, nil, nil
+	})
+	require.ErrorIs(t, a.Reconcile(ctx), denied)
+	_, err = sets.Get(ctx, "node-agent-b", metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "the departed group is independent of the failed repair")
+
+	// A new Deployment with the same name may have appeared before the retry.
+	reject = false
+	require.NoError(t, deployments.Delete(ctx, a.operatorDeployment, metav1.DeleteOptions{}))
+	operator, err := deployments.Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: a.operatorDeployment, Namespace: a.namespace, UID: "new-uid"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, a.Reconcile(ctx))
+	retained, err := sets.Get(ctx, "node-agent-a", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, metav1.IsControlledBy(retained, operator))
+}
