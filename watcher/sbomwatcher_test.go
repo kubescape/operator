@@ -606,3 +606,39 @@ func TestHandleSBOMEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
 		}
 	})
 }
+
+func TestSBOMDispatchRecovery(t *testing.T) {
+	wh := newTestHandler(t)
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+	sbom := testSBOM("nginx")
+	sbom.UID, sbom.ResourceVersion = "original", "1"
+	updated := sbom.DeepCopy()
+	updated.ResourceVersion = "2"
+	events := make(chan watch.Event, 6)
+	for _, obj := range []*spdxv1beta1.SBOMSyft{sbom, sbom, sbom, sbom, updated, updated} {
+		events <- watch.Event{Type: watch.Added, Object: obj}
+	}
+	close(events)
+	errors := make(chan error, cap(events))
+	var attempts int
+	var previousFailure func()
+	wh.dispatchSBOMEvents(t.Context(), &CooldownQueue{ResultChan: events}, errors, func(cmd *apis.Command, failed func()) error {
+		attempts++
+		switch attempts {
+		case 1:
+			return ants.ErrPoolOverload
+		case 2:
+			// The pool accepted the job, but the scanner rejected it.
+			failed()
+		case 3:
+			previousFailure = failed
+		case 4:
+			// The older worker failed after a newer version arrived.
+			previousFailure()
+		}
+		return nil
+	})
+	assert.Len(t, errors, 1)
+	assert.ErrorIs(t, <-errors, ants.ErrPoolOverload)
+	assert.Equal(t, 4, attempts)
+}

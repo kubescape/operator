@@ -251,6 +251,9 @@ func (mainHandler *MainHandler) handleRequest(j utils.Job) {
 		// handle requests
 		scanStatusHandled, err := mainHandler.handleSingleRequest(ctx, &sessionObj)
 		if err != nil {
+			if j.OnFailure != nil {
+				j.OnFailure()
+			}
 			logger.L().Ctx(ctx).Error("failed to complete action", helpers.String("command", string(sessionObj.Command.CommandName)), helpers.String("wlid", sessionObj.Command.GetID()), helpers.Error(err))
 			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
 		} else {

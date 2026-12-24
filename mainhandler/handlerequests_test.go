@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,6 +215,36 @@ func newMainHandlerForTest(k8sClient *k8sfake.Clientset, storageClient *kssfake.
 	}
 }
 
+func TestImageScanJobReleasesFailedDispatch(t *testing.T) {
+	originalClient := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = originalClient })
+	calls := 0
+	var requests atomic.Int32
+	scanner := &scannerStub{server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))}
+	t.Cleanup(scanner.server.Close)
+	handler := newMainHandlerForTest(k8sfake.NewSimpleClientset(), kssfake.NewSimpleClientset(), scanner)
+	data := &utils.ContainerData{ImageTag: "nginx:latest", Wlid: "wlid://cluster-test/namespace-default/deployment-nginx"}
+	cmd := &apis.Command{
+		CommandName: apis.TypeScanImages,
+		Wlid:        data.Wlid,
+		Args:        map[string]interface{}{utils.ArgsContainerData: data},
+	}
+	job := utils.Job{OnFailure: func() { calls++ }}
+	job.SetContext(t.Context())
+	job.SetObj(*utils.NewSessionObj(t.Context(), handler.config, cmd, "", ""))
+	handler.handleRequest(job)
+	require.Equal(t, 1, calls)
+	handler.handleRequest(job)
+	require.Equal(t, int32(2), requests.Load())
+	require.Equal(t, 1, calls, "successful dispatch must retain its reservation")
+}
+
 func sessionObjForNamespaceForHandler(ns string) *utils.SessionObj {
 	return &utils.SessionObj{
 		Command: &apis.Command{
@@ -357,4 +388,3 @@ func TestGetNamespaces(t *testing.T) {
 		assert.ElementsMatch(t, []string{"kube-system", "default"}, namespaces)
 	})
 }
-

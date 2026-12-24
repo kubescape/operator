@@ -169,6 +169,8 @@ type CredStruct struct {
 }
 
 type Job struct {
+	// OnFailure releases a pending dispatch when the worker cannot submit it.
+	OnFailure  func()
 	ctx        context.Context
 	sessionObj SessionObj
 }

@@ -18,7 +18,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/pager"
 )
@@ -34,7 +33,6 @@ var (
 // SBOMWatch watches and processes changes on SBOMs
 func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
 	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
-	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
 	var sbomEvents <-chan watch.Event
 
@@ -63,7 +61,12 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		wh.handleSBOMEvents(ctx, eventQueue, cmdCh, errorCh)
+		wh.dispatchSBOMEvents(ctx, eventQueue, errorCh, func(cmd *apis.Command, failed func()) error {
+			job := utils.Job{OnFailure: failed}
+			job.SetContext(ctx)
+			job.SetObj(*utils.NewSessionObj(ctx, wh.cfg, cmd, "", ""))
+			return workerPool.Invoke(job)
+		})
 	}()
 
 	// notifyWatcherDown notifies the appropriate channel that the watcher
@@ -143,12 +146,6 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 			} else {
 				notifyWatcherDown(sbomWatcherUnavailable)
 			}
-		case cmd, ok := <-cmdCh:
-			if ok {
-				_ = utils.AddCommandToChannel(ctx, wh.cfg, cmd, workerPool)
-			} else {
-				notifyWatcherDown(sbomWatcherUnavailable)
-			}
 		case err, ok := <-errorCh:
 			if ok {
 				logger.L().Ctx(ctx).Error("error in SBOMWatch", helpers.Error(err))
@@ -179,10 +176,21 @@ func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedComm
 }
 
 func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
+	wh.dispatchSBOMEvents(ctx, eventQueue, errorCh, func(cmd *apis.Command, _ func()) error {
+		select {
+		case producedCommands <- cmd:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+}
+
+func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, errorCh chan<- error, submit func(*apis.Command, func()) error) {
 	defer close(errorCh)
 
 	// This handler outlives watch connections, which can replay unchanged SBOMs.
-	lastSentVersion := make(map[types.UID]string)
+	var dispatched sync.Map // UID -> *string, unique to each in-flight or successful dispatch
 
 	for e := range eventQueue.ResultChan {
 		if ctx.Err() != nil {
@@ -208,7 +216,7 @@ func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *Cooldo
 
 		switch e.Type {
 		case watch.Deleted:
-			delete(lastSentVersion, obj.UID)
+			dispatched.Delete(obj.UID)
 			continue
 		case watch.Added, watch.Modified:
 		default:
@@ -216,7 +224,7 @@ func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *Cooldo
 		}
 
 		versioned := obj.UID != "" && obj.ResourceVersion != ""
-		if versioned && lastSentVersion[obj.UID] == obj.ResourceVersion {
+		if previous, ok := dispatched.Load(obj.UID); versioned && ok && *previous.(*string) == obj.ResourceVersion {
 			continue
 		}
 
@@ -303,14 +311,23 @@ func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *Cooldo
 		}
 		// send
 		logger.L().Info("scanning SBOM", helpers.String("wlid", cmd.Wlid), helpers.String("slug", containerData.Slug), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-		select {
-		case producedCommands <- cmd:
-			// An SBOM waiting for its Wlid must remain eligible for retries.
-			if versioned {
-				lastSentVersion[obj.UID] = obj.ResourceVersion
+		// Reserve before invoking the pool: the worker can finish before
+		// Invoke returns. A late failure must not erase a newer reservation.
+		var failed func()
+		if versioned {
+			uid, version := obj.UID, obj.ResourceVersion
+			dispatched.Store(uid, &version)
+			failed = func() { dispatched.CompareAndDelete(uid, &version) }
+		}
+		if err := submit(cmd, failed); err != nil {
+			if failed != nil {
+				failed()
 			}
-		case <-ctx.Done():
-			return
+			select {
+			case errorCh <- err:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 }
