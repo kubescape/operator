@@ -3,9 +3,13 @@ package mainhandler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -30,19 +34,27 @@ var cronJobSetupFiles = []string{"cronjobhandler.go", "kubescapehandlerhelper.go
 type cronJobSetupFacts struct {
 	createsConfigMap    map[string]int // ConfigMaps(...).Create(...) calls
 	setsVolumeConfigMap map[string]int // assignments to <volume>.ConfigMap.Name
+	namesConfigMap      map[string]int // uses of the names ConfigMap and ConfigMapVolumeSource
 	calls               map[string]map[string]bool
 }
 
-func parseCronJobSetup(t *testing.T) cronJobSetupFacts {
+// parseCronJobSetup reads the files from disk, except those that have their
+// content in sources.
+func parseCronJobSetup(t *testing.T, sources map[string]string) cronJobSetupFacts {
 	t.Helper()
 	facts := cronJobSetupFacts{
 		createsConfigMap:    map[string]int{},
 		setsVolumeConfigMap: map[string]int{},
+		namesConfigMap:      map[string]int{},
 		calls:               map[string]map[string]bool{},
 	}
 	fset := token.NewFileSet()
 	for _, name := range cronJobSetupFiles {
-		file, err := parser.ParseFile(fset, name, nil, 0)
+		var src any
+		if content, ok := sources[name]; ok {
+			src = content
+		}
+		file, err := parser.ParseFile(fset, name, src, 0)
 		require.NoError(t, err)
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -53,6 +65,10 @@ func parseCronJobSetup(t *testing.T) cronJobSetupFacts {
 			facts.calls[fnName] = map[string]bool{}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch n := n.(type) {
+				case *ast.Ident:
+					if n.Name == "ConfigMap" || n.Name == "ConfigMapVolumeSource" {
+						facts.namesConfigMap[fnName]++
+					}
 				case *ast.CallExpr:
 					switch fun := n.Fun.(type) {
 					case *ast.Ident:
@@ -90,24 +106,95 @@ func isField(expr ast.Expr, field string) bool {
 	return ok && sel.Sel.Name == field
 }
 
+// problems describes the code that does a shared setup step on its own. The
+// helpers are the only functions that need to name the ConfigMap type or the
+// ConfigMap of a volume, so a copy that stores the client or the volume source
+// in a variable is found too. A copy in another file, or one that never uses
+// these names, is not.
+func (f cronJobSetupFacts) problems() []string {
+	var problems []string
+	expect := func(want, got map[string]int, message string) {
+		if !maps.Equal(want, got) {
+			problems = append(problems, fmt.Sprintf("%s: want %v, got %v", message, want, got))
+		}
+	}
+	expect(map[string]int{"createRequestConfigMap": 1}, f.createsConfigMap,
+		"only createRequestConfigMap may create the request ConfigMap")
+	expect(map[string]int{"setCronJobNameAndSchedule": 1}, f.setsVolumeConfigMap,
+		"only setCronJobNameAndSchedule may point the request volume at its ConfigMap")
+	expect(map[string]int{"createRequestConfigMap": 1, "setCronJobNameAndSchedule": 1}, f.namesConfigMap,
+		"only the shared helpers may use ConfigMap and ConfigMapVolumeSource")
+
+	for _, use := range []struct{ caller, helper string }{
+		{"createConfigMapForTriggerRequest", "createRequestConfigMap"},
+		{"createTriggerRequestConfigMap", "createRequestConfigMap"},
+		{"setCronJobForTriggerRequest", "setCronJobNameAndSchedule"},
+		{"setCronJobTemplate", "setCronJobNameAndSchedule"},
+	} {
+		if !f.calls[use.caller][use.helper] {
+			problems = append(problems, use.caller+" must use "+use.helper)
+		}
+	}
+	return problems
+}
+
 // TestCronJobSetupHasOneCopy checks that scheduled vulnerability scans and
 // posture scans create the request ConfigMap and fill in the CronJob with the
 // same code. It looks at the syntax tree, not at the source text, so renaming
-// a variable does not break it, and a second copy is caught however it is
-// spelled.
+// a variable does not break it.
 func TestCronJobSetupHasOneCopy(t *testing.T) {
-	facts := parseCronJobSetup(t)
+	assert.Empty(t, parseCronJobSetup(t, nil).problems())
+}
 
-	assert.Equal(t, map[string]int{"createRequestConfigMap": 1}, facts.createsConfigMap,
-		"only createRequestConfigMap may create the request ConfigMap")
-	assert.Equal(t, map[string]int{"setCronJobNameAndSchedule": 1}, facts.setsVolumeConfigMap,
-		"only setCronJobNameAndSchedule may point the request volume at its ConfigMap")
+// TestCronJobSetupFindsCopies adds a second copy next to the call of the shared
+// helper and checks that it is found.
+func TestCronJobSetupFindsCopies(t *testing.T) {
+	const (
+		file       = "cronjobhandler.go"
+		createCall = "	return createRequestConfigMap(k8sAPI, namespace, name, reqByte)\n"
+		setCall    = "	setCronJobNameAndSchedule(jobTemplateObj, name, schedule)\n"
+		volumes    = "jobTemplateObj.Spec.JobTemplate.Spec.Template.Spec.Volumes"
+	)
+	content, err := os.ReadFile(file)
+	require.NoError(t, err)
 
-	for _, caller := range []string{"createConfigMapForTriggerRequest", "createTriggerRequestConfigMap"} {
-		assert.True(t, facts.calls[caller]["createRequestConfigMap"], "%s must use createRequestConfigMap", caller)
+	tests := []struct {
+		name string
+		call string
+		copy string
+	}{
+		{
+			name: "ConfigMap created directly",
+			call: createCall,
+			copy: "k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Create(context.Background(), nil, metav1.CreateOptions{})",
+		},
+		{
+			name: "ConfigMap created with a stored client",
+			call: createCall,
+			copy: "cms := k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace); cms.Create(context.Background(), &corev1.ConfigMap{}, metav1.CreateOptions{})",
+		},
+		{
+			name: "volume changed directly",
+			call: setCall,
+			copy: volumes + "[0].ConfigMap.Name = name",
+		},
+		{
+			name: "volume changed through an alias",
+			call: setCall,
+			copy: "source := " + volumes + "[0].ConfigMap; source.Name = name",
+		},
+		{
+			name: "volume source replaced",
+			call: setCall,
+			copy: volumes + "[0].VolumeSource = corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{}}",
+		},
 	}
-	for _, caller := range []string{"setCronJobForTriggerRequest", "setCronJobTemplate"} {
-		assert.True(t, facts.calls[caller]["setCronJobNameAndSchedule"], "%s must use setCronJobNameAndSchedule", caller)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, 1, strings.Count(string(content), tt.call))
+			mutated := strings.Replace(string(content), tt.call, "	"+tt.copy+"\n"+tt.call, 1)
+			assert.NotEmpty(t, parseCronJobSetup(t, map[string]string{file: mutated}).problems())
+		})
 	}
 }
 
