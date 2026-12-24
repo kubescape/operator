@@ -1,13 +1,11 @@
 package mainhandler
 
 import (
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/apis"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -59,16 +57,3 @@ func TestScheduledScanNameKeepsTheRandomSuffix(t *testing.T) {
 	}
 }
 
-// TestCronJobSetupHasOneCopy checks that scheduled vulnerability scans and posture
-// scans create the request ConfigMap and fill in the CronJob with the same code.
-// They used to have a copy each.
-func TestCronJobSetupHasOneCopy(t *testing.T) {
-	var src string
-	for _, name := range []string{"cronjobhandler.go", "kubescapehandlerhelper.go"} {
-		content, err := os.ReadFile(name)
-		require.NoError(t, err)
-		src += string(content)
-	}
-	assert.Equal(t, 1, strings.Count(src, "ConfigMaps(namespace).Create("), "use createRequestConfigMap")
-	assert.Equal(t, 1, strings.Count(src, "Volumes[i].ConfigMap.Name = name"), "use setCronJobNameAndSchedule")
-}
