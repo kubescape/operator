@@ -48,16 +48,17 @@ const (
 
 // Autoscaler manages node-agent DaemonSets based on node groups
 type Autoscaler struct {
-	client             kubernetes.Interface
-	config             config.NodeAgentAutoscalerConfig
-	namespace          string
-	nodeGrouper        *NodeGrouper
-	templateRenderer   *TemplateRenderer
-	stopCh             chan struct{}
-	stopOnce           sync.Once
-	operatorDeployment string // Name of the operator deployment (for owner references)
-	ownerRef           *metav1.OwnerReference
-	eventRecorder      record.EventRecorder
+	client              kubernetes.Interface
+	config              config.NodeAgentAutoscalerConfig
+	namespace           string
+	nodeGrouper         *NodeGrouper
+	templateRenderer    *TemplateRenderer
+	stopCh              chan struct{}
+	stopOnce            sync.Once
+	operatorDeployment  string // Name of the operator deployment (for owner references)
+	ownerRef            *metav1.OwnerReference
+	operatorTerminating bool // Pause writes until a live successor is visible.
+	eventRecorder       record.EventRecorder
 }
 
 // NewAutoscaler creates a new Autoscaler instance
@@ -88,8 +89,8 @@ func NewAutoscaler(client kubernetes.Interface, cfg config.NodeAgentAutoscalerCo
 	}, nil
 }
 
-// initOwnerReference looks up the Deployment once per reconciliation. Its
-// name can outlive its UID, so a failed read must never reuse an earlier UID.
+// initOwnerReference reads the current Deployment identity. Its name can
+// outlive its UID, so a failed read must never reuse an earlier UID.
 func (a *Autoscaler) initOwnerReference(ctx context.Context) error {
 	a.ownerRef = nil
 	if a.operatorDeployment == "" {
@@ -100,7 +101,8 @@ func (a *Autoscaler) initOwnerReference(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if deployment.DeletionTimestamp != nil {
+	a.operatorTerminating = deployment.DeletionTimestamp != nil
+	if a.operatorTerminating {
 		return fmt.Errorf("operator Deployment %s is terminating", deployment.Name)
 	}
 
@@ -262,6 +264,11 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 	}
 
 	if err := a.initOwnerReference(ctx); err != nil {
+		// Once uninstall has begun, do not create unowned DaemonSets,
+		// even if the next read returns NotFound.
+		if a.operatorTerminating {
+			return nil
+		}
 		logger.L().Error("failed to refresh owner reference, deferring ownership repair", helpers.Error(err))
 	}
 
@@ -294,6 +301,15 @@ func (a *Autoscaler) Reconcile(ctx context.Context) (err error) {
 				// Ownership can recover before sizing data does. Preserve the
 				// retained template and never take over an existing owner.
 				if a.ownerRef != nil && len(ds.OwnerReferences) == 0 {
+					// Provisioning ready groups can take time. Verify the UID
+					// again immediately before adopting a retained DaemonSet.
+					if err := a.initOwnerReference(ctx); err != nil {
+						if a.operatorTerminating {
+							return errors.Join(append(failures, maintenanceErrors...)...)
+						}
+						maintenanceErrors = append(maintenanceErrors, fmt.Errorf("refresh owner of %s: %w", name, err))
+						continue
+					}
 					desired := ds.DeepCopy()
 					desired.OwnerReferences = []metav1.OwnerReference{*a.ownerRef}
 					if err := a.updateDaemonSetIfNeeded(ctx, ds, desired); err != nil {
