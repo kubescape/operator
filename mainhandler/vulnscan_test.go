@@ -3,6 +3,7 @@ package mainhandler
 import (
 	"context"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -227,6 +228,98 @@ func Test_getImageScanConfig_tlsSettingsFollowTheExactRegistry(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, tt.wantSkipTLS, got.skipTLSVerify, "skipTLSVerify")
 			assert.Equal(t, tt.wantInsecure, got.insecure, "http")
+		})
+	}
+}
+
+// kubevuln pulls the image of a profile scan when it has no SBOM of it, so the command must
+// carry the credentials of the registry scan secrets, as the command of an image scan does.
+func TestScanContainerProfile_sendsRegistryCredentials(t *testing.T) {
+	// every registry has its own login, made here so that the file holds no credentials
+	login := func(user, registry string) dockerregistry.AuthConfig {
+		return dockerregistry.AuthConfig{Username: user, Password: t.Name() + user, ServerAddress: registry}
+	}
+	registrySecret := []dockerregistry.AuthConfig{login("scan-docker", "docker.io"), login("scan-quay", "quay.io")}
+	pullSecret := []dockerregistry.AuthConfig{login("pull-docker", "https://index.docker.io/v1/"), login("pull-private", "private.docker.io")}
+	registriesAuth := []map[string]string{}
+	for _, c := range registrySecret {
+		registriesAuth = append(registriesAuth, map[string]string{"registry": c.ServerAddress, "username": c.Username, "password": c.Password, "auth_method": "credentials"})
+	}
+	auths := map[string]map[string]string{}
+	for i, c := range pullSecret {
+		pullSecret[i].Auth = base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
+		auths[c.ServerAddress] = map[string]string{"username": c.Username, "password": c.Password, "auth": pullSecret[i].Auth}
+	}
+	secret := func(namespace, name string, secretType corev1.SecretType, key string, content any) *corev1.Secret {
+		data, err := json.Marshal(content)
+		require.NoError(t, err)
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Type: secretType, Data: map[string][]byte{key: data}}
+	}
+	registryScanSecret := secret("kubescape", "kubescape-registry-scan-test", corev1.SecretTypeOpaque, registriesAuthFieldInSecret, registriesAuth)
+	imagePullSecret := secret("default", "regcreds", corev1.SecretTypeDockerConfigJson, corev1.DockerConfigJsonKey, map[string]any{"auths": auths})
+	for _, tt := range []struct {
+		name          string
+		wlid          string
+		pod           *corev1.Pod
+		secrets       []runtime.Object
+		secretsDenied bool
+		want          []dockerregistry.AuthConfig
+	}{
+		{name: "registry scan secret only", pod: fileToPod("testdata/vulnscan/pod.json"), secrets: []runtime.Object{registryScanSecret}, want: registrySecret},
+		{name: "image pull secret only", pod: fileToPod("testdata/vulnscan/pod.json"), secrets: []runtime.Object{imagePullSecret}, want: pullSecret},
+		{name: "both", pod: fileToPod("testdata/vulnscan/pod.json"), secrets: []runtime.Object{registryScanSecret, imagePullSecret}, want: append(append([]dockerregistry.AuthConfig{}, pullSecret...), registrySecret...)},
+		{name: "workload without a pod", secrets: []runtime.Object{registryScanSecret}, want: registrySecret},
+		{name: "secrets cannot be listed", pod: fileToPod("testdata/vulnscan/pod.json"), secrets: []runtime.Object{registryScanSecret, imagePullSecret}, secretsDenied: true, want: pullSecret},
+		{name: "no secrets", pod: fileToPod("testdata/vulnscan/pod.json")},
+		{name: "host", wlid: "wlid://cluster-unknown/namespace-host/host-worker-1", secrets: []runtime.Object{registryScanSecret}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var received []apis.WebsocketScanCommand
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var cmd apis.WebsocketScanCommand
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&cmd))
+				received = append(received, cmd)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer server.Close()
+			previous := VulnScanHttpClient
+			VulnScanHttpClient = server.Client()
+			defer func() { VulnScanHttpClient = previous }()
+
+			cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{Components: config.Components{Kubevuln: config.Component{Enabled: true}}},
+				armometadata.ClusterConfig{KubevulnURL: strings.TrimPrefix(server.URL, "http://")}, nil, config.Config{Namespace: "kubescape"})
+			require.NoError(t, err)
+			client := k8sfake.NewClientset(tt.secrets...)
+			if tt.secretsDenied {
+				client.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("secrets is forbidden")
+				})
+			}
+			args := map[string]interface{}{utils.ArgsName: "replicaset-nginx", utils.ArgsNamespace: "default"}
+			if tt.pod != nil {
+				args[utils.ArgsPod] = tt.pod
+			}
+			wlid := tt.wlid
+			if wlid == "" {
+				wlid = "wlid://cluster-test/namespace-default/deployment-nginx"
+			}
+			handler := &ActionHandler{
+				config:     cfg,
+				k8sAPI:     &k8sinterface.KubernetesApi{Context: context.Background(), KubernetesClient: client},
+				wlid:       wlid,
+				sessionObj: &utils.SessionObj{Command: &apis.Command{CommandName: utils.CommandScanContainerProfile, Wlid: wlid, Args: args}},
+			}
+
+			require.NoError(t, handler.scanContainerProfile(context.Background()))
+
+			require.Len(t, received, 1)
+			got := received[0].Credentialslist
+			assert.ElementsMatch(t, tt.want, got)
+			// kubevuln takes the first entry for a registry, so the pull secrets come first
+			if len(got) == len(pullSecret)+len(registrySecret) {
+				assert.ElementsMatch(t, pullSecret, got[:len(pullSecret)])
+			}
+			assert.Equal(t, map[string]interface{}{"name": "replicaset-nginx", "namespace": "default"}, received[0].Args)
 		})
 	}
 }
