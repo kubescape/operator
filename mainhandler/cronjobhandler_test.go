@@ -56,3 +56,4 @@ func TestScheduledScanNameKeepsTheRandomSuffix(t *testing.T) {
 		})
 	}
 }
+

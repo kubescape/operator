@@ -3,6 +3,7 @@ package remediators
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -88,6 +89,99 @@ func TestQuarantinePlanPreservesMatchExpressions(t *testing.T) {
 	np := decodeNP(t, plan.Patch)
 	assert.Equal(t, map[string]string{"app": "api"}, np.Spec.PodSelector.MatchLabels)
 	assert.Equal(t, expr, np.Spec.PodSelector.MatchExpressions, "set-based selector requirements must be preserved")
+}
+
+// NetworkPolicies only add up: a rule of another policy that selects the same pods
+// stays in effect next to the deny-all policy, so the plan has to say so.
+func TestQuarantinePlanNamesPoliciesThatStillAllowTraffic(t *testing.T) {
+	policy := func(name string, podLabels map[string]string, spec networkingv1.NetworkPolicySpec) *networkingv1.NetworkPolicy {
+		spec.PodSelector = metav1.LabelSelector{MatchLabels: podLabels}
+		return &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: name}, Spec: spec}
+	}
+	ingress := []networkingv1.NetworkPolicyIngressRule{{}}
+	egress := []networkingv1.NetworkPolicyEgressRule{{}}
+	otherNamespace := policy("other-namespace", nil, networkingv1.NetworkPolicySpec{Ingress: ingress})
+	otherNamespace.Namespace = "web"
+
+	deploy := deploymentWithSelector("payments", "api", map[string]string{"app": "api"})
+	deploy.Spec.Template.Labels = map[string]string{"app": "api", "tier": "backend"}
+	req := Request{Target: Target{Kind: "Deployment", Namespace: "payments", Name: "api"}}
+
+	client := k8sfake.NewClientset(deploy, otherNamespace,
+		policy("default-deny", nil, networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}}),
+		policy("other-pods", map[string]string{"app": "web"}, networkingv1.NetworkPolicySpec{Ingress: ingress}),
+		policy("unused-egress", nil, networkingv1.NetworkPolicySpec{Egress: egress, PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}}),
+	)
+	plan, err := NewQuarantineRemediator(client).Plan(t.Context(), req)
+	require.NoError(t, err)
+	assert.NotContains(t, plan.Description, "other NetworkPolicies")
+
+	for _, np := range []*networkingv1.NetworkPolicy{
+		policy("allow-dns", nil, networkingv1.NetworkPolicySpec{Egress: egress}),
+		policy("allow-backend", map[string]string{"tier": "backend"}, networkingv1.NetworkPolicySpec{Ingress: ingress}),
+	} {
+		_, err := client.NetworkingV1().NetworkPolicies("payments").Create(t.Context(), np, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	plan, err = NewQuarantineRemediator(client).Plan(t.Context(), req)
+	require.NoError(t, err)
+	assert.Contains(t, plan.Description, "NOT fully isolated: other NetworkPolicies still allow traffic for these pods: allow-backend, allow-dns")
+}
+
+// A running pod can have labels that its template does not show.
+func TestQuarantinePlanChecksLabelsOfRunningPods(t *testing.T) {
+	const podName = "statefulset.kubernetes.io/pod-name"
+	selector := map[string]string{"app": "db"}
+	client := k8sfake.NewClientset(
+		&appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "db"},
+			Spec: appsv1.StatefulSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: selector},
+				Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: selector}},
+			},
+		},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "db-0", Labels: map[string]string{"app": "db", podName: "db-0"}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "web-0", Labels: map[string]string{"app": "web", podName: "web-0"}}},
+	)
+	for _, pod := range []string{"db-0", "web-0"} {
+		_, err := client.NetworkingV1().NetworkPolicies("payments").Create(t.Context(), &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "allow-" + pod},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{podName: pod}},
+				Ingress:     []networkingv1.NetworkPolicyIngressRule{{}},
+			},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	plan, err := NewQuarantineRemediator(client).Plan(t.Context(), Request{Target: Target{Kind: "StatefulSet", Namespace: "payments", Name: "db"}})
+	require.NoError(t, err)
+	assert.Contains(t, plan.Description, "still allow traffic for these pods: allow-db-0")
+	assert.NotContains(t, plan.Description, "allow-web-0")
+}
+
+// Apply replaces an earlier quarantine policy, so a rule somebody added to it does not stay.
+func TestQuarantinePlanIgnoresThePolicyItReplaces(t *testing.T) {
+	client := k8sfake.NewClientset(
+		deploymentWithSelector("payments", "api", map[string]string{"app": "api"}),
+		&networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "kubescape-quarantine-deployment-api"},
+			Spec:       networkingv1.NetworkPolicySpec{Ingress: []networkingv1.NetworkPolicyIngressRule{{}}},
+		},
+	)
+	plan, err := NewQuarantineRemediator(client).Plan(t.Context(), Request{Target: Target{Kind: "Deployment", Namespace: "payments", Name: "api"}})
+	require.NoError(t, err)
+	assert.NotContains(t, plan.Description, "NOT fully isolated")
+}
+
+func TestQuarantinePlanWithoutPermissionToListPolicies(t *testing.T) {
+	client := k8sfake.NewClientset(deploymentWithSelector("payments", "api", map[string]string{"app": "api"}))
+	client.PrependReactor("list", "networkpolicies", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("networkpolicies is forbidden")
+	})
+	plan, err := NewQuarantineRemediator(client).Plan(t.Context(), Request{Target: Target{Kind: "Deployment", Namespace: "payments", Name: "api"}})
+	require.NoError(t, err, "the workload can still be quarantined")
+	assert.Contains(t, plan.Description, "could not check whether other NetworkPolicies allow traffic for these pods: networkpolicies is forbidden")
 }
 
 func TestQuarantinePlanRequiresSelectorLabels(t *testing.T) {

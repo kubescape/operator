@@ -3,7 +3,9 @@ package cache
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/goradd/maps"
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -11,8 +13,15 @@ import (
 	"github.com/kubescape/operator/admission/rules"
 	"github.com/kubescape/operator/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func NewCacheMock() *RBCache {
@@ -488,4 +497,227 @@ func TestCreateRule(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListRulesForObject_NamespaceSelectorCached(t *testing.T) {
+	prodNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "prod",
+			Labels: map[string]string{"env": "prod", "tier": "backend"},
+		},
+	}
+	stagingNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "staging",
+			Labels: map[string]string{"env": "staging"},
+		},
+	}
+
+	client := k8sfake.NewClientset(prodNS, stagingNS)
+	var listCalls, getCalls atomic.Int32
+	client.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return false, nil, nil
+	})
+	client.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls.Add(1)
+		return false, nil, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, false, false)
+	c.Start(ctx)
+	require.Eventually(t, c.namespaceInformer.HasSynced, 5*time.Second, 10*time.Millisecond)
+
+	// Reset counters after initial informer sync.
+	listCalls.Store(0)
+	getCalls.Store(0)
+
+	c.addRuleBinding(&typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-prod", Namespace: "kubescape"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			Rules:             []typesv1.RuntimeAlertRuleBindingRule{{RuleID: "R2000"}},
+		},
+	})
+	c.addRuleBinding(&typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-backend", Namespace: "kubescape"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+			Rules:             []typesv1.RuntimeAlertRuleBindingRule{{RuleID: "R2001"}},
+		},
+	})
+
+	podIn := func(ns string) *unstructured.Unstructured {
+		pod := &unstructured.Unstructured{}
+		pod.SetName("pod")
+		pod.SetNamespace(ns)
+		return pod
+	}
+
+	assert.ElementsMatch(t, []string{"R2000", "R2001"}, ruleIDs(c.ListRulesForObject(ctx, podIn("prod"))))
+	assert.Empty(t, c.ListRulesForObject(ctx, podIn("staging")))
+	assert.Zero(t, listCalls.Load(), "synced cache must not call Namespaces().List")
+	assert.Zero(t, getCalls.Load(), "synced cache hit must not call Namespaces().Get")
+
+	// Missing namespace falls back to a single Get (in case watch hasn't caught up yet).
+	assert.Empty(t, c.ListRulesForObject(ctx, podIn("missing")))
+	assert.Zero(t, listCalls.Load())
+	assert.Equal(t, int32(1), getCalls.Load())
+	getCalls.Store(0)
+
+	// Update namespace labels and verify the informer updates the cached result.
+	updatedStaging := stagingNS.DeepCopy()
+	updatedStaging.Labels["env"] = "prod"
+	_, err := client.CoreV1().Namespaces().Update(ctx, updatedStaging, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return len(ruleIDs(c.ListRulesForObject(ctx, podIn("staging")))) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{"R2000"}, ruleIDs(c.ListRulesForObject(ctx, podIn("staging"))))
+	assert.Zero(t, listCalls.Load())
+	assert.Zero(t, getCalls.Load())
+
+	// Delete namespace and verify it stops matching.
+	require.NoError(t, client.CoreV1().Namespaces().Delete(ctx, "prod", metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		return len(c.ListRulesForObject(ctx, podIn("prod"))) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Zero(t, listCalls.Load())
+}
+
+func TestListRulesForObject_NamespaceSelectorUnsyncedFallback(t *testing.T) {
+	prodNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "prod",
+			Labels: map[string]string{"env": "prod"},
+		},
+	}
+
+	client := k8sfake.NewClientset(prodNS)
+	var listCalls, getCalls atomic.Int32
+	client.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return false, nil, nil
+	})
+	client.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls.Add(1)
+		return false, nil, nil
+	})
+
+	// Do not call Start(ctx): informer is unsynced, so ListRulesForObject should
+	// fall back to a single Namespaces().Get per call instead of O(bindings) Lists.
+	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, false, false)
+	c.addRuleBinding(&typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-prod", Namespace: "kubescape"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			Rules:             []typesv1.RuntimeAlertRuleBindingRule{{RuleID: "R2000"}},
+		},
+	})
+	c.addRuleBinding(&typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-backend", Namespace: "kubescape"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+			Rules:             []typesv1.RuntimeAlertRuleBindingRule{{RuleID: "R2001"}},
+		},
+	})
+
+	pod := &unstructured.Unstructured{}
+	pod.SetName("pod")
+	pod.SetNamespace("prod")
+
+	assert.Equal(t, []string{"R2000"}, ruleIDs(c.ListRulesForObject(t.Context(), pod)))
+	assert.Zero(t, listCalls.Load())
+	assert.Equal(t, int32(1), getCalls.Load(), "should fetch namespace at most once per ListRulesForObject call")
+
+	missingPod := &unstructured.Unstructured{}
+	missingPod.SetName("pod")
+	missingPod.SetNamespace("nonexistent")
+	assert.Empty(t, c.ListRulesForObject(t.Context(), missingPod))
+}
+
+func TestStart_DoesNotWaitForNamespaceSync(t *testing.T) {
+	prodNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "prod",
+			Labels: map[string]string{"env": "prod"},
+		},
+	}
+
+	client := k8sfake.NewClientset(prodNS)
+	var listCalls, getCalls atomic.Int32
+	client.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return true, nil, k8serrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", assert.AnError)
+	})
+	client.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls.Add(1)
+		return false, nil, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, false, false)
+	c.syncTimeout = time.Minute
+
+	done := make(chan struct{})
+	go func() {
+		c.Start(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start waited for the namespace sync")
+	}
+
+	assert.False(t, c.namespaceInformer.HasSynced())
+	require.Eventually(t, func() bool { return listCalls.Load() >= 1 }, 5*time.Second, 10*time.Millisecond)
+
+	// Direct-Get fallback must still work while the informer is unsynced.
+	c.addRuleBinding(&typesv1.RuntimeAlertRuleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-prod", Namespace: "kubescape"},
+		Spec: typesv1.RuntimeAlertRuleBindingSpec{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			Rules:             []typesv1.RuntimeAlertRuleBindingRule{{RuleID: "R2000"}},
+		},
+	})
+
+	pod := &unstructured.Unstructured{}
+	pod.SetName("pod")
+	pod.SetNamespace("prod")
+
+	assert.Equal(t, []string{"R2000"}, ruleIDs(c.ListRulesForObject(ctx, pod)))
+	assert.Equal(t, int32(1), getCalls.Load())
+}
+
+func TestNewCache_IgnoreRuleBindingsSkipsNamespaceInformer(t *testing.T) {
+	client := k8sfake.NewClientset()
+	var listCalls atomic.Int32
+	client.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return true, nil, k8serrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", assert.AnError)
+	})
+
+	c := NewCache(utils.NewK8sInterfaceFake(client), &rules.RuleCreatorMock{}, true, false)
+	assert.Nil(t, c.namespaceInformer)
+
+	done := make(chan struct{})
+	go func() {
+		c.Start(t.Context())
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Start should return immediately when ignoreRuleBindings is true")
+	}
+	assert.Zero(t, listCalls.Load())
 }
