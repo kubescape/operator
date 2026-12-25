@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/pager"
 )
@@ -186,13 +187,57 @@ func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *Cooldo
 	})
 }
 
+// Only a failed submission needs a replay. Coalesce duplicates while the
+// worker is pending, without retaining SBOM contents for successful versions.
+type sbomDispatch struct {
+	version  string
+	replayed bool
+}
+
 func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, errorCh chan<- error, submit func(*apis.Command, func()) error) {
 	defer close(errorCh)
 
 	// This handler outlives watch connections, which can replay unchanged SBOMs.
-	var dispatched sync.Map // UID -> *string, unique to each in-flight or successful dispatch
+	var mu sync.Mutex
+	dispatched := make(map[types.UID]*sbomDispatch)
+	retries := make(map[types.UID]watch.Event)
+	ready := make(chan struct{}, 1)
+	signalRetry := func() {
+		select {
+		case ready <- struct{}{}:
+		default:
+		}
+	}
 
-	for e := range eventQueue.ResultChan {
+	for {
+		var e watch.Event
+		var retry bool
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-eventQueue.ResultChan:
+			if !ok {
+				return
+			}
+			e = event
+		case <-ready:
+			// Run retries on the original dispatcher, never on a pool
+			// worker. A newer version or deletion cancels a queued retry.
+			mu.Lock()
+			for uid, event := range retries {
+				delete(retries, uid)
+				delete(dispatched, uid)
+				e, retry = event, true
+				break
+			}
+			if len(retries) != 0 {
+				signalRetry()
+			}
+			mu.Unlock()
+			if !retry {
+				continue
+			}
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -207,7 +252,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		}
 
 		// a re-enqueued event (waiting for its Wlid below) was observed already
-		if wh.sbomObserver != nil && wh.sbomRetryAttempts.Get(obj.Namespace+"/"+obj.Name) == 0 {
+		if !retry && wh.sbomObserver != nil && wh.sbomRetryAttempts.Get(obj.Namespace+"/"+obj.Name) == 0 {
 			wh.sbomObserver.ObserveSBOM(e.Type, obj)
 		}
 		if wh.imageScansDisabled {
@@ -216,7 +261,10 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 
 		switch e.Type {
 		case watch.Deleted:
-			dispatched.Delete(obj.UID)
+			mu.Lock()
+			delete(dispatched, obj.UID)
+			delete(retries, obj.UID)
+			mu.Unlock()
 			continue
 		case watch.Added, watch.Modified:
 		default:
@@ -224,8 +272,16 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		}
 
 		versioned := obj.UID != "" && obj.ResourceVersion != ""
-		if previous, ok := dispatched.Load(obj.UID); versioned && ok && *previous.(*string) == obj.ResourceVersion {
-			continue
+		if versioned {
+			mu.Lock()
+			if previous := dispatched[obj.UID]; previous != nil && previous.version == obj.ResourceVersion {
+				previous.replayed = true
+				mu.Unlock()
+				continue
+			}
+			delete(dispatched, obj.UID)
+			delete(retries, obj.UID)
+			mu.Unlock()
 		}
 
 		if skipSBOM(obj.ObjectMeta.Annotations) {
@@ -315,9 +371,27 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		// Invoke returns. A late failure must not erase a newer reservation.
 		var failed func()
 		if versioned {
-			uid, version := obj.UID, obj.ResourceVersion
-			dispatched.Store(uid, &version)
-			failed = func() { dispatched.CompareAndDelete(uid, &version) }
+			// The callback can outlive this event. Dispatch only needs
+			// metadata, so do not pin the entire SBOM while the job waits.
+			metadata, eventType := obj.ObjectMeta, e.Type
+			uid := metadata.UID
+			reservation := &sbomDispatch{version: obj.ResourceVersion}
+			mu.Lock()
+			dispatched[uid] = reservation
+			mu.Unlock()
+			failed = func() {
+				mu.Lock()
+				defer mu.Unlock()
+				if dispatched[uid] != reservation {
+					return
+				}
+				if !reservation.replayed {
+					delete(dispatched, uid)
+					return
+				}
+				retries[uid] = watch.Event{Type: eventType, Object: &spdxv1beta1.SBOMSyft{ObjectMeta: metadata}}
+				signalRetry()
+			}
 		}
 		if err := submit(cmd, failed); err != nil {
 			if failed != nil {

@@ -49,6 +49,7 @@ type MainHandler struct {
 
 type ActionHandler struct {
 	scanStatusHandled      bool
+	imageScanSubmitted     bool
 	sessionObj             *utils.SessionObj
 	config                 config.IConfig
 	k8sAPI                 *k8sinterface.KubernetesApi
@@ -249,11 +250,8 @@ func (mainHandler *MainHandler) handleRequest(j utils.Job) {
 		}
 	} else {
 		// handle requests
-		scanStatusHandled, err := mainHandler.handleSingleRequest(ctx, &sessionObj)
+		scanStatusHandled, err := mainHandler.handleSingleRequest(ctx, &sessionObj, j.OnFailure)
 		if err != nil {
-			if j.OnFailure != nil {
-				j.OnFailure()
-			}
 			logger.L().Ctx(ctx).Error("failed to complete action", helpers.String("command", string(sessionObj.Command.CommandName)), helpers.String("wlid", sessionObj.Command.GetID()), helpers.Error(err))
 			sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
 		} else {
@@ -269,11 +267,11 @@ func (mainHandler *MainHandler) handleRequest(j utils.Job) {
 }
 
 func (mainHandler *MainHandler) HandleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) error {
-	_, err := mainHandler.handleSingleRequest(ctx, sessionObj)
+	_, err := mainHandler.handleSingleRequest(ctx, sessionObj, nil)
 	return err
 }
 
-func (mainHandler *MainHandler) handleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj) (bool, error) {
+func (mainHandler *MainHandler) handleSingleRequest(ctx context.Context, sessionObj *utils.SessionObj, onFailure func()) (bool, error) {
 	var err error
 	recorder := mainHandler.workTelemetry
 	if recorder == nil {
@@ -286,6 +284,11 @@ func (mainHandler *MainHandler) handleSingleRequest(ctx context.Context, session
 
 	actionHandler := NewActionHandler(mainHandler.config, mainHandler.k8sAPI, mainHandler.ksStorageClient, sessionObj, mainHandler.commandResponseChannel, mainHandler.exporter)
 	err = actionHandler.runCommand(ctx)
+	// A namespace exclusion is a successful no-op for the command, but
+	// cannot reserve this SBOM as submitted to the scanner.
+	if onFailure != nil && (err != nil || sessionObj.Command.CommandName == apis.TypeScanImages && !actionHandler.imageScanSubmitted) {
+		onFailure()
+	}
 	return actionHandler.scanStatusHandled, err
 
 }

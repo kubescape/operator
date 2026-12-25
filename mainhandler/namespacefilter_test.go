@@ -69,11 +69,15 @@ func TestNamespaceFilteredScanDispatch(t *testing.T) {
 	require.NoError(t, err)
 	cmd := &apis.WebsocketScanCommand{Wlid: wlid, ImageScanParams: apis.ImageScanParams{Args: map[string]interface{}{utils.ArgsNamespace: "kubescape"}}}
 	before := calls.Load()
-	require.NoError(t, sendCommandToScanner(context.Background(), cfg, cmd, apis.TypeScanImages))
+	sent, err := sendCommandToScanner(context.Background(), cfg, cmd, apis.TypeScanImages)
+	require.NoError(t, err)
+	require.True(t, sent)
 	require.Equal(t, before+1, calls.Load())
 	_, err = cfg.UpdateNamespaceFilters([]byte(`{"includeNamespaces":[],"excludeNamespaces":["payments"]}`))
 	require.NoError(t, err)
-	require.NoError(t, sendCommandToScanner(context.Background(), cfg, cmd, apis.TypeScanImages))
+	sent, err = sendCommandToScanner(context.Background(), cfg, cmd, apis.TypeScanImages)
+	require.NoError(t, err)
+	require.False(t, sent)
 	require.Equal(t, before+1, calls.Load())
 
 	// A cluster-wide posture request has no workload namespace to filter here.

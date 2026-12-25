@@ -322,7 +322,8 @@ func (actionHandler *ActionHandler) scanImage(ctx context.Context) error {
 	span.AddEvent("scanning", trace.WithAttributes(attribute.String("wlid", actionHandler.wlid)))
 	cmd := actionHandler.getImageScanCommand(containerData, imageScanConfig)
 
-	if err := sendCommandToScanner(ctx, actionHandler.config, cmd, actionHandler.sessionObj.Command.CommandName); err != nil {
+	actionHandler.imageScanSubmitted, err = sendCommandToScanner(ctx, actionHandler.config, cmd, actionHandler.sessionObj.Command.CommandName)
+	if err != nil {
 		return fmt.Errorf("failed to send command to scanner: %w", err)
 	}
 	return nil
@@ -365,7 +366,7 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 
 	prepareSessionChain(actionHandler.sessionObj, cmd, actionHandler)
 
-	if err := sendCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile); err != nil {
+	if _, err := sendCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile); err != nil {
 		return fmt.Errorf("failed to send command to scanner: %w", err)
 	}
 	return nil
@@ -550,7 +551,9 @@ func sendWorkloadToCVEScan(ctx context.Context, config config.IConfig, websocket
 	return sendWorkloadWithCredentials(ctx, getVulnScanURL(config), websocketScanCommand)
 }
 
-func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType) error {
+// sendCommandToScanner reports whether the scanner accepted the command.
+// A filtered namespace is skipped without an error.
+func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType) (bool, error) {
 	// Check at dispatch as a request may have waited in a worker queue while
 	// the namespace filters changed. SBOM storage namespaces are not workload namespaces.
 	namespace := pkgwlid.GetNamespaceFromWlid(webSocketScanCommand.Wlid)
@@ -561,7 +564,7 @@ func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketS
 		}
 	}
 	if namespace != "" && config.SkipNamespace(namespace) {
-		return nil
+		return false, nil
 	}
 	var err error
 	switch command {
@@ -572,7 +575,7 @@ func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketS
 	default:
 		err = fmt.Errorf("unknown command: %s", command)
 	}
-	return err
+	return err == nil, err
 }
 
 func normalizeReference(ref string) string {

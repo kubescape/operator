@@ -676,3 +676,39 @@ func TestSBOMDispatchRecovery(t *testing.T) {
 	assert.ErrorIs(t, <-errors, ants.ErrPoolOverload)
 	assert.Equal(t, 4, attempts)
 }
+
+func TestSBOMReplayWhileSubmissionPending(t *testing.T) {
+	wh := newTestHandler(t)
+	observer := &recordingObserver{}
+	wh.SetSBOMObserver(observer)
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+	sbom := testSBOM("nginx")
+	sbom.UID, sbom.ResourceVersion = "original", "1"
+	events := make(chan watch.Event)
+	errs := make(chan error, 1)
+	attempts := make(chan func(), 4)
+	go wh.dispatchSBOMEvents(t.Context(), &CooldownQueue{ResultChan: events}, errs, func(_ *apis.Command, failed func()) error {
+		attempts <- failed
+		return nil
+	})
+	defer close(events)
+	add := watch.Event{Type: watch.Added, Object: sbom}
+	events <- add
+	fail := <-attempts
+	events <- add
+	events <- add
+	// The unbuffered send is a barrier for both earlier replays.
+	events <- watch.Event{Type: watch.Bookmark, Object: sbom}
+	assert.Empty(t, attempts, "the original dispatch is still pending")
+	fail()
+	select {
+	case <-attempts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the replay was lost when the pending scan failed")
+	}
+	events <- add
+	events <- watch.Event{Type: watch.Bookmark, Object: sbom}
+	assert.Empty(t, attempts, "coalesce replays and retain the successful reservation")
+	_, seen := observer.seen()
+	assert.Len(t, seen, 6, "the internal retry must not appear as a new watch event")
+}
