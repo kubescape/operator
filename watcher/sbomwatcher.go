@@ -194,6 +194,7 @@ func (wh *WatchHandler) handleSBOMEvents(ctx context.Context, eventQueue *Cooldo
 // Only a failed submission needs a replay. Coalesce duplicates while the
 // worker is pending, without retaining SBOM contents for successful versions.
 type sbomDispatch struct {
+	uid      types.UID
 	version  string
 	replayed bool
 }
@@ -224,19 +225,52 @@ func (r *sbomRetry) schedule(ctx context.Context, ready chan<- *sbomRetry, delay
 	}()
 }
 
+type sbomRetryResult struct {
+	retry   *sbomRetry
+	current *spdxv1beta1.SBOMSyft
+	err     error
+}
+
+// Revalidate off the watch loop. One worker bounds concurrent storage reads,
+// and a slow request cannot hold up new watch events or observer callbacks.
+func (wh *WatchHandler) revalidateSBOMs(ctx context.Context, ready <-chan *sbomRetry, results chan<- sbomRetryResult) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case retry := <-ready:
+			meta := retry.metadata
+			readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			current, err := wh.storageClient.SpdxV1beta1().SBOMSyfts(meta.Namespace).Get(readCtx, meta.Name, metav1.GetOptions{})
+			cancel()
+			select {
+			case <-ctx.Done():
+				return
+			case results <- sbomRetryResult{retry, current, err}:
+			}
+		}
+	}
+}
+
 func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, errorCh chan<- error, submit func(*apis.Command, func()) error) {
 	defer close(errorCh)
 
 	// This handler outlives watch connections, which can replay unchanged SBOMs.
 	var mu sync.Mutex
-	dispatched := make(map[types.UID]*sbomDispatch)
+	// The cooldown queue can coalesce a delete and recreate. Retain at
+	// most one reservation per name and compare both UID and version.
+	dispatched := make(map[string]*sbomDispatch)
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	ready := make(chan *sbomRetry)
+	results := make(chan sbomRetryResult)
+	var wg sync.WaitGroup
+	wg.Go(func() { wh.revalidateSBOMs(ctx, ready, results) })
+	defer wg.Wait()
+	defer cancel()
 
 	for {
 		var e watch.Event
-		var retry *sbomRetry
+		var result sbomRetryResult
 		select {
 		case <-ctx.Done():
 			return
@@ -245,8 +279,8 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 				return
 			}
 			e = event
-		case retry = <-ready:
-			e = watch.Event{Type: watch.Added, Object: &spdxv1beta1.SBOMSyft{ObjectMeta: retry.metadata}}
+		case result = <-results:
+			e = watch.Event{Type: watch.Added, Object: &spdxv1beta1.SBOMSyft{ObjectMeta: result.retry.metadata}}
 		}
 		if ctx.Err() != nil {
 			return
@@ -262,6 +296,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		}
 
 		key := obj.Namespace + "/" + obj.Name
+		retry := result.retry
 		if retry == nil && wh.sbomObserver != nil {
 			wh.sbomObserver.ObserveSBOM(e.Type, obj)
 		}
@@ -274,7 +309,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 			// new version or deletion waiting in the watch queue.
 			if retry.reservation != nil {
 				mu.Lock()
-				active := dispatched[obj.UID] == retry.reservation
+				active := dispatched[key] == retry.reservation
 				mu.Unlock()
 				if !active {
 					continue
@@ -282,7 +317,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 			} else if wh.sbomRetryAttempts.Get(key) != retry {
 				continue // a newer watch event superseded the timer
 			}
-			current, err := wh.storageClient.SpdxV1beta1().SBOMSyfts(obj.Namespace).Get(ctx, obj.Name, metav1.GetOptions{})
+			current, err := result.current, result.err
 			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) &&
 				!apierrors.IsUnauthorized(err) && retry.readAttempts < sbomRetryMaxAttempts {
 				delay := sbomRetryBackoff(retry.readAttempts)
@@ -292,7 +327,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 			}
 			if retry.reservation != nil {
 				mu.Lock()
-				delete(dispatched, obj.UID)
+				delete(dispatched, key)
 				mu.Unlock()
 			}
 			if err != nil || current.UID != obj.UID || current.ResourceVersion != obj.ResourceVersion {
@@ -313,9 +348,13 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 
 		switch e.Type {
 		case watch.Deleted:
-			wh.sbomRetryAttempts.Delete(key)
+			if pending := wh.sbomRetryAttempts.Get(key); pending != nil && pending.metadata.UID == obj.UID {
+				wh.sbomRetryAttempts.Delete(key)
+			}
 			mu.Lock()
-			delete(dispatched, obj.UID)
+			if previous := dispatched[key]; previous != nil && previous.uid == obj.UID {
+				delete(dispatched, key)
+			}
 			mu.Unlock()
 			continue
 		case watch.Added, watch.Modified:
@@ -330,12 +369,12 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		versioned := obj.UID != "" && obj.ResourceVersion != ""
 		if versioned {
 			mu.Lock()
-			if previous := dispatched[obj.UID]; previous != nil && previous.version == obj.ResourceVersion {
+			if previous := dispatched[key]; previous != nil && previous.uid == obj.UID && previous.version == obj.ResourceVersion {
 				previous.replayed = true
 				mu.Unlock()
 				continue
 			}
-			delete(dispatched, obj.UID)
+			delete(dispatched, key)
 			mu.Unlock()
 		}
 
@@ -429,19 +468,18 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		var failed func()
 		if versioned {
 			target := *containerData
-			uid := metadata.UID
-			reservation := &sbomDispatch{version: obj.ResourceVersion}
+			reservation := &sbomDispatch{uid: obj.UID, version: obj.ResourceVersion}
 			mu.Lock()
-			dispatched[uid] = reservation
+			dispatched[key] = reservation
 			mu.Unlock()
 			failed = func() {
 				mu.Lock()
 				defer mu.Unlock()
-				if dispatched[uid] != reservation {
+				if dispatched[key] != reservation {
 					return
 				}
 				if !reservation.replayed {
-					delete(dispatched, uid)
+					delete(dispatched, key)
 					return
 				}
 				(&sbomRetry{metadata: metadata, target: &target, reservation: reservation}).schedule(ctx, ready, 0)

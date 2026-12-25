@@ -852,3 +852,65 @@ func TestSBOMWlidTimerChecksCurrentVersion(t *testing.T) {
 	}
 	assert.Len(t, commands, 1, "only the current version should be submitted")
 }
+
+func TestSBOMBlockedRetryDoesNotBlockWatch(t *testing.T) {
+	sbom := testSBOM("nginx")
+	sbom.UID, sbom.ResourceVersion = "original", "1"
+	wh := newTestHandler(t, sbom)
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+	observer := &recordingObserver{}
+	wh.SetSBOMObserver(observer)
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	wh.storageClient.(*kssfake.Clientset).PrependReactor("get", "sbomsyfts", func(k8stesting.Action) (bool, runtime.Object, error) {
+		close(started)
+		<-release
+		return false, nil, nil
+	})
+	events := make(chan watch.Event)
+	errs := make(chan error, 1)
+	attempts := make(chan func(), 4)
+	go wh.dispatchSBOMEvents(t.Context(), &CooldownQueue{ResultChan: events}, errs, func(_ *apis.Command, failed func()) error {
+		attempts <- failed
+		return nil
+	})
+	defer func() {
+		unblock()
+		close(events)
+		for err := range errs {
+			assert.NoError(t, err)
+		}
+	}()
+	add := watch.Event{Type: watch.Added, Object: sbom}
+	events <- add
+	fail := <-attempts
+	events <- add
+	// Receiving the bookmark confirms the dispatch loop processed the replay.
+	events <- watch.Event{Type: watch.Bookmark, Object: sbom}
+	fail()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("retry never reached storage")
+	}
+	other := testSBOM("other")
+	other.UID, other.ResourceVersion = "other", "1"
+	select {
+	case events <- watch.Event{Type: watch.Added, Object: other}:
+	case <-time.After(time.Second):
+		t.Fatal("unrelated SBOM waited for a blocked storage read")
+	}
+	select {
+	case <-attempts:
+		_, seen := observer.seen()
+		assert.Len(t, seen, 4)
+	case <-time.After(time.Second):
+		t.Fatal("unrelated SBOM was never dispatched")
+	}
+	unblock()
+	select {
+	case <-attempts:
+	case <-time.After(time.Second):
+		t.Fatal("the original retry was lost")
+	}
+}
