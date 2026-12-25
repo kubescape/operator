@@ -591,6 +591,84 @@ func TestInvokeCommandAbandonedAdmissionReplayedAndUnmarkedOldCommandSkipped(t *
 	}
 }
 
+func TestInvokeCommandPreAdmissionPatchRetriesBeyondSingleTimeout(t *testing.T) {
+	origTimeout, origDelay, origMaxDelay := unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay
+	unstartedPatchTimeout = 25 * time.Millisecond
+	unstartedPatchRetryDelay = 10 * time.Millisecond
+	unstartedPatchMaxDelay = 10 * time.Millisecond
+	defer func() {
+		unstartedPatchTimeout, unstartedPatchRetryDelay, unstartedPatchMaxDelay = origTimeout, origDelay, origMaxDelay
+	}()
+
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{Namespace: "kubescape"})
+	require.NoError(t, err)
+
+	busy, releaseBusy := context.WithCancel(context.Background())
+	defer releaseBusy()
+	saturatedPool, err := ants.NewPoolWithFunc(1, func(v any) {
+		if v == "busy" {
+			<-busy.Done()
+		}
+	}, ants.WithNonblocking(true))
+	require.NoError(t, err)
+	defer saturatedPool.Release()
+	require.NoError(t, saturatedPool.Invoke("busy"))
+
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	var patchAttempts int
+	patched := make(chan v1alpha1.OperatorCommandStatus, 1)
+	client.PrependReactor("patch", "operatorcommands", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchAttempts++
+		if patchAttempts <= 4 {
+			return true, nil, errors.New("transient apiserver outage")
+		}
+		patchAction := action.(clienttesting.PatchAction)
+		var body struct {
+			Status v1alpha1.OperatorCommandStatus `json:"status"`
+		}
+		require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &body))
+		patched <- body.Status
+		return true, nil, nil
+	})
+	k8sAPI := &k8sinterface.KubernetesApi{DynamicClient: client}
+
+	cmd := v1alpha1.OperatorCommand{
+		ObjectMeta: metav1.ObjectMeta{Name: "scan-extended-outage", Namespace: "kubescape"},
+		Spec: v1alpha1.OperatorCommandSpec{
+			GUID:        "guid-extended-outage",
+			CommandType: string(command.OperatorCommandTypeOperatorAPI),
+			Body:        []byte(`{"commandName":"kubescapeScan"}`),
+		},
+	}
+
+	handler := &OperatorCommandsHandler{pool: saturatedPool, k8sAPI: k8sAPI, config: cfg}
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+	defer cancelShutdown()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.invokeCommand(shutdownCtx, cmd)
+	}()
+
+	var persistedStatus v1alpha1.OperatorCommandStatus
+	select {
+	case persistedStatus = <-patched:
+	case <-time.After(time.Second):
+		t.Fatal("expected pre-admission unstarted status patch to keep retrying until API recovery")
+	}
+	assert.Equal(t, "operator", persistedStatus.Executer)
+	assert.False(t, persistedStatus.Started)
+	assert.False(t, persistedStatus.Completed)
+
+	cancelShutdown()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("invokeCommand did not return after shutdown")
+	}
+	assert.Equal(t, 5, patchAttempts)
+}
+
 func TestOperatorCommandsHandlerStartStopsOnCanceledContextWithoutDrainingBuffer(t *testing.T) {
 	pool, err := ants.NewPoolWithFunc(1, func(v any) {
 		t.Fatalf("unexpected job invocation on canceled context: %v", v)

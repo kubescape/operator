@@ -100,14 +100,16 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 	markedUnstarted := opcmd.Status.Started || opcmd.Status.Executer == "operator"
 	err = utils.InvokeJobWithContextOnOverload(ctx, ch.pool, l, func() {
 		if !markedUnstarted {
-			markedUnstarted = markCommandUnstarted(sessionObj, opcmd.Spec.GUID)
+			markedUnstarted = markCommandUnstarted(ctx, sessionObj, opcmd.Spec.GUID)
 		}
 	})
 	if err != nil {
 		// Leave unsubmitted commands pending for the next startup list.
 		if ctx.Err() != nil {
 			if !markedUnstarted {
-				markCommandUnstarted(sessionObj, opcmd.Spec.GUID)
+				patchCtx, cancel := context.WithTimeout(context.Background(), unstartedPatchTimeout)
+				defer cancel()
+				markCommandUnstarted(patchCtx, sessionObj, opcmd.Spec.GUID)
 			}
 			return
 		}
@@ -116,25 +118,24 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 	}
 }
 
-func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) bool {
-	patchCtx, cancel := context.WithTimeout(context.Background(), unstartedPatchTimeout)
-	defer cancel()
-
+func markCommandUnstarted(ctx context.Context, sessionObj *utils.SessionObj, guid string) bool {
 	var patchErr error
 	backoff := unstartedPatchRetryDelay
 	for {
-		patchErr = sessionObj.SetOperatorCommandStatus(patchCtx, utils.WithUnstarted())
+		attemptCtx, cancel := context.WithTimeout(ctx, unstartedPatchTimeout)
+		patchErr = sessionObj.SetOperatorCommandStatus(attemptCtx, utils.WithUnstarted())
+		cancel()
 		if patchErr == nil {
 			return true
 		}
-		if apierrors.IsNotFound(patchErr) || patchCtx.Err() != nil {
+		if apierrors.IsNotFound(patchErr) || ctx.Err() != nil {
 			break
 		}
 		timer := time.NewTimer(backoff)
 		select {
-		case <-patchCtx.Done():
+		case <-ctx.Done():
 			timer.Stop()
-			logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
+			logger.L().Ctx(ctx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
 			return false
 		case <-timer.C:
 		}
@@ -143,6 +144,6 @@ func markCommandUnstarted(sessionObj *utils.SessionObj, guid string) bool {
 			backoff = unstartedPatchMaxDelay
 		}
 	}
-	logger.L().Ctx(patchCtx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
+	logger.L().Ctx(ctx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
 	return false
 }
