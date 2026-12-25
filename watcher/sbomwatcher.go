@@ -198,24 +198,45 @@ type sbomDispatch struct {
 	replayed bool
 }
 
+// A delayed event must not replace a newer watch event in the cooldown
+// queue. Keep only its identity and, for a failed worker, its original target.
+type sbomRetry struct {
+	metadata     metav1.ObjectMeta
+	target       *utils.ContainerData
+	reservation  *sbomDispatch
+	readAttempts int
+	wlidAttempts int
+}
+
+func (r *sbomRetry) schedule(ctx context.Context, ready chan<- *sbomRetry, delay time.Duration) {
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		select {
+		case <-ctx.Done():
+		case ready <- r:
+		}
+	}()
+}
+
 func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *CooldownQueue, errorCh chan<- error, submit func(*apis.Command, func()) error) {
 	defer close(errorCh)
 
 	// This handler outlives watch connections, which can replay unchanged SBOMs.
 	var mu sync.Mutex
 	dispatched := make(map[types.UID]*sbomDispatch)
-	retries := make(map[types.UID]watch.Event)
-	ready := make(chan struct{}, 1)
-	signalRetry := func() {
-		select {
-		case ready <- struct{}{}:
-		default:
-		}
-	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ready := make(chan *sbomRetry)
 
 	for {
 		var e watch.Event
-		var retry bool
+		var retry *sbomRetry
 		select {
 		case <-ctx.Done():
 			return
@@ -224,23 +245,8 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 				return
 			}
 			e = event
-		case <-ready:
-			// Run retries on the original dispatcher, never on a pool
-			// worker. A newer version or deletion cancels a queued retry.
-			mu.Lock()
-			for uid, event := range retries {
-				delete(retries, uid)
-				delete(dispatched, uid)
-				e, retry = event, true
-				break
-			}
-			if len(retries) != 0 {
-				signalRetry()
-			}
-			mu.Unlock()
-			if !retry {
-				continue
-			}
+		case retry = <-ready:
+			e = watch.Event{Type: watch.Added, Object: &spdxv1beta1.SBOMSyft{ObjectMeta: retry.metadata}}
 		}
 		if ctx.Err() != nil {
 			return
@@ -255,20 +261,45 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 			continue
 		}
 
-		// a re-enqueued event (waiting for its Wlid below) was observed already
-		if !retry && wh.sbomObserver != nil && wh.sbomRetryAttempts.Get(obj.Namespace+"/"+obj.Name) == 0 {
+		key := obj.Namespace + "/" + obj.Name
+		if retry == nil && wh.sbomObserver != nil {
 			wh.sbomObserver.ObserveSBOM(e.Type, obj)
 		}
 		if wh.imageScansDisabled {
 			continue
 		}
 
-		if retry {
-			// A delete or update can still be in cooldown. Revalidate only
-			// deferred work, before mapping its image to a current workload.
+		if retry != nil {
+			// Neither a Wlid timer nor a worker retry can supersede a
+			// new version or deletion waiting in the watch queue.
+			if retry.reservation != nil {
+				mu.Lock()
+				active := dispatched[obj.UID] == retry.reservation
+				mu.Unlock()
+				if !active {
+					continue
+				}
+			} else if wh.sbomRetryAttempts.Get(key) != retry {
+				continue // a newer watch event superseded the timer
+			}
 			current, err := wh.storageClient.SpdxV1beta1().SBOMSyfts(obj.Namespace).Get(ctx, obj.Name, metav1.GetOptions{})
-			if err != nil {
-				if !apierrors.IsNotFound(err) {
+			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) &&
+				!apierrors.IsUnauthorized(err) && retry.readAttempts < sbomRetryMaxAttempts {
+				delay := sbomRetryBackoff(retry.readAttempts)
+				retry.readAttempts++
+				retry.schedule(ctx, ready, delay)
+				continue
+			}
+			if retry.reservation != nil {
+				mu.Lock()
+				delete(dispatched, obj.UID)
+				mu.Unlock()
+			}
+			if err != nil || current.UID != obj.UID || current.ResourceVersion != obj.ResourceVersion {
+				if retry.reservation == nil {
+					wh.sbomRetryAttempts.Delete(key)
+				}
+				if err != nil && !apierrors.IsNotFound(err) {
 					select {
 					case errorCh <- err:
 					case <-ctx.Done():
@@ -277,21 +308,21 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 				}
 				continue
 			}
-			if current.UID != obj.UID || current.ResourceVersion != obj.ResourceVersion {
-				continue
-			}
 			obj = current
-			e.Object = current
 		}
 
 		switch e.Type {
 		case watch.Deleted:
+			wh.sbomRetryAttempts.Delete(key)
 			mu.Lock()
 			delete(dispatched, obj.UID)
-			delete(retries, obj.UID)
 			mu.Unlock()
 			continue
 		case watch.Added, watch.Modified:
+			if pending := wh.sbomRetryAttempts.Get(key); pending != nil &&
+				(pending.metadata.UID != obj.UID || pending.metadata.ResourceVersion != obj.ResourceVersion) {
+				wh.sbomRetryAttempts.Delete(key)
+			}
 		default:
 			continue
 		}
@@ -305,7 +336,6 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 				continue
 			}
 			delete(dispatched, obj.UID)
-			delete(retries, obj.UID)
 			mu.Unlock()
 		}
 
@@ -322,6 +352,14 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 			Wlid:          imageContainerData.Wlid,
 		}
 
+		if retry != nil && retry.target != nil {
+			containerData = retry.target
+		}
+		metadata := metav1.ObjectMeta{
+			Name: obj.Name, Namespace: obj.Namespace,
+			UID: obj.UID, ResourceVersion: obj.ResourceVersion,
+		}
+
 		if err := validateContainerData(containerData); err != nil {
 			if errors.Is(err, ErrMissingWlid) {
 				// The pod that owns this image hasn't been observed yet
@@ -329,8 +367,13 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 				// with bounded exponential backoff rather than dispatch a scan
 				// command with an empty Wlid — kubevuln silently drops those
 				// from the platform submission path.
-				key := obj.ObjectMeta.Namespace + "/" + obj.ObjectMeta.Name
-				attempt := wh.sbomRetryAttempts.Get(key)
+				attempt := 0
+				if pending := wh.sbomRetryAttempts.Get(key); pending != nil {
+					if pending != retry {
+						continue // a timer is already waiting for this version
+					}
+					attempt = pending.wlidAttempts
+				}
 				if attempt >= sbomRetryMaxAttempts {
 					wh.sbomRetryAttempts.Delete(key)
 					logger.L().Warning("dropping SBOM scan after exhausting retries waiting for Wlid",
@@ -345,7 +388,8 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 					}
 					continue
 				}
-				wh.sbomRetryAttempts.Set(key, attempt+1)
+				next := &sbomRetry{metadata: metadata, wlidAttempts: attempt + 1}
+				wh.sbomRetryAttempts.Set(key, next)
 				delay := sbomRetryBackoff(attempt)
 				logger.L().Debug("Wlid not yet known for SBOM, re-enqueueing",
 					helpers.String("name", obj.ObjectMeta.Name),
@@ -353,19 +397,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 					helpers.String("imageID", containerData.ImageID),
 					helpers.Int("attempt", attempt+1),
 					helpers.String("delay", delay.String()))
-				go func(ev watch.Event, d time.Duration) {
-					timer := time.NewTimer(d)
-					defer timer.Stop()
-					select {
-					case <-ctx.Done():
-						return
-					case <-timer.C:
-					}
-					if eventQueue.Closed() {
-						return
-					}
-					eventQueue.Enqueue(ev)
-				}(e, delay)
+				next.schedule(ctx, ready, delay)
 				continue
 			}
 			logger.L().Error("failed to get container data from SBOM",
@@ -381,7 +413,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 			continue
 		}
 		// success: clear any retry bookkeeping for this SBOM
-		wh.sbomRetryAttempts.Delete(obj.ObjectMeta.Namespace + "/" + obj.ObjectMeta.Name)
+		wh.sbomRetryAttempts.Delete(key)
 
 		cmd := &apis.Command{
 			Wlid:        containerData.Wlid,
@@ -396,12 +428,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		// Invoke returns. A late failure must not erase a newer reservation.
 		var failed func()
 		if versioned {
-			// Keep only the identity needed to revalidate a deferred replay.
-			metadata := metav1.ObjectMeta{
-				Name: obj.Name, Namespace: obj.Namespace,
-				UID: obj.UID, ResourceVersion: obj.ResourceVersion,
-			}
-			eventType := e.Type
+			target := *containerData
 			uid := metadata.UID
 			reservation := &sbomDispatch{version: obj.ResourceVersion}
 			mu.Lock()
@@ -417,8 +444,7 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 					delete(dispatched, uid)
 					return
 				}
-				retries[uid] = watch.Event{Type: eventType, Object: &spdxv1beta1.SBOMSyft{ObjectMeta: metadata}}
-				signalRetry()
+				(&sbomRetry{metadata: metadata, target: &target, reservation: reservation}).schedule(ctx, ready, 0)
 			}
 		}
 		if err := submit(cmd, failed); err != nil {

@@ -772,3 +772,83 @@ func TestSBOMRetryChecksCurrentVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestSBOMReplayRetainsTargetAcrossTransientReadFailure(t *testing.T) {
+	original := sbomRetryInitialDelay
+	sbomRetryInitialDelay = time.Millisecond
+	t.Cleanup(func() { sbomRetryInitialDelay = original })
+	sbom := testSBOM("nginx")
+	sbom.UID, sbom.ResourceVersion = "original", "1"
+	wh := newTestHandler(t, sbom)
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+	reads := 0
+	wh.storageClient.(*kssfake.Clientset).PrependReactor("get", "sbomsyfts", func(k8stesting.Action) (bool, runtime.Object, error) {
+		reads++
+		if reads == 1 {
+			return true, nil, context.DeadlineExceeded
+		}
+		return false, nil, nil
+	})
+	events := make(chan watch.Event)
+	errs := make(chan error, 4)
+	attempts := make(chan func(), 3)
+	go wh.dispatchSBOMEvents(t.Context(), &CooldownQueue{ResultChan: events}, errs, func(cmd *apis.Command, failed func()) error {
+		assert.Equal(t, testWlid, cmd.Wlid)
+		assert.Equal(t, testContainerName, cmd.Args[utils.ArgsContainerData].(*utils.ContainerData).ContainerName)
+		attempts <- failed
+		return nil
+	})
+	add := watch.Event{Type: watch.Added, Object: sbom}
+	events <- add
+	fail := <-attempts
+	events <- add
+	events <- watch.Event{Type: watch.Bookmark, Object: sbom}
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: "other", Wlid: "other"})
+	fail()
+	select {
+	case <-attempts:
+	case <-time.After(2 * time.Second):
+		t.Error("expected recovery after a transient storage error without another watch event")
+	}
+	close(events)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.Equal(t, 2, reads)
+	assert.Empty(t, attempts)
+}
+
+func TestSBOMWlidTimerChecksCurrentVersion(t *testing.T) {
+	original := sbomRetryInitialDelay
+	sbomRetryInitialDelay = 10 * time.Millisecond
+	t.Cleanup(func() { sbomRetryInitialDelay = original })
+	sbom := testSBOM("nginx")
+	sbom.UID, sbom.ResourceVersion = "original", "1"
+	current := sbom.DeepCopy()
+	current.ResourceVersion = "2"
+	wh := newTestHandler(t, current)
+	checked := make(chan struct{}, 1)
+	wh.storageClient.(*kssfake.Clientset).PrependReactor("get", "sbomsyfts", func(k8stesting.Action) (bool, runtime.Object, error) {
+		checked <- struct{}{}
+		return false, nil, nil
+	})
+	events := make(chan watch.Event)
+	errs := make(chan error, 1)
+	commands := make(chan *apis.Command, 3)
+	go wh.handleSBOMEvents(t.Context(), &CooldownQueue{ResultChan: events}, commands, errs)
+	events <- watch.Event{Type: watch.Added, Object: sbom}
+	events <- watch.Event{Type: watch.Bookmark, Object: sbom}
+	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+	select {
+	case <-checked:
+	case <-time.After(time.Second):
+		t.Error("timer did not revalidate the SBOM")
+	}
+	events <- watch.Event{Type: watch.Modified, Object: current}
+	events <- watch.Event{Type: watch.Added, Object: current}
+	close(events)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.Len(t, commands, 1, "only the current version should be submitted")
+}
