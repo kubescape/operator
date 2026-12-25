@@ -182,3 +182,172 @@ func TestSendAdmissionAlert_CanceledContextDoesNotConsumeQuota(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, []string{"exec"}, sent)
 }
+
+// A call canceled while waiting on alertCountLock must not consume quota or
+// claim the AlertLimitReached notice once it acquires the lock.
+func TestSendAdmissionAlert_CanceledWhileWaitingForAlertCountLock(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		var list HTTPAlertsList
+		assert.NoError(t, json.Unmarshal(body, &list))
+		mu.Lock()
+		for _, alert := range list.Spec.Alerts {
+			sent = append(sent, alert.AlertName)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	exporter, err := InitHTTPExporter(HTTPExporterConfig{
+		URL:                srv.URL,
+		Method:             "POST",
+		MaxAlertsPerMinute: 1,
+	}, "test-cluster", nil, "uid")
+	require.NoError(t, err)
+
+	alert := &rulesv1.GenericRuleFailure{
+		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "exec"},
+		RuleID:           "R2000",
+	}
+
+	// Exhaust the per-minute quota with one live alert so the next live call
+	// is expected to send AlertLimitReached.
+	exporter.SendAdmissionAlert(context.Background(), alert)
+
+	waitingForLock := make(chan struct{})
+	var notifyOnce sync.Once
+	exporter.beforeAlertCountLock = func() {
+		notifyOnce.Do(func() { close(waitingForLock) })
+	}
+
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
+
+	// Hold alertCountLock so the waiter passes the entry check and blocks on
+	// acquiring the lock.
+	exporter.alertCountLock.Lock()
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		exporter.SendAdmissionAlert(waitCtx, alert)
+	}()
+
+	select {
+	case <-waitingForLock:
+	case <-time.After(5 * time.Second):
+		exporter.alertCountLock.Unlock()
+		t.Fatal("timed out waiting for caller to reach alertCountLock")
+	}
+
+	cancelWait()
+	exporter.alertCountLock.Unlock()
+
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled caller to return")
+	}
+
+	// Clear the test hook and verify a live caller still claims and sends AlertLimitReached.
+	exporter.beforeAlertCountLock = nil
+	exporter.SendAdmissionAlert(context.Background(), alert)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"exec", "AlertLimitReached"}, sent)
+}
+
+// If a caller claims the AlertLimitReached notice but its context is canceled
+// before delivery succeeds, a subsequent live call in the same window must
+// still be able to deliver the notice.
+func TestSendAdmissionAlert_CanceledAfterClaimingLimitNotice(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	noticeInFlight := make(chan struct{})
+	var noticeOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		var list HTTPAlertsList
+		assert.NoError(t, json.Unmarshal(body, &list))
+
+		isNotice := false
+		for _, alert := range list.Spec.Alerts {
+			if alert.AlertName == "AlertLimitReached" {
+				isNotice = true
+			}
+		}
+
+		if isNotice {
+			firstNotice := false
+			noticeOnce.Do(func() {
+				firstNotice = true
+				close(noticeInFlight)
+			})
+			if firstNotice {
+				// Hold the first notice request until the client cancels it.
+				<-r.Context().Done()
+				return
+			}
+		}
+
+		mu.Lock()
+		for _, alert := range list.Spec.Alerts {
+			sent = append(sent, alert.AlertName)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	exporter, err := InitHTTPExporter(HTTPExporterConfig{
+		URL:                srv.URL,
+		Method:             "POST",
+		MaxAlertsPerMinute: 1,
+	}, "test-cluster", nil, "uid")
+	require.NoError(t, err)
+
+	alert := &rulesv1.GenericRuleFailure{
+		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "exec"},
+		RuleID:           "R2000",
+	}
+
+	// Exhaust the quota with one live alert.
+	exporter.SendAdmissionAlert(context.Background(), alert)
+
+	noticeCtx, cancelNotice := context.WithCancel(context.Background())
+	defer cancelNotice()
+
+	noticeDone := make(chan struct{})
+	go func() {
+		defer close(noticeDone)
+		exporter.SendAdmissionAlert(noticeCtx, alert)
+	}()
+
+	select {
+	case <-noticeInFlight:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AlertLimitReached request to start")
+	}
+
+	// Cancel after checkAlertLimit has claimed the notice and while export is in flight.
+	cancelNotice()
+
+	select {
+	case <-noticeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled notice export to return")
+	}
+
+	// A subsequent live call in the same window must still deliver AlertLimitReached.
+	exporter.SendAdmissionAlert(context.Background(), alert)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"exec", "AlertLimitReached"}, sent)
+}
