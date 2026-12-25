@@ -726,6 +726,37 @@ curl -X POST http://localhost:4002/v1/triggerAction \
 
 ---
 
+#### Recovering a failed registry update
+
+For the `CreateRegistry` and `UpdateRegistry` OperatorCommands, check
+`status.error` when `status.completed` is true. Completion means the attempt
+ended. A failed update can leave some resources changed.
+
+The operator prepares the desired objects, suspends any existing CronJob, then
+writes the Secret and request ConfigMap in order. Only after both writes
+succeed can a create start its immediate Job. The final step applies the
+requested schedule or deletes the old CronJob if the frequency is empty.
+A template lookup failure leaves the current schedule alone. A later error
+can leave it suspended. Jobs already started can still run.
+
+1. Check the error and correct the cause, such as a missing template or denied
+   write. After a timeout, inspect the resources because a write may have reached
+   the API server.
+2. Submit a **new** `UpdateRegistry` command with the latest complete settings
+   for that resource name, including credentials, repositories and frequency.
+   Use an empty frequency to clear the schedule. The operator reapplies both
+   inputs and uses the template's suspension setting (active by default).
+3. Check the new command's status and the resulting schedule. Serialize updates
+   for a registry. The operator does not queue a retry of a completed failure or
+   compare versions of caller-supplied commands. Resending an old body can
+   overwrite a newer configuration.
+
+An update does not launch another immediate scan. Resuming a CronJob can
+trigger a missed run. Clearing the schedule keeps background deletion of its
+owned Jobs, so Kubernetes can cancel a running scheduled scan. Orphaning those
+Jobs would remove the CronJob's history cleanup. The separately created
+immediate Job is independent of the schedule.
+
 ## Private Registry Authentication
 
 To scan images from private container registries, create a Kubernetes Secret with your credentials.

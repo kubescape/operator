@@ -19,7 +19,6 @@ import (
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/registrylisting"
-	"golang.org/x/sync/errgroup"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -271,70 +270,77 @@ func (ch *RegistryCommandsHandler) upsertRegistry(ctx context.Context, cmd v1alp
 		logger.L().Error("upsertRegistry - failed to unmarshal command payload", helpers.Error(err))
 		return err
 	}
-	errGroup, groupCtx := errgroup.WithContext(ctx)
-	errGroup.Go(func() error {
-		secret, err := ch.generateSecretObject(registry)
+	// Prepare all objects before changing the running schedule. A template
+	// lookup failure should leave the previous configuration usable.
+	secret, err := ch.generateSecretObject(registry)
+	if err != nil {
+		return fmt.Errorf("prepare registry secret: %w", err)
+	}
+	request, err := ch.generateConfigMapObject(registry)
+	if err != nil {
+		return fmt.Errorf("prepare registry request: %w", err)
+	}
+	var immediate *batchv1.Job
+	if triggerNow {
+		immediate, err = ch.generateJobObject(ctx, registry)
 		if err != nil {
-			logger.L().Error("upsertRegistry - failed to create secret resource", helpers.Error(err))
-			return err
+			return fmt.Errorf("prepare registry job: %w", err)
 		}
-		if err = ch.upsertResource(groupCtx, secret, secretGVR, secret.Name); err != nil {
-			logger.L().Error("upsertRegistry - failed to upsert secret resource", helpers.Error(err))
-			return err
-		}
-		return nil
-	})
-
-	errGroup.Go(func() error {
-		configMap, err := ch.generateConfigMapObject(registry)
+	}
+	var schedule *batchv1.CronJob
+	if registry.GetBase().ScanFrequency != "" {
+		schedule, err = ch.generateCronJobObject(ctx, registry)
 		if err != nil {
-			logger.L().Error("upsertRegistry - failed to create config map resource", helpers.Error(err))
-			return err
+			return fmt.Errorf("prepare registry cronjob: %w", err)
 		}
-		if err = ch.upsertResource(groupCtx, configMap, configMapGVR, configMap.Name); err != nil {
-			logger.L().Error("upsertRegistry - failed to upsert config map resource", helpers.Error(err))
-			return err
+		// Explicitly undo a temporary suspension, including one left by a
+		// failed command. Respect a suspended template.
+		if schedule.Spec.Suspend == nil {
+			schedule.Spec.Suspend = ptr.To(false)
 		}
-		return nil
-	})
+	}
 
-	errGroup.Go(func() error {
-		if triggerNow {
-			job, err := ch.generateJobObject(groupCtx, registry)
-			if err != nil {
-				logger.L().Error("upsertRegistry - failed to create job resource", helpers.Error(err))
-				return err
-			}
-			if err = ch.upsertResource(groupCtx, job, jobGVR, registry.GetBase().ResourceName); err != nil {
-				logger.L().Error("upsertRegistry - failed to upsert job resource", helpers.Error(err))
-				return err
-			}
-		}
-		if registry.GetBase().ScanFrequency != "" {
-			cronjob, err := ch.generateCronJobObject(groupCtx, registry)
-			if err != nil {
-				logger.L().Error("upsertRegistry - failed to create cron job resource", helpers.Error(err))
-				return err
+	// Commands run serially. Do not queue retries of this payload: a newer
+	// command may change the credentials or restore a removed schedule.
+	name := secret.Name
+	cronJobs := ch.k8sAPI.KubernetesClient.BatchV1().CronJobs(ch.config.Namespace())
+	old, err := cronJobs.Patch(ctx, name, types.MergePatchType, []byte(`{"spec":{"suspend":true}}`), metav1.PatchOptions{})
+	if apierrors.IsNotFound(err) {
+		old = nil
+	} else if err != nil {
+		return fmt.Errorf("suspend registry cronjob %s: %w", name, err)
+	}
+	if old != nil && old.DeletionTimestamp != nil && schedule != nil {
+		return fmt.Errorf("registry cronjob %s is still being deleted", name)
+	}
 
-			}
-			if err = ch.upsertResource(groupCtx, cronjob, cronJobGVR, registry.GetBase().ResourceName); err != nil {
-				logger.L().Error("upsertRegistry - failed to upsert job resource", helpers.Error(err))
-				return err
-			}
-			return nil
+	// An interrupted write leaves the old CronJob suspended. A fresh command
+	// applies both inputs again before starting a scan or enabling a schedule.
+	if err := ch.upsertResource(ctx, secret, secretGVR, name); err != nil {
+		return fmt.Errorf("apply registry secret %s: %w", name, err)
+	}
+	if err := ch.upsertResource(ctx, request, configMapGVR, name); err != nil {
+		return fmt.Errorf("apply registry configmap %s: %w", name, err)
+	}
+	if immediate != nil {
+		if err := ch.upsertResource(ctx, immediate, jobGVR, name); err != nil {
+			return fmt.Errorf("apply registry job %s: %w", name, err)
 		}
-		// No schedule: remove the CronJob that an earlier version of the registry had.
-		err := ch.k8sAPI.KubernetesClient.BatchV1().CronJobs(ch.config.Namespace()).Delete(groupCtx, registry.GetBase().ResourceName, metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationBackground)})
+	}
+	if schedule != nil {
+		if err := ch.upsertResource(ctx, schedule, cronJobGVR, name); err != nil {
+			return fmt.Errorf("apply registry cronjob %s: %w", name, err)
+		}
+	} else if old != nil {
+		// Only remove the schedule we suspended. A replacement may have
+		// acquired the same name while we were updating the inputs.
+		err := cronJobs.Delete(ctx, name, metav1.DeleteOptions{
+			Preconditions:     &metav1.Preconditions{UID: &old.UID},
+			PropagationPolicy: ptr.To(metav1.DeletePropagationBackground),
+		})
 		if err != nil && !apierrors.IsNotFound(err) {
-			logger.L().Error("upsertRegistry - failed to delete cron job resource", helpers.Error(err))
-			return fmt.Errorf("failed to delete cronjob %s: %w", registry.GetBase().ResourceName, err)
+			return fmt.Errorf("failed to delete cronjob %s: %w", name, err)
 		}
-		return nil
-	})
-
-	if err := errGroup.Wait(); err != nil {
-		logger.L().Error("upsertRegistry - failed to upsert registry", helpers.Error(err))
-		return err
 	}
 
 	logger.L().Info("upsertRegistry: registry upserted successfully")
