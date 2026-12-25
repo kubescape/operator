@@ -29,6 +29,13 @@ import (
 // setup, which used to have a copy each of the code below.
 var cronJobSetupFiles = []string{"cronjobhandler.go", "kubescapehandlerhelper.go"}
 
+// The rules that problems checks.
+const (
+	onlyHelperCreates        = "only createRequestConfigMap may create the request ConfigMap"
+	onlyHelperSetsVolume     = "only setCronJobNameAndSchedule may point the request volume at its ConfigMap"
+	onlyHelpersNameConfigMap = "only the shared helpers may use ConfigMap and ConfigMapVolumeSource"
+)
+
 // cronJobSetupFacts records, per function in cronJobSetupFiles, which shared
 // setup steps it performs and which functions it calls.
 type cronJobSetupFacts struct {
@@ -108,9 +115,9 @@ func isField(expr ast.Expr, field string) bool {
 
 // problems describes the code that does a shared setup step on its own. The
 // helpers are the only functions that need to name the ConfigMap type or the
-// ConfigMap of a volume, so a copy that stores the client or the volume source
-// in a variable is found too. A copy in another file, or one that never uses
-// these names, is not.
+// ConfigMap of a volume. So a copy that stores the client or the volume source
+// in a variable is found too, as long as it uses one of these names. A copy in
+// another file is not found.
 func (f cronJobSetupFacts) problems() []string {
 	var problems []string
 	expect := func(want, got map[string]int, message string) {
@@ -119,11 +126,11 @@ func (f cronJobSetupFacts) problems() []string {
 		}
 	}
 	expect(map[string]int{"createRequestConfigMap": 1}, f.createsConfigMap,
-		"only createRequestConfigMap may create the request ConfigMap")
+		onlyHelperCreates)
 	expect(map[string]int{"setCronJobNameAndSchedule": 1}, f.setsVolumeConfigMap,
-		"only setCronJobNameAndSchedule may point the request volume at its ConfigMap")
+		onlyHelperSetsVolume)
 	expect(map[string]int{"createRequestConfigMap": 1, "setCronJobNameAndSchedule": 1}, f.namesConfigMap,
-		"only the shared helpers may use ConfigMap and ConfigMapVolumeSource")
+		onlyHelpersNameConfigMap)
 
 	for _, use := range []struct{ caller, helper string }{
 		{"createConfigMapForTriggerRequest", "createRequestConfigMap"},
@@ -162,38 +169,45 @@ func TestCronJobSetupFindsCopies(t *testing.T) {
 		name string
 		call string
 		copy string
+		rule string // the rule that finds the copy
 	}{
 		{
 			name: "ConfigMap created directly",
 			call: createCall,
 			copy: "k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Create(context.Background(), nil, metav1.CreateOptions{})",
+			rule: onlyHelperCreates,
 		},
 		{
 			name: "ConfigMap created with a stored client",
 			call: createCall,
 			copy: "cms := k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace); cms.Create(context.Background(), &corev1.ConfigMap{}, metav1.CreateOptions{})",
+			rule: onlyHelpersNameConfigMap,
 		},
 		{
 			name: "volume changed directly",
 			call: setCall,
 			copy: volumes + "[0].ConfigMap.Name = name",
+			rule: onlyHelperSetsVolume,
 		},
 		{
 			name: "volume changed through an alias",
 			call: setCall,
 			copy: "source := " + volumes + "[0].ConfigMap; source.Name = name",
+			rule: onlyHelpersNameConfigMap,
 		},
 		{
 			name: "volume source replaced",
 			call: setCall,
 			copy: volumes + "[0].VolumeSource = corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{}}",
+			rule: onlyHelpersNameConfigMap,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, 1, strings.Count(string(content), tt.call))
 			mutated := strings.Replace(string(content), tt.call, "	"+tt.copy+"\n"+tt.call, 1)
-			assert.NotEmpty(t, parseCronJobSetup(t, map[string]string{file: mutated}).problems())
+			problems := parseCronJobSetup(t, map[string]string{file: mutated}).problems()
+			assert.Contains(t, strings.Join(problems, "\n"), tt.rule)
 		})
 	}
 }
