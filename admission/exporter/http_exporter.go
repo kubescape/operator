@@ -176,6 +176,10 @@ func (exporter *HTTPExporter) sendAlertLimitReached(ctx context.Context, alertCo
 }
 
 func (exporter *HTTPExporter) SendAdmissionAlert(ctx context.Context, ruleFailure rules.RuleFailure) {
+	if ctx != nil && ctx.Err() != nil {
+		logger.L().Warning("admission alert export canceled, skipping", helpers.Error(ctx.Err()))
+		return
+	}
 	// Over the limit every alert is dropped until the window resets. Only the
 	// first one is replaced by the AlertLimitReached notice.
 	if limit := exporter.checkAlertLimit(); limit.overLimit {

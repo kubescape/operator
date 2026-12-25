@@ -136,3 +136,49 @@ wait:
 	defer mu.Unlock()
 	assert.Equal(t, map[string]int{"exec": 2, "AlertLimitReached": 1}, counts)
 }
+
+// Canceled calls to SendAdmissionAlert must not consume MaxAlertsPerMinute
+// quota or claim the AlertLimitReached notice before a live call runs.
+func TestSendAdmissionAlert_CanceledContextDoesNotConsumeQuota(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		var list HTTPAlertsList
+		assert.NoError(t, json.Unmarshal(body, &list))
+		mu.Lock()
+		for _, alert := range list.Spec.Alerts {
+			sent = append(sent, alert.AlertName)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	exporter, err := InitHTTPExporter(HTTPExporterConfig{
+		URL:                srv.URL,
+		Method:             "POST",
+		MaxAlertsPerMinute: 1,
+	}, "test-cluster", nil, "uid")
+	require.NoError(t, err)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	alert := &rulesv1.GenericRuleFailure{
+		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "exec"},
+		RuleID:           "R2000",
+	}
+
+	// Two already-canceled calls must not exhaust the quota or trigger AlertLimitReached.
+	exporter.SendAdmissionAlert(canceledCtx, alert)
+	exporter.SendAdmissionAlert(canceledCtx, alert)
+
+	// A subsequent live call must still be sent normally.
+	exporter.SendAdmissionAlert(context.Background(), alert)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"exec"}, sent)
+}

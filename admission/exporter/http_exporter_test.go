@@ -945,6 +945,24 @@ func TestHTTPExporter_ContextCanceledDuringInFlightRequest(t *testing.T) {
 	assert.False(t, sleepCalled, "should not sleep when request fails due to context cancellation")
 }
 
+func cancelOnBackoffEntry(exporter *HTTPExporter, cancel context.CancelFunc) <-chan struct{} {
+	inBackoff := make(chan struct{})
+	var notifyOnce sync.Once
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
+		notifyOnce.Do(func() { close(inBackoff) })
+		return sleepWithContext(ctx, d)
+	}
+	go func() {
+		select {
+		case <-inBackoff:
+			cancel()
+		case <-time.After(5 * time.Second):
+			cancel()
+		}
+	}()
+	return inBackoff
+}
+
 func TestHTTPExporter_ContextCanceledDuringRetryBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -970,17 +988,20 @@ func TestHTTPExporter_ContextCanceledDuringRetryBackoff(t *testing.T) {
 	}, "test-cluster", nil, "test-uid")
 	require.NoError(t, err)
 
+	inBackoff := cancelOnBackoffEntry(exporter, cancel)
 	start := time.Now()
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-	}()
 
 	exporter.SendAdmissionAlert(ctx, &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
 	elapsed := time.Since(start)
+
+	select {
+	case <-inBackoff:
+	default:
+		t.Fatal("expected retry backoff sleep to be entered")
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -1012,14 +1033,17 @@ func TestHTTPExporter_SendRegistryStatus_ContextCanceledDuringBackoff(t *testing
 	}, "test-cluster", nil, "test-uid")
 	require.NoError(t, err)
 
+	inBackoff := cancelOnBackoffEntry(exporter, cancel)
 	start := time.Now()
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-	}()
 
 	exporter.SendRegistryStatus(ctx, "guid-cancel", apitypes.RegistryScanStatus("InProgress"), "scanning", time.Now())
 	elapsed := time.Since(start)
+
+	select {
+	case <-inBackoff:
+	default:
+		t.Fatal("expected retry backoff sleep to be entered")
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
