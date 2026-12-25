@@ -16,6 +16,7 @@ import (
 	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/panjf2000/ants/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,7 +32,10 @@ var (
 	sbomRetryMaxAttempts  = 5
 )
 
-// SBOMWatch watches and processes changes on SBOMs
+// SBOMWatch watches and processes changes on SBOMs. A worker that accepts a
+// utils.Job must call its non-nil OnFailure callback if it does not submit
+// the scan, including when a namespace filter skips it. This releases the
+// reservation for a reconnect replay.
 func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
 	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
 	errorCh := make(chan error)
@@ -259,6 +263,27 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 			continue
 		}
 
+		if retry {
+			// A delete or update can still be in cooldown. Revalidate only
+			// deferred work, before mapping its image to a current workload.
+			current, err := wh.storageClient.SpdxV1beta1().SBOMSyfts(obj.Namespace).Get(ctx, obj.Name, metav1.GetOptions{})
+			if err != nil {
+				if !apierrors.IsNotFound(err) {
+					select {
+					case errorCh <- err:
+					case <-ctx.Done():
+						return
+					}
+				}
+				continue
+			}
+			if current.UID != obj.UID || current.ResourceVersion != obj.ResourceVersion {
+				continue
+			}
+			obj = current
+			e.Object = current
+		}
+
 		switch e.Type {
 		case watch.Deleted:
 			mu.Lock()
@@ -371,9 +396,12 @@ func (wh *WatchHandler) dispatchSBOMEvents(ctx context.Context, eventQueue *Cool
 		// Invoke returns. A late failure must not erase a newer reservation.
 		var failed func()
 		if versioned {
-			// The callback can outlive this event. Dispatch only needs
-			// metadata, so do not pin the entire SBOM while the job waits.
-			metadata, eventType := obj.ObjectMeta, e.Type
+			// Keep only the identity needed to revalidate a deferred replay.
+			metadata := metav1.ObjectMeta{
+				Name: obj.Name, Namespace: obj.Namespace,
+				UID: obj.UID, ResourceVersion: obj.ResourceVersion,
+			}
+			eventType := e.Type
 			uid := metadata.UID
 			reservation := &sbomDispatch{version: obj.ResourceVersion}
 			mu.Lock()

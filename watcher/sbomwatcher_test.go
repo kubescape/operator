@@ -17,9 +17,11 @@ import (
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -678,12 +680,12 @@ func TestSBOMDispatchRecovery(t *testing.T) {
 }
 
 func TestSBOMReplayWhileSubmissionPending(t *testing.T) {
-	wh := newTestHandler(t)
+	sbom := testSBOM("nginx")
+	sbom.UID, sbom.ResourceVersion = "original", "1"
+	wh := newTestHandler(t, sbom.DeepCopy())
 	observer := &recordingObserver{}
 	wh.SetSBOMObserver(observer)
 	wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
-	sbom := testSBOM("nginx")
-	sbom.UID, sbom.ResourceVersion = "original", "1"
 	events := make(chan watch.Event)
 	errs := make(chan error, 1)
 	attempts := make(chan func(), 4)
@@ -691,7 +693,6 @@ func TestSBOMReplayWhileSubmissionPending(t *testing.T) {
 		attempts <- failed
 		return nil
 	})
-	defer close(events)
 	add := watch.Event{Type: watch.Added, Object: sbom}
 	events <- add
 	fail := <-attempts
@@ -708,7 +709,66 @@ func TestSBOMReplayWhileSubmissionPending(t *testing.T) {
 	}
 	events <- add
 	events <- watch.Event{Type: watch.Bookmark, Object: sbom}
+	close(events)
+	// The last send only confirms receipt. Wait for the dispatcher to
+	// finish observing the bookmark before taking the snapshot.
+	for err := range errs {
+		assert.NoError(t, err)
+	}
 	assert.Empty(t, attempts, "coalesce replays and retain the successful reservation")
 	_, seen := observer.seen()
 	assert.Len(t, seen, 6, "the internal retry must not appear as a new watch event")
+}
+
+func TestSBOMRetryChecksCurrentVersion(t *testing.T) {
+	for _, tc := range []struct{ name, uid, version string }{
+		{"deleted", "", ""},
+		{"replaced", "replacement", "1"},
+		{"updated", "original", "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sbom := testSBOM("nginx")
+			sbom.UID, sbom.ResourceVersion = "original", "1"
+			wh := newTestHandler(t)
+			wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+			events := make(chan watch.Event)
+			errs := make(chan error, 1)
+			attempts := make(chan func(), 2)
+			go wh.dispatchSBOMEvents(t.Context(), &CooldownQueue{ResultChan: events}, errs, func(_ *apis.Command, failed func()) error {
+				attempts <- failed
+				return nil
+			})
+			add := watch.Event{Type: watch.Added, Object: sbom}
+			events <- add
+			fail := <-attempts
+			events <- add
+			events <- watch.Event{Type: watch.Bookmark, Object: sbom}
+
+			// Storage has changed but the newer event is still in cooldown.
+			if tc.uid != "" {
+				current := sbom.DeepCopy()
+				current.UID, current.ResourceVersion = types.UID(tc.uid), tc.version
+				_, err := wh.storageClient.SpdxV1beta1().SBOMSyfts(sbom.Namespace).Create(t.Context(), current, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			checked := make(chan struct{})
+			wh.storageClient.(*kssfake.Clientset).PrependReactor("get", "sbomsyfts", func(k8stesting.Action) (bool, runtime.Object, error) {
+				close(checked)
+				return false, nil, nil
+			})
+			fail()
+			select {
+			case <-checked:
+			case <-attempts:
+				t.Error("retry submitted before checking the current SBOM")
+			case <-time.After(3 * time.Second):
+				t.Fatal("retry was not processed")
+			}
+			close(events)
+			for err := range errs {
+				assert.NoError(t, err)
+			}
+			assert.Empty(t, attempts, "stale replay must not reach the scanner")
+		})
+	}
 }
