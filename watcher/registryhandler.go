@@ -131,10 +131,22 @@ func (ch *RegistryCommandsHandler) handleCommand(cmd v1alpha1.OperatorCommand) {
 	var payload []byte
 
 	switch cmd.Spec.CommandType {
-	case string(command.OperatorCommandTypeCreateRegistry):
-		err = ch.upsertRegistry(cmdCtx, cmd, true)
-	case string(command.OperatorCommandTypeUpdateRegistry):
-		err = ch.upsertRegistry(cmdCtx, cmd, false)
+	case string(command.OperatorCommandTypeCreateRegistry), string(command.OperatorCommandTypeUpdateRegistry):
+		// Record the attempt before pausing a schedule. A restart can list
+		// the command again if the final status write failed. A newer
+		// command may have succeeded in the meantime.
+		if cmd.Status.Started {
+			logger.L().Warning("Skipping already started registry update", helpers.String("command", cmd.Name))
+			return
+		}
+		if err := ch.patchCommandStatus(&cmd, status); err != nil {
+			logger.L().Error("Failed to start registry update", helpers.String("command", cmd.Name), helpers.Error(err))
+			return
+		}
+		err = ch.upsertRegistry(cmdCtx, cmd, cmd.Spec.CommandType == string(command.OperatorCommandTypeCreateRegistry))
+		if err != nil {
+			logger.L().Error("Registry update failed", helpers.String("command", cmd.Name), helpers.Error(err))
+		}
 	case string(command.OperatorCommandTypeDeleteRegistry):
 		err = ch.deleteRegistry(cmdCtx, cmd)
 	case string(command.OperatorCommandTypeCheckRegistry):
@@ -149,17 +161,22 @@ func (ch *RegistryCommandsHandler) handleCommand(cmd v1alpha1.OperatorCommand) {
 	} else if len(payload) > 0 {
 		status.Payload = payload
 	}
-	ch.patchCommandStatus(&cmd, status)
+	if err := ch.patchCommandStatus(&cmd, status); err != nil {
+		logger.L().Error("Failed to complete registry command", helpers.String("command", cmd.Name), helpers.Error(err))
+	}
 }
 
-func (ch *RegistryCommandsHandler) patchCommandStatus(command *v1alpha1.OperatorCommand, status v1alpha1.OperatorCommandStatus) {
+func (ch *RegistryCommandsHandler) patchCommandStatus(cmd *v1alpha1.OperatorCommand, status v1alpha1.OperatorCommandStatus) error {
 	if ch.k8sAPI == nil || ch.k8sAPI.GetDynamicClient() == nil {
-		return
+		return fmt.Errorf("missing client for registry command status")
 	}
-	patchBytes, err := json.Marshal(map[string]v1alpha1.OperatorCommandStatus{"status": status})
+	// Reject stale watch events and avoid updating a replacement command.
+	patchBytes, err := json.Marshal(map[string]any{
+		"metadata": map[string]string{"resourceVersion": cmd.ResourceVersion},
+		"status":   status,
+	})
 	if err != nil {
-		logger.L().Error("patchCommandStatus - failed to marshal status patch", helpers.Error(err))
-		return
+		return err
 	}
 
 	timeout := ch.statusTimeout
@@ -173,19 +190,19 @@ func (ch *RegistryCommandsHandler) patchCommandStatus(command *v1alpha1.Operator
 	statusCtx, cancel := context.WithTimeout(baseCtx, timeout)
 	defer cancel()
 
-	_, err = ch.k8sAPI.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(command.Namespace).Patch(
+	updated, err := ch.k8sAPI.GetDynamicClient().Resource(v1alpha1.SchemaGroupVersionResource).Namespace(cmd.Namespace).Patch(
 		statusCtx,
-		command.Name,
+		cmd.Name,
 		types.MergePatchType,
 		patchBytes,
 		metav1.PatchOptions{},
 		"status",
 	)
 	if err != nil {
-		logger.L().Error("patchCommandStatus - failed to patch command status", helpers.Error(err))
-		return
+		return err
 	}
-	logger.L().Info("patchCommandStatus: command status patched successfully")
+	cmd.ResourceVersion = updated.GetResourceVersion()
+	return nil
 }
 
 func (ch *RegistryCommandsHandler) checkRegistry(ctx context.Context, cmd v1alpha1.OperatorCommand) ([]byte, error) {
@@ -267,8 +284,7 @@ func (ch *RegistryCommandsHandler) deleteRegistry(ctx context.Context, cmd v1alp
 func (ch *RegistryCommandsHandler) upsertRegistry(ctx context.Context, cmd v1alpha1.OperatorCommand, triggerNow bool) error {
 	registry, err := armotypes.UnmarshalRegistry(cmd.Spec.Body)
 	if err != nil {
-		logger.L().Error("upsertRegistry - failed to unmarshal command payload", helpers.Error(err))
-		return err
+		return fmt.Errorf("decode registry update: %w", err)
 	}
 	// Prepare all objects before changing the running schedule. A template
 	// lookup failure should leave the previous configuration usable.

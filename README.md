@@ -732,6 +732,14 @@ For the `CreateRegistry` and `UpdateRegistry` OperatorCommands, check
 `status.error` when `status.completed` is true. Completion means the attempt
 ended. A failed update can leave some resources changed.
 
+Before touching the registry, the operator records `status.started` against
+the command's resource version. A rejected status write stops that attempt.
+A restart skips an already started create or update even when its final
+status was lost. If an interrupted command stays incomplete, check the logs
+and resources before sending fresh settings. A command that never recorded
+a start can still be picked up on restart. Retire any such obsolete commands
+before submitting a replacement.
+
 The operator prepares the desired objects, suspends any existing CronJob, then
 writes the Secret and request ConfigMap in order. Only after both writes
 succeed can a create start its immediate Job. The final step applies the
@@ -756,6 +764,14 @@ trigger a missed run. Clearing the schedule keeps background deletion of its
 owned Jobs, so Kubernetes can cancel a running scheduled scan. Orphaning those
 Jobs would remove the CronJob's history cleanup. The separately created
 immediate Job is independent of the schedule.
+
+Before rolling back the operator, recover interrupted updates and retire old
+commands. An older version may replay them or leave a temporary suspension
+in place after a successful update. After rollback, inspect the registry
+CronJob's `spec.schedule` and `spec.suspend` along with both inputs. If the
+inputs and schedule are current and the template calls for an active schedule,
+set `spec.suspend` to `false` on that CronJob and verify the next run. Keep
+intentional suspensions in place.
 
 ## Private Registry Authentication
 

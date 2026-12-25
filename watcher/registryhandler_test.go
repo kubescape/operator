@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -268,6 +269,60 @@ func TestRegistryUpdateRecovery(t *testing.T) {
 					require.NotContains(t, string(patch), "first")
 				}
 			}
+		})
+	}
+}
+
+// A command can be listed again after a restart if its final status write
+// failed. Its old settings must not disturb a newer successful update.
+func TestRegistryUpdateReplay(t *testing.T) {
+	for _, rejectStart := range []bool{true, false} {
+		name := "completion write rejected"
+		if rejectStart {
+			name = "start write rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, client := newRegistryHandler(t, registryObjects("registry-a", true)...)
+			cmd := deleteRegistryCommand(t, "registry-a")
+			cmd.Spec.CommandType = string(command.OperatorCommandTypeUpdateRegistry)
+			cmd.Name, cmd.Namespace, cmd.ResourceVersion = "update", "kubescape", "1"
+			dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			h.k8sAPI.DynamicClient = dyn
+			var statuses []v1alpha1.OperatorCommandStatus
+			dyn.PrependReactor("patch", "operatorcommands", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				require.Equal(t, "status", action.GetSubresource())
+				var patch v1alpha1.OperatorCommand
+				require.NoError(t, json.Unmarshal(action.(k8stesting.PatchAction).GetPatch(), &patch))
+				statuses = append(statuses, patch.Status)
+				require.Equal(t, cmd.ResourceVersion, patch.ResourceVersion)
+				if rejectStart || patch.Status.Completed {
+					return true, nil, errors.New("status write rejected")
+				}
+				cmd.Status, cmd.ResourceVersion = patch.Status, "2"
+				updated := &unstructured.Unstructured{}
+				updated.SetResourceVersion(cmd.ResourceVersion)
+				return true, updated, nil
+			})
+			h.handleCommand(cmd)
+			require.NotEmpty(t, statuses)
+			require.True(t, statuses[0].Started)
+			require.False(t, statuses[0].Completed)
+			if rejectStart {
+				require.Empty(t, client.Actions())
+				require.Len(t, dyn.Actions(), 1)
+				return
+			}
+			require.Len(t, statuses, 2)
+			require.True(t, statuses[1].Completed)
+			require.NotEmpty(t, client.Actions())
+
+			// Replay exactly what was persisted, with an active schedule.
+			restarted, fresh := newRegistryHandler(t, registryObjects("registry-a", true)...)
+			restarted.k8sAPI.DynamicClient = dyn
+			dyn.ClearActions()
+			restarted.handleCommand(cmd)
+			require.Empty(t, fresh.Actions())
+			require.Empty(t, dyn.Actions())
 		})
 	}
 }
