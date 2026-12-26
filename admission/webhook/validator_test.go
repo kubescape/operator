@@ -565,6 +565,7 @@ func TestValidator_QueuedJobWithExpiredDeadlineSkipped(t *testing.T) {
 
 		// Keep the job queued until its request deadline expires.
 		<-reqCtx.Done()
+		synctest.Wait()
 
 		workerCtx, cancelWorker := context.WithCancel(context.Background())
 		defer cancelWorker()
