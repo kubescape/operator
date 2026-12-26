@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/operator/admission/rulebinding"
@@ -548,32 +549,38 @@ func TestValidator_HandlerReturnContextCancellationDoesNotCancelQueuedEvaluation
 }
 
 func TestValidator_QueuedJobWithExpiredDeadlineSkipped(t *testing.T) {
-	cache := &contextCapturingCache{done: make(chan struct{}, 1)}
-	av := newTestValidator(cache)
-	av.SetWorkerPool(1, 4)
+	synctest.Test(t, func(t *testing.T) {
+		cache := &contextCapturingCache{done: make(chan struct{}, 1)}
+		av := newTestValidator(cache)
+		av.SetWorkerPool(1, 4)
 
-	// Context with a short deadline (30ms)
-	reqCtx, cancelReq := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancelReq()
+		// Context with a short deadline (30ms)
+		reqCtx, cancelReq := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancelReq()
 
-	attrs := newSelfTestAttributes("kubernetes-admin")
-	if err := av.Validate(reqCtx, attrs, nil); err != nil {
-		t.Fatalf("Validate returned error: %v", err)
-	}
+		attrs := newSelfTestAttributes("kubernetes-admin")
+		if err := av.Validate(reqCtx, attrs, nil); err != nil {
+			t.Fatalf("Validate returned error: %v", err)
+		}
 
-	// Sleep until deadline has expired while job sits in the queue
-	time.Sleep(60 * time.Millisecond)
+		// Keep the job queued until its request deadline expires.
+		<-reqCtx.Done()
+		synctest.Wait()
 
-	workerCtx, cancelWorker := context.WithCancel(context.Background())
-	defer cancelWorker()
-	av.Start(workerCtx)
+		workerCtx, cancelWorker := context.WithCancel(context.Background())
+		defer cancelWorker()
+		av.Start(workerCtx)
 
-	// Give worker time to process the queue
-	time.Sleep(100 * time.Millisecond)
+		// Wait for the worker to consume the queued job.
+		synctest.Wait()
+		if len(av.jobs) != 0 {
+			t.Fatal("worker did not consume the expired job")
+		}
 
-	if got := cache.calls.Load(); got != 0 {
-		t.Errorf("cache calls = %d, want 0 (expired job should have been skipped)", got)
-	}
+		if got := cache.calls.Load(); got != 0 {
+			t.Errorf("cache calls = %d, want 0 (expired job should have been skipped)", got)
+		}
+	})
 }
 
 type trackingRuleEvaluator struct {
