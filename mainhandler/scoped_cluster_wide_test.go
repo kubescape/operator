@@ -1,11 +1,14 @@
 package mainhandler
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,6 +17,7 @@ import (
 	pkgwlid "github.com/armosec/utils-k8s-go/wlid"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
+	kssc "github.com/kubescape/storage/pkg/generated/clientset/versioned"
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
@@ -218,6 +223,62 @@ func TestScopedOwnerDeadline(t *testing.T) {
 				require.Equal(t, limit, time.Since(start))
 				require.Equal(t, original, handler.k8sAPI.Context)
 				require.Zero(t, scanner.requestCount())
+			})
+		})
+	}
+}
+
+// Exercise the real client-go request contexts without an API server.
+type scopedReadTransport struct {
+	stall string
+}
+
+func (rt scopedReadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, rt.stall) {
+		return stalledTransport{}.RoundTrip(req)
+	}
+	var result any
+	switch {
+	case strings.HasSuffix(req.URL.Path, "/namespaces"):
+		result = &corev1.NamespaceList{Items: []corev1.Namespace{*namespaceForHandler("default")}}
+	case strings.HasSuffix(req.URL.Path, "/pods"):
+		pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+		pod.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "fixture"}}
+		result = &corev1.PodList{Items: []corev1.Pod{*pod}}
+	case strings.HasSuffix(req.URL.Path, "/secrets"):
+		result = &corev1.SecretList{}
+	default:
+		return nil, errors.New("unexpected Kubernetes request")
+	}
+	body, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(bytes.NewReader(body))}, nil
+}
+
+func TestScopedReadDeadlines(t *testing.T) {
+	previous := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = previous })
+	scanner := &scannerStub{server: &httptest.Server{URL: "http://scanner"}}
+	for _, stall := range []string{"/namespaces", "/pods", "/profile", "/secrets", "/secrets/fixture"} {
+		t.Run(strings.TrimPrefix(stall, "/"), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				handler := newMainHandlerForTest(k8sfake.NewClientset(), kssfake.NewClientset(), scanner)
+				// No request should reach the scanner on a read timeout.
+				VulnScanHttpClient = &http.Client{Transport: scopedReadTransport{stall}}
+				client, err := kubernetes.NewForConfig(&rest.Config{Host: "http://kubernetes", Transport: scopedReadTransport{stall}})
+				require.NoError(t, err)
+				handler.k8sAPI.KubernetesClient = client
+				if stall == "/profile" {
+					handler.ksStorageClient, err = kssc.NewForConfig(&rest.Config{Host: "http://storage", Transport: stalledTransport{}})
+					require.NoError(t, err)
+				}
+				start := time.Now()
+				err = runScopedScan(t.Context(), handler)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, 30*time.Second, time.Since(start))
+				require.Same(t, client, handler.k8sAPI.KubernetesClient)
 			})
 		})
 	}

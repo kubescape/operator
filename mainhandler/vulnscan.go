@@ -501,6 +501,10 @@ const scannerSubmissionTimeout = 30 * time.Second
 
 // send workload to the kubevuln with credentials
 func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command apis.ImageScanCommand) error {
+	// Optional registry lookups can return no data after cancellation.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	jsonScannerC, err := json.Marshal(command)
 
 	// TODO(dwertent,vladklokun): get instance ID in a more elegant way

@@ -461,7 +461,9 @@ func (mainHandler *MainHandler) handleImageScanningScopedRequest(ctx context.Con
 
 	lbls := sessionObj.Command.GetLabels()
 	fields := sessionObj.Command.GetFieldSelector()
-	namespaces, err := mainHandler.getNamespaces(ctx, sessionObj)
+	listCtx, cancel := context.WithTimeout(ctx, scopedScanTimeout)
+	namespaces, err := mainHandler.getNamespaces(listCtx, sessionObj)
+	cancel()
 	if err != nil {
 		logger.L().Ctx(ctx).Error("failed to list namespaces", helpers.Error(err))
 		return errors.Join(err, sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err)))
@@ -483,7 +485,9 @@ func (mainHandler *MainHandler) handleImageScanningScopedRequest(ctx context.Con
 			continue
 		}
 		if err := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-			return mainHandler.k8sAPI.KubernetesClient.CoreV1().Pods(ns).List(ctx, opts)
+			pageCtx, cancel := context.WithTimeout(ctx, scopedScanTimeout)
+			defer cancel()
+			return mainHandler.k8sAPI.KubernetesClient.CoreV1().Pods(ns).List(pageCtx, opts)
 		}).EachListItem(ctx, listOptions, func(obj runtime.Object) error {
 			pod := obj.(*corev1.Pod)
 			if pod.Status.Phase != corev1.PodRunning {
@@ -512,61 +516,13 @@ func (mainHandler *MainHandler) handleImageScanningScopedRequest(ctx context.Con
 					continue
 				}
 
-				// get container data
-				// Owner resolution uses KubernetesApi.Context for recursive GETs.
-				// Keep the deadline local to this lookup, never the shared client.
-				ownerAPI := *mainHandler.k8sAPI
-				ownerCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				ownerAPI.Context = ownerCtx
-				containerData, err := utils.PodToContainerData(&ownerAPI, pod, instanceID, mainHandler.config.ClusterName())
-				if err != nil && ownerCtx.Err() != nil {
-					err = ownerCtx.Err()
-				}
-				cancel()
-				if err != nil {
-					// A running pod may still have containers without an image.
-					// Other failures, including owner lookups, need a retry.
+				if err := mainHandler.scanScopedContainer(ctx, sessionObj, pod, instanceID, s); err != nil {
 					if !errors.Is(err, utils.ErrImageUnavailable) {
 						failures.Add(err)
 					}
 					continue
 				}
-
-				if profile := utils.GetContainerProfileForRelevancyScan(ctx, mainHandler.ksStorageClient, s, ns); profile != nil {
-					cmd := utils.GetContainerProfileScanCommand(profile, pod)
-
-					// send specific command to the channel
-					newSessionObj := utils.NewSessionObj(ctx, mainHandler.config, cmd, sessionObj.JobID, "")
-					logger.L().Info("triggering container profile scan", helpers.String("wlid", cmd.Wlid), helpers.String("name", profile.Name), helpers.String("namespace", profile.Namespace))
-					if err := mainHandler.HandleSingleRequest(ctx, newSessionObj); err != nil {
-						logger.L().Error("failed to complete action", helpers.Error(err), helpers.String("id", newSessionObj.Command.GetID()), helpers.String("name", profile.Name), helpers.String("namespace", profile.Namespace))
-						failures.Add(err)
-						continue
-					}
-					logger.L().Info("action completed successfully", helpers.String("name", profile.Name), helpers.String("namespace", profile.Namespace))
-					slugs[s] = true
-				} else {
-					// set scanning command
-					cmd := &apis.Command{
-						Wlid:        containerData.Wlid,
-						CommandName: apis.TypeScanImages,
-						Args: map[string]interface{}{
-							utils.ArgsContainerData: containerData,
-							utils.ArgsPod:           pod,
-						},
-					}
-					// send specific command to the channel
-					newSessionObj := utils.NewSessionObj(ctx, mainHandler.config, cmd, sessionObj.JobID, "")
-					logger.L().Info("triggering scan image", helpers.String("id", newSessionObj.Command.GetID()), helpers.String("slug", s), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-
-					if err := mainHandler.HandleSingleRequest(ctx, newSessionObj); err != nil {
-						logger.L().Error("failed to complete action", helpers.Error(err), helpers.String("id", newSessionObj.Command.GetID()), helpers.String("slug", s), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-						failures.Add(err)
-						continue
-					}
-					logger.L().Info("action completed successfully", helpers.String("id", newSessionObj.Command.GetID()), helpers.String("slug", s), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-					slugs[s] = true
-				}
+				slugs[s] = true
 			}
 			return nil
 		}); err != nil {

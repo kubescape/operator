@@ -107,6 +107,15 @@ func TestVEXSourceCacheMetadata(t *testing.T) {
 }
 
 func TestVEXSamplingDuringScan(t *testing.T) {
+	testVEXSamplingDuringScan(t, false)
+}
+
+func TestVEXRenewalDuringScan(t *testing.T) {
+	testVEXSamplingDuringScan(t, true)
+}
+
+func testVEXSamplingDuringScan(t *testing.T, renew bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -123,14 +132,24 @@ func TestVEXSamplingDuringScan(t *testing.T) {
 		})
 		synctest.Wait()
 		require.Len(t, calls, 1)
-		require.NoError(t, store.Delete(source))
-		time.Sleep(3500 * time.Millisecond)
+		if renew {
+			expiring := source.DeepCopy()
+			require.NoError(t, unstructured.SetNestedField(expiring.Object, start.Add(time.Second).Format(time.RFC3339), "status", "validUntil"))
+			require.NoError(t, store.Update(expiring))
+		} else {
+			require.NoError(t, store.Delete(source))
+		}
+		time.Sleep(1500 * time.Millisecond)
+		if renew {
+			require.NoError(t, store.Update(source))
+		}
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		close(release)
 		synctest.Wait()
 		cancel()
 		require.Len(t, calls, 2)
 		require.Zero(t, <-calls)
-		require.Equal(t, 3500*time.Millisecond, <-calls, "a deletion sampled in flight should be dispatched on completion")
+		require.Equal(t, 3500*time.Millisecond, <-calls, "a change sampled in flight should be dispatched on completion")
 	})
 }

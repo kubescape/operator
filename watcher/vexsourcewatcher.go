@@ -105,6 +105,7 @@ func watchVEXRevisions(ctx context.Context, store cache.Store, cluster string, t
 	var attempted, current map[string]vexRevision
 	var sampledAt, retryAt time.Time
 	var pending <-chan error
+	var changed bool
 	delay := throttle
 	for ctx.Err() == nil {
 		select {
@@ -113,6 +114,9 @@ func watchVEXRevisions(ctx context.Context, store cache.Store, cluster string, t
 		case <-timer.C:
 			sampledAt = time.Now()
 			current = activeVEXRevisions(store.List(), sampledAt)
+			// Kubevuln checks validity per scan. Remember a sampled expiry
+			// even if the same revision is renewed before this pass ends.
+			changed = changed || attempted == nil || !maps.Equal(current, attempted)
 			timer.Reset(throttle)
 		case err := <-pending:
 			pending = nil
@@ -128,7 +132,8 @@ func watchVEXRevisions(ctx context.Context, store cache.Store, cluster string, t
 		if pending != nil {
 			continue
 		}
-		if attempted == nil || !maps.Equal(current, attempted) {
+		if changed {
+			changed = false
 			delay = throttle
 		} else if retryAt.IsZero() || sampledAt.Before(retryAt) {
 			continue
