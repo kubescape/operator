@@ -36,6 +36,7 @@ type Capabilities struct {
 	VulnerabilityScan    string `json:"vulnerabilityScan"`
 	AdmissionController  string `json:"admissionController"`
 	RiskAcceptance       string `json:"riskAcceptance"`
+	VEXSources           string `json:"vexSources"`
 	SBOMExport           string `json:"sbomExport"`
 	SandboxGateway       string `json:"sandboxGateway"`
 }
@@ -281,6 +282,7 @@ type IConfig interface {
 	ContinuousScanEnabled() bool
 	NodeSbomGenerationEnabled() bool
 	RiskAcceptanceEnabled() bool
+	VEXSourcesEnabled() bool
 	SBOMExportEnabled() bool
 	SBOMExportConfig() SBOMExportConfig
 	CleanUpRoutineInterval() time.Duration
@@ -381,6 +383,10 @@ func (c *OperatorConfig) SandboxGatewayEnabled() bool {
 // SandboxGatewayConfig returns the sandbox gateway settings.
 func (c *OperatorConfig) SandboxGatewayConfig() SandboxGatewayConfig {
 	return c.serviceConfig.SandboxGateway
+}
+
+func (c *OperatorConfig) VEXSourcesEnabled() bool {
+	return c.components.Capabilities.VEXSources == "enable"
 }
 
 // RiskAcceptanceEnabled reports whether the riskAcceptance capability is on. The

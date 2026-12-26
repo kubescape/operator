@@ -195,6 +195,9 @@ func (mainHandler *MainHandler) HandleWatchers(ctx context.Context) {
 		}
 		if kubevulnEnabled {
 			go watchHandler.ContainerProfileWatch(ctx, mainHandler.eventWorkerPool)
+			if mainHandler.config.VEXSourcesEnabled() {
+				go watcher.WatchVEXSources(ctx, mainHandler.config, mainHandler.k8sAPI.GetDynamicClient(), mainHandler.eventWorkerPool)
+			}
 		}
 	}
 
