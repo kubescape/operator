@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -399,6 +400,64 @@ func TestHandleSBOMEvents_WlidArrivesLate(t *testing.T) {
 	key := sbom.Namespace + "/" + sbom.Name
 	_, exists := wh.sbomRetryAttempts.Load(key)
 	assert.False(t, exists, "retry counter must be cleared on success")
+}
+
+func TestHandleSBOMEvents_LateWlidStorageIdentity(t *testing.T) {
+	stored := testSBOM("nginx")
+	stored.UID, stored.ResourceVersion = "current", "2"
+	for _, tc := range []struct {
+		name     string
+		uid      types.UID
+		version  string
+		inStore  bool
+		wantScan bool
+	}{
+		{"matching identity", "current", "2", true, true},
+		{"payload only", "current", "2", false, false},
+		{"missing UID", "", "2", true, false},
+		{"missing version", "current", "", true, false},
+		{"recreated", "previous", "2", true, false},
+		{"updated", "current", "1", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var objects []runtime.Object
+			if tc.inStore {
+				objects = append(objects, stored.DeepCopy())
+			}
+			wh := newTestHandler(t, objects...)
+			sbom := stored.DeepCopy()
+			sbom.UID, sbom.ResourceVersion = tc.uid, tc.version
+			key := sbom.Namespace + "/" + sbom.Name
+			synctest.Test(t, func(t *testing.T) {
+				events := make(chan watch.Event)
+				commands := make(chan *apis.Command, 2)
+				errs := make(chan error, 1)
+				go wh.HandleSBOMEvents(&CooldownQueue{ResultChan: events}, commands, errs)
+				events <- watch.Event{Type: watch.Added, Object: sbom}
+				synctest.Wait()
+				assert.NotNil(t, wh.sbomRetryAttempts.Get(key), "expected a pending retry while waiting for the workload ID")
+				assert.Empty(t, commands, "cannot scan before the workload ID arrives")
+
+				// Supply the workload, then advance the fake clock to the first retry.
+				wh.ImageToContainerData.Set(testImageHashOnly, utils.ContainerData{ContainerName: testContainerName, Wlid: testWlid})
+				time.Sleep(sbomRetryBackoff(0))
+				synctest.Wait()
+				close(events)
+				for err := range errs {
+					assert.NoError(t, err)
+				}
+				assert.Nil(t, wh.sbomRetryAttempts.Get(key))
+				if tc.wantScan {
+					require.Len(t, commands, 1)
+					cmd := <-commands
+					assert.Equal(t, apis.TypeScanImages, cmd.CommandName)
+					assert.Equal(t, testWlid, cmd.Wlid)
+				} else {
+					assert.Empty(t, commands)
+				}
+			})
+		})
+	}
 }
 
 // TestHandleSBOMEvents_WlidNeverArrives_ExhaustsRetries verifies the
