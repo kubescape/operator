@@ -387,3 +387,49 @@ func decodeNP(t *testing.T, body string) *networkingv1.NetworkPolicy {
 	require.NoError(t, json.Unmarshal([]byte(body), &np))
 	return &np
 }
+
+func TestQuarantinePlanStatefulSetAndDaemonSet(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name         string
+		kind         string
+		targetName   string
+		client       *k8sfake.Clientset
+		wantSelector map[string]string
+		wantNPName   string
+	}{
+		{
+			name:       "StatefulSet",
+			kind:       "StatefulSet",
+			targetName: "db",
+			client: k8sfake.NewClientset(&appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "db"},
+				Spec:       appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}},
+			}),
+			wantSelector: map[string]string{"app": "db"},
+			wantNPName:   "kubescape-quarantine-statefulset-db",
+		},
+		{
+			name:       "DaemonSet",
+			kind:       "DaemonSet",
+			targetName: "agent",
+			client: k8sfake.NewClientset(&appsv1.DaemonSet{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "agent"},
+				Spec:       appsv1.DaemonSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "agent"}}},
+			}),
+			wantSelector: map[string]string{"app": "agent"},
+			wantNPName:   "kubescape-quarantine-daemonset-agent",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewQuarantineRemediator(tc.client)
+			plan, err := r.Plan(ctx, Request{Target: Target{Kind: tc.kind, Namespace: "payments", Name: tc.targetName}})
+			require.NoError(t, err)
+
+			np := decodeNP(t, plan.Patch)
+			assert.Equal(t, tc.wantNPName, np.Name)
+			assert.Equal(t, tc.wantSelector, np.Spec.PodSelector.MatchLabels)
+		})
+	}
+}
