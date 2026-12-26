@@ -427,6 +427,7 @@ func TestHandleSBOMEvents_LateWlidStorageIdentity(t *testing.T) {
 			wh := newTestHandler(t, objects...)
 			sbom := stored.DeepCopy()
 			sbom.UID, sbom.ResourceVersion = tc.uid, tc.version
+			key := sbom.Namespace + "/" + sbom.Name
 			synctest.Test(t, func(t *testing.T) {
 				events := make(chan watch.Event)
 				commands := make(chan *apis.Command, 2)
@@ -434,6 +435,7 @@ func TestHandleSBOMEvents_LateWlidStorageIdentity(t *testing.T) {
 				go wh.HandleSBOMEvents(&CooldownQueue{ResultChan: events}, commands, errs)
 				events <- watch.Event{Type: watch.Added, Object: sbom}
 				synctest.Wait()
+				assert.NotNil(t, wh.sbomRetryAttempts.Get(key), "expected a pending retry while waiting for the workload ID")
 				assert.Empty(t, commands, "cannot scan before the workload ID arrives")
 
 				// Supply the workload, then advance the fake clock to the first retry.
@@ -444,7 +446,7 @@ func TestHandleSBOMEvents_LateWlidStorageIdentity(t *testing.T) {
 				for err := range errs {
 					assert.NoError(t, err)
 				}
-				assert.Nil(t, wh.sbomRetryAttempts.Get(sbom.Namespace+"/"+sbom.Name))
+				assert.Nil(t, wh.sbomRetryAttempts.Get(key))
 				if tc.wantScan {
 					require.Len(t, commands, 1)
 					cmd := <-commands
