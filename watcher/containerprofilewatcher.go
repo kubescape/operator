@@ -9,6 +9,7 @@ import (
 	"github.com/armosec/armoapi-go/apis"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	instanceidhandlerv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
 	"github.com/kubescape/k8s-interface/instanceidhandler/v1/containerinstance"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/operator/utils"
@@ -264,7 +265,7 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 	}
 	workloadKind := labels[helpersv1.RelatedKindMetadataKey]
 	if workloadKind == "CronJob" {
-		return wh.matchingCronJobPod(workloadObj, name, namespace)
+		return wh.matchingCronJobPod(obj, workloadObj, name, namespace)
 	}
 	labelSelector, ok := podSelectorFromWorkload(workloadObj, gvr, namespace, name)
 	if !ok {
@@ -291,17 +292,27 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 			revisionConstraint = strings.TrimPrefix(instanceID.Name, name+"-")
 		}
 	}
-	return wh.matchingPodForSelector(labelSelector, workloadKind, name, namespace, workloadObj.GetUID(), revisionLabel, revisionConstraint)
+	return wh.matchingPodForSelector(labelSelector, workloadKind, name, namespace, workloadObj.GetUID(), revisionLabel, revisionConstraint, nil)
 }
 
 var jobsGVR = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
 
 // matchingCronJobPod resolves a CronJob profile through the Jobs it owns, because a
-// CronJob has no spec.selector of its own.
-func (wh *WatchHandler) matchingCronJobPod(cronJob *unstructured.Unstructured, name, namespace string) *corev1.Pod {
+// CronJob has no spec.selector of its own. When the profile carries a template hash
+// (from node-agent's TemplateHashKey label or a CronJob child-Job instance ID), only
+// a pod whose computed pod-template hash matches is accepted; legacy profiles without
+// a template hash match at CronJob scope, mirroring the Deployment fallback above.
+func (wh *WatchHandler) matchingCronJobPod(obj *spdxv1beta1.ContainerProfile, cronJob *unstructured.Unstructured, name, namespace string) *corev1.Pod {
 	cronJobUID := cronJob.GetUID()
 	if cronJobUID == "" {
 		return nil
+	}
+	expectedHash := cronJobTemplateHash(obj, namespace)
+	var matchPod func(*corev1.Pod) bool
+	if expectedHash != "" {
+		matchPod = func(pod *corev1.Pod) bool {
+			return wh.cronJobPodMatchesTemplate(pod, expectedHash)
+		}
 	}
 	jobs, err := wh.k8sAPI.DynamicClient.Resource(jobsGVR).Namespace(namespace).List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
@@ -317,11 +328,34 @@ func (wh *WatchHandler) matchingCronJobPod(cronJob *unstructured.Unstructured, n
 		if !ok {
 			continue
 		}
-		if pod := wh.matchingPodForSelector(labelSelector, "CronJob", name, namespace, cronJobUID, "", ""); pod != nil {
+		if pod := wh.matchingPodForSelector(labelSelector, "CronJob", name, namespace, cronJobUID, "", "", matchPod); pod != nil {
 			return pod
 		}
 	}
 	return nil
+}
+
+func cronJobTemplateHash(obj *spdxv1beta1.ContainerProfile, namespace string) string {
+	if hash := obj.Labels[helpersv1.TemplateHashKey]; hash != "" {
+		return hash
+	}
+	instanceID, err := containerinstance.GenerateInstanceIDFromString(obj.Annotations[helpersv1.InstanceIDMetadataKey])
+	if err != nil || instanceID.Kind != "Job" || instanceID.Namespace != namespace {
+		return ""
+	}
+	return instanceID.GetTemplateHash()
+}
+
+func (wh *WatchHandler) cronJobPodMatchesTemplate(pod *corev1.Pod, expectedHash string) bool {
+	var excludeJsonPaths []string
+	if wh.cfg != nil {
+		excludeJsonPaths = wh.cfg.ExcludeJsonPaths()
+	}
+	ids, err := instanceidhandlerv1.GenerateInstanceIDFromRuntimeObj(pod, excludeJsonPaths)
+	if err != nil || len(ids) == 0 {
+		return false
+	}
+	return ids[0].GetTemplateHash() == expectedHash
 }
 
 func podSelectorFromWorkload(workloadObj *unstructured.Unstructured, gvr schema.GroupVersionResource, namespace, name string) (k8slabels.Selector, bool) {
@@ -343,7 +377,7 @@ func podSelectorFromWorkload(workloadObj *unstructured.Unstructured, gvr schema.
 	return labelSelector, true
 }
 
-func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector, workloadKind, name, namespace string, uid types.UID, revisionLabel, revisionConstraint string) *corev1.Pod {
+func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector, workloadKind, name, namespace string, uid types.UID, revisionLabel, revisionConstraint string, matchPod func(*corev1.Pod) bool) *corev1.Pod {
 	// list pods matching the selector
 	podList, err := wh.k8sAPI.KubernetesClient.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{
 		LabelSelector: labelSelector.String(),
@@ -360,9 +394,13 @@ func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector,
 		if revisionLabel != "" && pod.Labels[revisionLabel] != revisionConstraint {
 			continue
 		}
-		if wh.ownsPod(pod, workloadKind, name, namespace, uid) {
-			return pod
+		if !wh.ownsPod(pod, workloadKind, name, namespace, uid) {
+			continue
 		}
+		if matchPod != nil && !matchPod(pod) {
+			continue
+		}
+		return pod
 	}
 	// no pod of this workload found
 	return nil
