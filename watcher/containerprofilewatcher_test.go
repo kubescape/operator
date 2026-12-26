@@ -278,7 +278,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 			k8sAPI := utils.NewK8sInterfaceFake(k8sClient)
 			storageClient := kssfake.NewSimpleClientset(startingObjects...)
 
-			eventQueue := NewCooldownQueueWithParams(500*time.Millisecond, 100*time.Millisecond)
+			eventQueue := NewCooldownQueueWithParams(0, 0)
 			cmdCh := make(chan *apis.Command)
 			errorCh := make(chan error)
 
@@ -290,7 +290,8 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 				for _, e := range tc.inputEvents {
 					eventQueue.Enqueue(e)
 				}
-				time.Sleep(2 * time.Second)
+				// Deliver the coalesced batch before closing the queue.
+				eventQueue.seenEvents.EvictExpired()
 				eventQueue.Stop()
 			}()
 
