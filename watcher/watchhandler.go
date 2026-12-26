@@ -34,7 +34,7 @@ type WatchHandler struct {
 	ImageToContainerData maps.SafeMap[string, utils.ContainerData] // map of <hash> : <container data>
 	SlugToImageID        maps.SafeMap[string, string]              // map of <Slug> : string <image ID>
 	WlidAndImageID       mapset.Set[string]                        // set of <wlid+imageID>
-	sbomRetryAttempts    maps.SafeMap[string, int]                 // map of <SBOM key> : retry attempts so far
+	sbomRetryAttempts    maps.SafeMap[string, *sbomRetry]          // active Wlid timer per SBOM key
 	storageClient        kssc.Interface
 	cfg                  config.IConfig
 	k8sAPI               *k8sinterface.KubernetesApi
