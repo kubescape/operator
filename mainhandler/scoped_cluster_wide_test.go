@@ -2,6 +2,8 @@ package mainhandler
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -75,4 +77,20 @@ func TestHandleImageScanningScopedRequest_ClusterWideHonoursIncludedNamespaces(t
 	mainHandler.HandleImageScanningScopedRequest(context.Background(), clusterWideImageScan())
 
 	assert.Equal(t, 1, scanner.requestCount(), "only the pod in the included namespace is scanned")
+}
+
+func TestScopedScanReportsScannerFailureToWorker(t *testing.T) {
+	pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+	client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	handler := newMainHandlerForTest(client, kssfake.NewClientset(), &scannerStub{server: server})
+	var result error
+	job := utils.Job{OnScopedScanComplete: func(err error) { result = err }}
+	job.SetContext(t.Context())
+	job.SetObj(*clusterWideImageScan())
+	handler.handleRequest(job)
+	require.ErrorContains(t, result, "503")
 }

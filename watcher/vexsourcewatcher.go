@@ -49,7 +49,21 @@ func WatchVEXSources(ctx context.Context, cfg config.IConfig, client dynamic.Int
 	// A selector can shrink and a source can disappear. Rescan the old scope
 	// too, using the same namespace filters as a cluster image scan.
 	watchVEXRevisions(ctx, informer.GetStore(), cfg.ClusterName(), securityExceptionRescanThrottle, func(ctx context.Context, cmd *apis.Command) error {
-		return utils.AddCommandToChannel(ctx, cfg, cmd, pool)
+		// Queue acceptance does not mean the worker listed the workloads
+		// and submitted their scans. Keep at most one refresh in flight.
+		result := make(chan error, 1)
+		job := utils.Job{OnScopedScanComplete: func(err error) { result <- err }}
+		job.SetContext(ctx)
+		job.SetObj(*utils.NewSessionObj(ctx, cfg, cmd, "", ""))
+		if err := pool.Invoke(job); err != nil {
+			return err
+		}
+		select {
+		case err := <-result:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	})
 }
 
@@ -88,6 +102,12 @@ func watchVEXRevisions(ctx context.Context, store cache.Store, cluster string, t
 		if previous == nil || !maps.Equal(current, previous) {
 			cmd := &apis.Command{CommandName: apis.TypeScanImages, WildWlid: pkgwlid.GetK8sWLID(cluster, "", "", "")}
 			if err := dispatch(ctx, cmd); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				// The worker can fail after submitting a subset of the scan.
+				// Retry even if the source set reverts before the next tick.
+				previous = nil
 				logger.L().Ctx(ctx).Error("dispatching VEXSource image rescan, will retry", helpers.Error(err))
 			} else {
 				previous = current
