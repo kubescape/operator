@@ -21,8 +21,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 )
 
@@ -163,14 +165,14 @@ func TestScopedScanCancelsStalledPost(t *testing.T) {
 	require.ErrorIs(t, result, context.Canceled)
 }
 
-type stalledScanner struct{}
+type stalledTransport struct{}
 
-func (stalledScanner) Do(req *http.Request) (*http.Response, error) {
+func (stalledTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	select {
 	case <-req.Context().Done():
 		return nil, req.Context().Err()
 	case <-time.After(time.Minute):
-		return nil, errors.New("scanner request was never canceled")
+		return nil, errors.New("request was never canceled")
 	}
 }
 
@@ -182,10 +184,41 @@ func TestScannerSubmissionDeadline(t *testing.T) {
 		pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
 		client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
 		handler := newMainHandlerForTest(client, kssfake.NewClientset(), scanner)
-		VulnScanHttpClient = stalledScanner{}
+		VulnScanHttpClient = &http.Client{Transport: stalledTransport{}}
 		start := time.Now()
 		result := runScopedScan(t.Context(), handler)
 		require.ErrorIs(t, result, context.DeadlineExceeded)
 		require.Equal(t, 30*time.Second, time.Since(start))
 	})
+}
+
+func TestScopedOwnerDeadline(t *testing.T) {
+	previous := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = previous })
+	scanner := newScannerStub(t)
+	for _, limit := range []time.Duration{5 * time.Second, 30 * time.Second} {
+		t.Run(limit.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+				pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-rs", UID: "rs-uid"}}
+				client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
+				handler := newMainHandlerForTest(client, kssfake.NewClientset(), scanner)
+				api, err := dynamic.NewForConfig(&rest.Config{Host: "http://kubernetes", Transport: stalledTransport{}})
+				require.NoError(t, err)
+				handler.k8sAPI.DynamicClient = api
+				original := handler.k8sAPI.Context
+				ctx := t.Context()
+				if limit < 30*time.Second {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, limit)
+					defer cancel()
+				}
+				start := time.Now()
+				require.ErrorIs(t, runScopedScan(ctx, handler), context.DeadlineExceeded)
+				require.Equal(t, limit, time.Since(start))
+				require.Equal(t, original, handler.k8sAPI.Context)
+				require.Zero(t, scanner.requestCount())
+			})
+		})
+	}
 }

@@ -513,7 +513,16 @@ func (mainHandler *MainHandler) handleImageScanningScopedRequest(ctx context.Con
 				}
 
 				// get container data
-				containerData, err := utils.PodToContainerData(mainHandler.k8sAPI, pod, instanceID, mainHandler.config.ClusterName())
+				// Owner resolution uses KubernetesApi.Context for recursive GETs.
+				// Keep the deadline local to this lookup, never the shared client.
+				ownerAPI := *mainHandler.k8sAPI
+				ownerCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				ownerAPI.Context = ownerCtx
+				containerData, err := utils.PodToContainerData(&ownerAPI, pod, instanceID, mainHandler.config.ClusterName())
+				if err != nil && ownerCtx.Err() != nil {
+					err = ownerCtx.Err()
+				}
+				cancel()
 				if err != nil {
 					// A running pod may still have containers without an image.
 					// Other failures, including owner lookups, need a retry.

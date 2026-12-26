@@ -9,7 +9,9 @@ import (
 
 	"github.com/armosec/armoapi-go/apis"
 	pkgwlid "github.com/armosec/utils-k8s-go/wlid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/cache"
 )
@@ -47,18 +49,18 @@ func TestVEXSourceImageRescan(t *testing.T) {
 	require.NoError(t, store.Add(source))
 	calls := 0
 	watchVEXRevisions(ctx, store, testClusterName, time.Millisecond, func(_ context.Context, cmd *apis.Command) error {
-		require.Equal(t, apis.TypeScanImages, cmd.CommandName)
-		require.Equal(t, pkgwlid.GetK8sWLID(testClusterName, "", "", ""), cmd.WildWlid)
+		assert.Equal(t, apis.TypeScanImages, cmd.CommandName)
+		assert.Equal(t, pkgwlid.GetK8sWLID(testClusterName, "", "", ""), cmd.WildWlid)
 		calls++
 		switch calls {
 		case 1:
 			return errors.New("worker queue full")
 		case 2:
 			changed := source.DeepCopy()
-			require.NoError(t, unstructured.SetNestedField(changed.Object, "new", "status", "digest"))
-			require.NoError(t, store.Update(changed))
+			assert.NoError(t, unstructured.SetNestedField(changed.Object, "new", "status", "digest"))
+			assert.NoError(t, store.Update(changed))
 		case 3:
-			require.NoError(t, store.Delete(source))
+			assert.NoError(t, store.Delete(source))
 		case 4:
 			cancel()
 		}
@@ -78,7 +80,7 @@ func TestVEXRescanBackoff(t *testing.T) {
 			calls = append(calls, time.Since(start))
 			if len(calls) == 3 {
 				// New revisions must not wait for a previous failure's backoff.
-				require.NoError(t, store.Add(readyVEXSource(time.Now())))
+				assert.NoError(t, store.Add(readyVEXSource(time.Now())))
 			}
 			if len(calls) == 5 {
 				cancel()
@@ -86,5 +88,49 @@ func TestVEXRescanBackoff(t *testing.T) {
 			return errors.New("workload temporarily unavailable")
 		})
 		require.Equal(t, []time.Duration{0, time.Second, 3 * time.Second, 4 * time.Second, 5 * time.Second}, calls)
+	})
+}
+
+func TestVEXSourceCacheMetadata(t *testing.T) {
+	now := time.Now()
+	source := readyVEXSource(now)
+	source.Object["spec"] = map[string]any{"url": "https://example.invalid/source"}
+	source.SetAnnotations(map[string]string{corev1.LastAppliedConfigAnnotation: `{"spec":{"url":"https://example.invalid/source"}}`})
+	require.NoError(t, unstructured.SetNestedField(source.Object, "payload", "status", "document"))
+	before := activeVEXRevisions([]any{source}, now)
+	cached, err := transformVEXSource(source)
+	require.NoError(t, err)
+	require.NotContains(t, source.GetAnnotations(), corev1.LastAppliedConfigAnnotation)
+	require.NotContains(t, source.Object, "spec")
+	require.NotContains(t, source.Object["status"], "document")
+	require.Equal(t, before, activeVEXRevisions([]any{cached}, now))
+}
+
+func TestVEXSamplingDuringScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+		source := readyVEXSource(time.Now())
+		require.NoError(t, store.Add(source))
+		start := time.Now()
+		calls := make(chan time.Duration, 4)
+		release := make(chan struct{})
+		go watchVEXRevisions(ctx, store, testClusterName, time.Second, func(context.Context, *apis.Command) error {
+			calls <- time.Since(start)
+			<-release
+			return nil
+		})
+		synctest.Wait()
+		require.Len(t, calls, 1)
+		require.NoError(t, store.Delete(source))
+		time.Sleep(3500 * time.Millisecond)
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		cancel()
+		require.Len(t, calls, 2)
+		require.Zero(t, <-calls)
+		require.Equal(t, 3500*time.Millisecond, <-calls, "a deletion sampled in flight should be dispatched on completion")
 	})
 }

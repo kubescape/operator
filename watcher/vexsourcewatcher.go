@@ -12,6 +12,7 @@ import (
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
 	"github.com/panjf2000/ants/v2"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
@@ -32,13 +33,7 @@ func WatchVEXSources(ctx context.Context, cfg config.IConfig, client dynamic.Int
 	informer := factory.ForResource(vexSourceGVR).Informer()
 	// The operator needs only revision and readiness metadata. Avoid keeping
 	// vendor documents or source URLs in the informer cache.
-	if err := informer.SetTransform(func(obj any) (any, error) {
-		if u, ok := obj.(*unstructured.Unstructured); ok {
-			delete(u.Object, "spec")
-			unstructured.RemoveNestedField(u.Object, "status", "document")
-		}
-		return obj, nil
-	}); err != nil {
+	if err := informer.SetTransform(transformVEXSource); err != nil {
 		logger.L().Ctx(ctx).Error("configuring VEXSource watch", helpers.Error(err))
 		return
 	}
@@ -65,6 +60,15 @@ func WatchVEXSources(ctx context.Context, cfg config.IConfig, client dynamic.Int
 			return ctx.Err()
 		}
 	})
+}
+
+func transformVEXSource(obj any) (any, error) {
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		delete(u.Object, "spec")
+		unstructured.RemoveNestedField(u.Object, "metadata", "annotations", corev1.LastAppliedConfigAnnotation)
+		unstructured.RemoveNestedField(u.Object, "status", "document")
+	}
+	return obj, nil
 }
 
 type vexRevision struct {
@@ -96,34 +100,48 @@ func activeVEXRevisions(objects []any, now time.Time) map[string]vexRevision {
 // bursts across sources and detects expiry even if kubevuln stops writing.
 // A startup scan also clears results for sources deleted during downtime.
 func watchVEXRevisions(ctx context.Context, store cache.Store, cluster string, throttle time.Duration, dispatch func(context.Context, *apis.Command) error) {
-	var attempted map[string]vexRevision
-	var retryAt time.Time
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	var attempted, current map[string]vexRevision
+	var sampledAt, retryAt time.Time
+	var pending <-chan error
 	delay := throttle
 	for ctx.Err() == nil {
-		now := time.Now()
-		current := activeVEXRevisions(store.List(), now)
-		changed := attempted == nil || !maps.Equal(current, attempted)
-		if changed || (!retryAt.IsZero() && !now.Before(retryAt)) {
-			if changed {
-				delay = throttle
-			}
-			attempted = current
-			cmd := &apis.Command{CommandName: apis.TypeScanImages, WildWlid: pkgwlid.GetK8sWLID(cluster, "", "", "")}
-			if err := dispatch(ctx, cmd); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				// A partial failure also resubmits healthy workloads. Back off
-				// unchanged revisions, while still sampling for changes every tick.
-				retryAt = time.Now().Add(delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			sampledAt = time.Now()
+			current = activeVEXRevisions(store.List(), sampledAt)
+			timer.Reset(throttle)
+		case err := <-pending:
+			pending = nil
+			if err != nil {
+				// Count backoff from the latest sample. A changed set of sources
+				// always takes precedence over retrying an older revision.
+				retryAt = sampledAt.Add(delay)
 				delay = min(2*delay, 2*time.Minute)
 				logger.L().Ctx(ctx).Error("dispatching VEXSource image rescan, will retry", helpers.Error(err))
-			} else {
-				retryAt = time.Time{}
 			}
 		}
-		if !sleepCtx(ctx, throttle) {
-			return
+
+		if pending != nil {
+			continue
 		}
+		if attempted == nil || !maps.Equal(current, attempted) {
+			delay = throttle
+		} else if retryAt.IsZero() || sampledAt.Before(retryAt) {
+			continue
+		}
+		retryAt = time.Time{}
+		attempted = current
+		// Keep sampling while the worker runs. Only this loop can start a
+		// scan, and a late result cannot block after watcher cancellation.
+		result := make(chan error, 1)
+		pending = result
+		go func() {
+			cmd := &apis.Command{CommandName: apis.TypeScanImages, WildWlid: pkgwlid.GetK8sWLID(cluster, "", "", "")}
+			result <- dispatch(ctx, cmd)
+		}()
 	}
 }
