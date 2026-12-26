@@ -166,7 +166,7 @@ func TestHandleSBOMEvents(t *testing.T) {
 				})
 			}
 
-			eventQueue := NewCooldownQueueWithParams(1*time.Second, 1*time.Second)
+			eventQueue := NewCooldownQueueWithParams(0, 0)
 			cmdCh := make(chan *apis.Command)
 			errorCh := make(chan error)
 
@@ -176,7 +176,8 @@ func TestHandleSBOMEvents(t *testing.T) {
 				for _, e := range tc.inputEvents {
 					eventQueue.Enqueue(e)
 				}
-				time.Sleep(5 * time.Second)
+				// Deliver the coalesced batch before closing the queue.
+				eventQueue.seenEvents.EvictExpired()
 				eventQueue.Stop()
 			}()
 
