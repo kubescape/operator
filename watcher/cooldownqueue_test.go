@@ -45,18 +45,29 @@ func TestCooldownQueue_Enqueue(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			q := NewCooldownQueue()
-			go func() {
-				time.Sleep(10 * time.Second)
-				q.Stop()
-			}()
+			q := NewCooldownQueueWithParams(0, 0)
 			for _, e := range tt.inEvents {
-				time.Sleep(50 * time.Millisecond) // need to sleep to preserve order since the insertion is async
 				q.Enqueue(e)
 			}
+			// Enqueue writes synchronously. Evict once the complete batch is present.
+			go func() {
+				q.seenEvents.EvictExpired()
+				q.Stop()
+			}()
+			deadline := time.After(10 * time.Second)
 			var outEvents []watch.Event
-			for e := range q.ResultChan {
-				outEvents = append(outEvents, e)
+			draining := true
+			for draining {
+				select {
+				case e, ok := <-q.ResultChan:
+					if !ok {
+						draining = false
+						break
+					}
+					outEvents = append(outEvents, e)
+				case <-deadline:
+					t.Fatal("timed out draining cooldown queue")
+				}
 			}
 			// sort outEvents to make the comparison easier
 			sort.Slice(outEvents, func(i, j int) bool {
