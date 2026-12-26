@@ -726,6 +726,53 @@ curl -X POST http://localhost:4002/v1/triggerAction \
 
 ---
 
+#### Recovering a failed registry update
+
+For the `CreateRegistry` and `UpdateRegistry` OperatorCommands, check
+`status.error` when `status.completed` is true. Completion means the attempt
+ended. A failed update can leave some resources changed.
+
+Before touching the registry, the operator records `status.started` against
+the command's resource version. A rejected status write stops that attempt.
+A restart skips an already started create or update even when its final
+status was lost. If an interrupted command stays incomplete, check the logs
+and resources before sending fresh settings. A command that never recorded
+a start can still be picked up on restart. Retire any such obsolete commands
+before submitting a replacement.
+
+The operator prepares the desired objects, suspends any existing CronJob, then
+writes the Secret and request ConfigMap in order. Only after both writes
+succeed can a create start its immediate Job. The final step applies the
+requested schedule or deletes the old CronJob if the frequency is empty.
+A template lookup failure leaves the current schedule alone. A later error
+can leave it suspended. Jobs already started can still run.
+
+1. Check the error and correct the cause, such as a missing template or denied
+   write. After a timeout, inspect the resources because a write may have reached
+   the API server.
+2. Submit a **new** `UpdateRegistry` command with the latest complete settings
+   for that resource name, including credentials, repositories and frequency.
+   Use an empty frequency to clear the schedule. The operator reapplies both
+   inputs and uses the template's suspension setting (active by default).
+3. Check the new command's status and the resulting schedule. Serialize updates
+   for a registry. The operator does not queue a retry of a completed failure or
+   compare versions of caller-supplied commands. Resending an old body can
+   overwrite a newer configuration.
+
+An update does not launch another immediate scan. Resuming a CronJob can
+trigger a missed run. Clearing the schedule keeps background deletion of its
+owned Jobs, so Kubernetes can cancel a running scheduled scan. Orphaning those
+Jobs would remove the CronJob's history cleanup. The separately created
+immediate Job is independent of the schedule.
+
+Before rolling back the operator, recover interrupted updates and retire old
+commands. An older version may replay them or leave a temporary suspension
+in place after a successful update. After rollback, inspect the registry
+CronJob's `spec.schedule` and `spec.suspend` along with both inputs. If the
+inputs and schedule are current and the template calls for an active schedule,
+set `spec.suspend` to `false` on that CronJob and verify the next run. Keep
+intentional suspensions in place.
+
 ## Private Registry Authentication
 
 To scan images from private container registries, create a Kubernetes Secret with your credentials.
