@@ -823,3 +823,16 @@ func TestLoadConfigSandboxTrustWebhook(t *testing.T) {
 	assert.Equal(t, SandboxTrustWebhookConfig{BundleConfigMap: "gw-bundle", BundleKey: "ca.crt", InitImage: "quay.io/kubescape/operator:v1", NSSInitImage: "nss:1", GatewayPort: 18443},
 		cfg.SandboxGateway.TrustWebhook)
 }
+
+func TestVEXSourcesEnabled(t *testing.T) {
+	for _, value := range []string{"", "disable", "enable"} {
+		dir := t.TempDir()
+		body := `{"capabilities":{"vexSources":"` + value + `"}}`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(body), 0600))
+		components, err := LoadCapabilitiesConfig(dir)
+		require.NoError(t, err)
+		cfg, err := NewOperatorConfig(components, armometadata.ClusterConfig{}, &utils.Credentials{}, Config{})
+		require.NoError(t, err)
+		require.Equal(t, value == "enable", cfg.VEXSourcesEnabled())
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -343,7 +344,7 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 	var authConfigs []dockerregistry.AuthConfig
 	if pod != nil {
 		// build a list of secrets from the registry secrets
-		secrets, err := cloudsupport.GetImageRegistryCredentials(actionHandler.k8sAPI, "", pod)
+		secrets, err := podRegistryCredentials(actionHandler.k8sAPI, "", pod)
 		if err != nil {
 			return fmt.Errorf("failed to get registry credentials: %w", err)
 		}
@@ -426,6 +427,42 @@ type ImageScanConfig struct {
 	authConfigs   []dockerregistry.AuthConfig
 }
 
+// The cloud provider helper has no cancellation API. Keep a slot until it
+// actually returns, even when a scoped scan stops waiting for its result.
+var registryLookupSlots = make(chan struct{}, defaultRegistryScanDispatchConcurrency)
+
+func podRegistryCredentials(api *k8sinterface.KubernetesApi, imageTag string, pod *corev1.Pod) (map[string][]dockerregistry.AuthConfig, error) {
+	if _, scoped := api.KubernetesClient.(scopedClient); !scoped {
+		return cloudsupport.GetImageRegistryCredentials(api, imageTag, pod)
+	}
+	ctx := api.Context
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case registryLookupSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	type result struct {
+		configs map[string][]dockerregistry.AuthConfig
+		err     error
+	}
+	done := make(chan result, 1)
+	go func(snapshot *corev1.Pod) {
+		defer func() { <-registryLookupSlots }()
+		configs, err := cloudsupport.GetImageRegistryCredentials(api, imageTag, snapshot)
+		done <- result{configs, err}
+	}(pod.DeepCopy())
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-done:
+		return r.configs, r.err
+	}
+}
+
 // getImageScanConfig collects the credentials for scanning imageTag from the registry scan
 // secrets and, when pod is set, from its image pull secrets. The skipTLSVerify and http
 // settings are taken only from the registry scan secret entry for the image's own registry.
@@ -458,7 +495,7 @@ func getImageScanConfig(k8sAPI *k8sinterface.KubernetesApi, namespace string, po
 	if pod != nil {
 		// TODO: this should not happen every scan
 		// build a list of secrets from the registry secrets
-		secrets, err := cloudsupport.GetImageRegistryCredentials(k8sAPI, imageTag, pod)
+		secrets, err := podRegistryCredentials(k8sAPI, imageTag, pod)
 		if err != nil {
 			return nil, err
 		}
@@ -497,6 +534,10 @@ func prepareSessionChain(sessionObj *utils.SessionObj, websocketScanCommand *api
 
 // send workload to the kubevuln with credentials
 func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command apis.ImageScanCommand) error {
+	// Optional registry lookups can return no data after cancellation.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	jsonScannerC, err := json.Marshal(command)
 
 	// TODO(dwertent,vladklokun): get instance ID in a more elegant way
@@ -520,12 +561,20 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 
 	headers := map[string]string{"Content-Type": "application/json"}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.MapCarrier(headers))
-	resp, err := httputils.HttpPost(VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC)
-	refusedNum := 0
-	for ; refusedNum < 5 && err != nil && strings.Contains(err.Error(), "connection refused"); resp, err = httputils.HttpPost(VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC) {
+	// Scoped scans already carry their per-container deadline. Other
+	// callers, including registry scans, retain their own time budget.
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		resp, err = httputils.HttpPostWithContext(ctx, VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC, -1, func(*http.Response) bool { return true })
+		if attempt >= 5 || err == nil || !strings.Contains(err.Error(), "connection refused") {
+			break
+		}
 		logger.L().Ctx(ctx).Error("failed posting to vulnerability scanner", helpers.String("query", command.GetImageTag()), helpers.Error(err))
-		time.Sleep(5 * time.Second)
-		refusedNum++
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
 	}
 	if authErr := utils.AuthRejected(resp, "kubevuln"); authErr != nil {
 		resp.Body.Close()
@@ -533,7 +582,7 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 		return authErr
 	}
 	if err != nil {
-		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %s", command.GetImageTag(), err.Error())
+		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %w", command.GetImageTag(), err)
 	}
 	if resp == nil {
 		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: 'empty response'", command.GetImageTag())

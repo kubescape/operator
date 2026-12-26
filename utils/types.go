@@ -173,6 +173,9 @@ type Job struct {
 	OnFailure  func()
 	ctx        context.Context
 	sessionObj SessionObj
+	// OnScopedScanComplete reports the outcome of a cluster image scan
+	// to callers that need more than worker-pool acceptance.
+	OnScopedScanComplete func(error)
 }
 
 func (j *Job) Context() context.Context {

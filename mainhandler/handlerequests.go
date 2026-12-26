@@ -2,6 +2,7 @@ package mainhandler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -196,6 +197,9 @@ func (mainHandler *MainHandler) HandleWatchers(ctx context.Context) {
 		}
 		if kubevulnEnabled {
 			go watchHandler.ContainerProfileWatch(ctx, mainHandler.eventWorkerPool)
+			if mainHandler.config.VEXSourcesEnabled() {
+				go watcher.WatchVEXSources(ctx, mainHandler.config, mainHandler.k8sAPI.GetDynamicClient(), mainHandler.eventWorkerPool)
+			}
 		}
 	}
 
@@ -242,7 +246,10 @@ func (mainHandler *MainHandler) handleRequest(j utils.Job) {
 
 	if isToItemizeScopeCommand {
 		if sessionObj.Command.CommandName == apis.TypeScanImages {
-			mainHandler.HandleImageScanningScopedRequest(ctx, &sessionObj)
+			err := mainHandler.handleImageScanningScopedRequest(ctx, &sessionObj)
+			if j.OnScopedScanComplete != nil {
+				j.OnScopedScanComplete(err)
+			}
 		} else {
 			// TODO: handle scope request
 			// I'm not sure when we will need this case
@@ -444,23 +451,28 @@ func (mainHandler *MainHandler) HandleScopedRequest(ctx context.Context, session
 	}
 }
 
-// HandleScopedRequest handle a request of a scope e.g. all workloads in a namespace
+// HandleImageScanningScopedRequest submits image scans for the requested scope.
 func (mainHandler *MainHandler) HandleImageScanningScopedRequest(ctx context.Context, sessionObj *utils.SessionObj) {
+	_ = mainHandler.handleImageScanningScopedRequest(ctx, sessionObj)
+}
+
+func (mainHandler *MainHandler) handleImageScanningScopedRequest(ctx context.Context, sessionObj *utils.SessionObj) error {
 	ctx, span := otel.Tracer("").Start(ctx, "mainHandler.HandleImageScanningScopedRequest")
 	defer span.End()
 
 	if sessionObj.Command.GetID() == "" {
 		logger.L().Ctx(ctx).Error("Received empty id")
-		return
+		return errors.New("empty image scan ID")
 	}
 
 	lbls := sessionObj.Command.GetLabels()
 	fields := sessionObj.Command.GetFieldSelector()
-	namespaces, err := mainHandler.getNamespaces(ctx, sessionObj)
+	listCtx, cancel := context.WithTimeout(ctx, scopedScanTimeout)
+	namespaces, err := mainHandler.getNamespaces(listCtx, sessionObj)
+	cancel()
 	if err != nil {
 		logger.L().Ctx(ctx).Error("failed to list namespaces", helpers.Error(err))
-		sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err))
-		return
+		return errors.Join(err, sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(err)))
 	}
 
 	info := fmt.Sprintf("%s: id: '%s', namespaces: '%v', labels: '%v', fieldSelector: '%v'", sessionObj.Command.CommandName, sessionObj.Command.GetID(), namespaces, lbls, fields)
@@ -471,7 +483,7 @@ func (mainHandler *MainHandler) HandleImageScanningScopedRequest(ctx context.Con
 		FieldSelector: k8sinterface.SelectorToString(fields),
 	}
 
-	errors := mapset.NewSet[error]()
+	failures := mapset.NewSet[error]()
 	slugs := map[string]bool{}
 
 	for _, ns := range namespaces {
@@ -479,7 +491,9 @@ func (mainHandler *MainHandler) HandleImageScanningScopedRequest(ctx context.Con
 			continue
 		}
 		if err := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-			return mainHandler.k8sAPI.KubernetesClient.CoreV1().Pods(ns).List(ctx, opts)
+			pageCtx, cancel := context.WithTimeout(ctx, scopedScanTimeout)
+			defer cancel()
+			return mainHandler.k8sAPI.KubernetesClient.CoreV1().Pods(ns).List(pageCtx, opts)
 		}).EachListItem(ctx, listOptions, func(obj runtime.Object) error {
 			pod := obj.(*corev1.Pod)
 			if pod.Status.Phase != corev1.PodRunning {
@@ -508,62 +522,28 @@ func (mainHandler *MainHandler) HandleImageScanningScopedRequest(ctx context.Con
 					continue
 				}
 
-				// get container data
-				containerData, err := utils.PodToContainerData(mainHandler.k8sAPI, pod, instanceID, mainHandler.config.ClusterName())
-				if err != nil {
-					// if pod is not running, we can't get the image id
+				if err := mainHandler.scanScopedContainer(ctx, sessionObj, pod, instanceID, s); err != nil {
+					if !errors.Is(err, utils.ErrImageUnavailable) {
+						failures.Add(err)
+					}
 					continue
 				}
-
-				if profile := utils.GetContainerProfileForRelevancyScan(ctx, mainHandler.ksStorageClient, s, ns); profile != nil {
-					cmd := utils.GetContainerProfileScanCommand(profile, pod)
-
-					// send specific command to the channel
-					newSessionObj := utils.NewSessionObj(ctx, mainHandler.config, cmd, sessionObj.JobID, "")
-					logger.L().Info("triggering container profile scan", helpers.String("wlid", cmd.Wlid), helpers.String("name", profile.Name), helpers.String("namespace", profile.Namespace))
-					if err := mainHandler.HandleSingleRequest(ctx, newSessionObj); err != nil {
-						logger.L().Error("failed to complete action", helpers.Error(err), helpers.String("id", newSessionObj.Command.GetID()), helpers.String("name", profile.Name), helpers.String("namespace", profile.Namespace))
-						errors.Add(err)
-						continue
-					}
-					logger.L().Info("action completed successfully", helpers.String("name", profile.Name), helpers.String("namespace", profile.Namespace))
-					slugs[s] = true
-				} else {
-					// set scanning command
-					cmd := &apis.Command{
-						Wlid:        containerData.Wlid,
-						CommandName: apis.TypeScanImages,
-						Args: map[string]interface{}{
-							utils.ArgsContainerData: containerData,
-							utils.ArgsPod:           pod,
-						},
-					}
-					// send specific command to the channel
-					newSessionObj := utils.NewSessionObj(ctx, mainHandler.config, cmd, sessionObj.JobID, "")
-					logger.L().Info("triggering scan image", helpers.String("id", newSessionObj.Command.GetID()), helpers.String("slug", s), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-
-					if err := mainHandler.HandleSingleRequest(ctx, newSessionObj); err != nil {
-						logger.L().Error("failed to complete action", helpers.Error(err), helpers.String("id", newSessionObj.Command.GetID()), helpers.String("slug", s), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-						errors.Add(err)
-						continue
-					}
-					logger.L().Info("action completed successfully", helpers.String("id", newSessionObj.Command.GetID()), helpers.String("slug", s), helpers.String("containerName", containerData.ContainerName), helpers.String("imageTag", containerData.ImageTag), helpers.String("imageID", containerData.ImageID))
-					slugs[s] = true
-				}
+				slugs[s] = true
 			}
 			return nil
 		}); err != nil {
 			logger.L().Ctx(ctx).Error("failed to list pods", helpers.String("namespace", ns), helpers.Error(err))
-			errors.Add(err)
+			failures.Add(err)
 			continue
 		}
 	}
 
-	if errors.Cardinality() > 0 {
-		sessionObj.SetOperatorCommandStatus(ctx, utils.WithMultipleErrors(errors.ToSlice()))
-	} else {
-		sessionObj.SetOperatorCommandStatus(ctx, utils.WithSuccess())
+	if failures.Cardinality() > 0 {
+		errs := failures.ToSlice()
+		statusErr := sessionObj.SetOperatorCommandStatus(ctx, utils.WithMultipleErrors(errs))
+		return errors.Join(append(errs, statusErr)...)
 	}
+	return sessionObj.SetOperatorCommandStatus(ctx, utils.WithSuccess())
 }
 
 func (mainHandler *MainHandler) getNamespaces(ctx context.Context, sessionObj *utils.SessionObj) ([]string, error) {
