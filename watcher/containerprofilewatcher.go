@@ -257,13 +257,17 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 	}
 	name := labels[helpersv1.RelatedNameMetadataKey]
 	namespace := labels[helpersv1.RelatedNamespaceMetadataKey]
+	workloadKind := labels[helpersv1.RelatedKindMetadataKey]
+	if workloadKind == "CronJob" && (namespace == "" || namespace != obj.Namespace) {
+		logger.L().Debug("matchingPod - cronjob profile namespace mismatch", helpers.String("profileNamespace", obj.Namespace), helpers.String("workloadNamespace", namespace), helpers.String("name", name))
+		return nil
+	}
 	// get the unstructured workload object
 	workloadObj, err := wh.k8sAPI.DynamicClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
 		logger.L().Debug("matchingPod - failed to get workload matching labels", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
 		return nil
 	}
-	workloadKind := labels[helpersv1.RelatedKindMetadataKey]
 	if workloadKind == "CronJob" {
 		return wh.matchingCronJobPod(obj, workloadObj, name, namespace)
 	}
@@ -394,10 +398,10 @@ func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector,
 		if revisionLabel != "" && pod.Labels[revisionLabel] != revisionConstraint {
 			continue
 		}
-		if !wh.ownsPod(pod, workloadKind, name, namespace, uid) {
+		if matchPod != nil && !matchPod(pod) {
 			continue
 		}
-		if matchPod != nil && !matchPod(pod) {
+		if !wh.ownsPod(pod, workloadKind, name, namespace, uid) {
 			continue
 		}
 		return pod

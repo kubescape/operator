@@ -1028,6 +1028,43 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, got)
 	})
+
+	t.Run("returns nil when workload-namespace label differs from profile namespace", func(t *testing.T) {
+		const targetNS = "other-ns"
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: targetNS, UID: "cron-uid"}}
+		labels := map[string]string{"job-name": "nightly-28677846"}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: targetNS, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846-pod", Namespace: targetNS, Labels: labels,
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID}},
+			},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: "other-ns-secret"}},
+				Containers:       []corev1.Container{{Name: "app", Image: "registry.example/app:v1"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}
+
+		// Profile lives in batch-ns but points its workload-namespace label at other-ns.
+		profile := generatedCronJobProfile(t, cronJob.Name, pod, nil)
+		profile.Namespace = namespace
+		profile.Labels[helpersv1.RelatedNamespaceMetadataKey] = targetNS
+
+		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
+		got, err := wh.podForProfile(profile)
+		require.NoError(t, err)
+		assert.Nil(t, got, "CronJob profile must not resolve pods from a different namespace")
+		assert.False(t, hasMatchingPod(wh, profile))
+		assert.Empty(t, wh.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions(), "must reject before querying the foreign namespace")
+		assert.Empty(t, wh.k8sAPI.KubernetesClient.(*k8sfake.Clientset).Actions(), "must reject before listing pods in the foreign namespace")
+	})
 }
 
 func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
