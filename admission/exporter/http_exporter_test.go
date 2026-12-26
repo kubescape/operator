@@ -1,6 +1,7 @@
 package exporters
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -93,7 +94,7 @@ func TestSendAdmissionAlert_SetsK8sAgentPlatform(t *testing.T) {
 	exporter, err := InitHTTPExporter(HTTPExporterConfig{URL: srv.URL, Method: "POST"}, "test-cluster", nil, "test-cluster-uid")
 	assert.NoError(t, err)
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "Privileged pod", UniqueID: "ns/pod"},
 		RuntimeAlertK8sDetails: apitypes.RuntimeAlertK8sDetails{
 			PodName:      "pod",
@@ -132,7 +133,7 @@ func TestHTTPExporter_SendsBearerFromTokenFile(t *testing.T) {
 	exporter, err := InitHTTPExporter(HTTPExporterConfig{URL: srv.URL, Method: "POST", TokenFile: tokenFile}, "test-cluster", nil, "uid")
 	assert.NoError(t, err)
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "Privileged pod", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -165,7 +166,7 @@ func TestHTTPExporter_Non2xxErrorDiagnosticsAndDrain(t *testing.T) {
 	exporter, err := InitHTTPExporter(HTTPExporterConfig{URL: srv.URL, Method: "POST"}, "test-cluster", nil, "test-cluster-uid")
 	require.NoError(t, err)
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "Privileged pod", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -199,7 +200,7 @@ func TestHTTPExporter_Non2xxTruncatesLargeBodyAndDrains(t *testing.T) {
 	exporter, err := InitHTTPExporter(HTTPExporterConfig{URL: srv.URL, Method: "POST", MaxRetries: intPtr(0)}, "test-cluster", nil, "test-cluster-uid")
 	require.NoError(t, err)
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "Privileged pod", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -233,7 +234,7 @@ func TestHTTPExporter_SendRegistryStatus_Non2xxLoggedAndDrained(t *testing.T) {
 	exporter, err := InitHTTPExporter(HTTPExporterConfig{URL: srv.URL, Method: "POST", MaxRetries: intPtr(0)}, "test-cluster", nil, "test-cluster-uid")
 	require.NoError(t, err)
 
-	exporter.SendRegistryStatus("guid-123", apitypes.RegistryScanStatus("Success"), "completed", time.Now())
+	exporter.SendRegistryStatus(context.Background(), "guid-123", apitypes.RegistryScanStatus("Success"), "completed", time.Now())
 
 	logged, err := os.ReadFile(logFile.Name())
 	require.NoError(t, err)
@@ -276,7 +277,7 @@ func TestHTTPExporter_ConnectionReuseOnConsecutiveFailures(t *testing.T) {
 	require.NoError(t, err)
 
 	for i := 0; i < 3; i++ {
-		exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+		exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 			BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "Privileged pod", UniqueID: "ns/pod"},
 			RuleID:           "R2003",
 		})
@@ -449,7 +450,7 @@ func TestHTTPExporter_OutgoingRequest_ContentTypeHeader(t *testing.T) {
 			}, "test-cluster", nil, "uid")
 			assert.NoError(t, err)
 
-			exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+			exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 				BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 				RuleID:           "R2003",
 			})
@@ -493,11 +494,12 @@ func TestHTTPExporter_RetryOnTransientFailure_Success(t *testing.T) {
 	exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.sleepFn = func(d time.Duration) {
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 		sleepDurations = append(sleepDurations, d)
+		return ctx.Err() == nil
 	}
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -530,11 +532,12 @@ func TestHTTPExporter_DefaultMaxRetries_AppliedWhenOmitted(t *testing.T) {
 	exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.sleepFn = func(d time.Duration) {
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 		sleepDurations = append(sleepDurations, d)
+		return ctx.Err() == nil
 	}
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -561,11 +564,12 @@ func TestHTTPExporter_ExplicitZeroMaxRetries_DisablesRetries(t *testing.T) {
 	exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.sleepFn = func(d time.Duration) {
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 		sleepDurations = append(sleepDurations, d)
+		return ctx.Err() == nil
 	}
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -602,11 +606,12 @@ func TestHTTPExporter_NonRetryableStatus_FailsFastWithoutRetry(t *testing.T) {
 			exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 			assert.NoError(t, err)
 
-			exporter.sleepFn = func(d time.Duration) {
+			exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 				sleepDurations = append(sleepDurations, d)
+				return ctx.Err() == nil
 			}
 
-			exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+			exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 				BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 				RuleID:           "R2003",
 			})
@@ -641,11 +646,12 @@ func TestHTTPExporter_RetryAfterHeader_Seconds(t *testing.T) {
 	exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.sleepFn = func(d time.Duration) {
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 		sleepDurations = append(sleepDurations, d)
+		return ctx.Err() == nil
 	}
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -679,11 +685,12 @@ func TestHTTPExporter_RetryAfterHeader_CappedAtMaxRetryInterval(t *testing.T) {
 	exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.sleepFn = func(d time.Duration) {
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 		sleepDurations = append(sleepDurations, d)
+		return ctx.Err() == nil
 	}
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -718,11 +725,12 @@ func TestHTTPExporter_RetryAfterHeader_HTTPDate_CappedAtMaxRetryInterval(t *test
 	exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.sleepFn = func(d time.Duration) {
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 		sleepDurations = append(sleepDurations, d)
+		return ctx.Err() == nil
 	}
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -770,11 +778,12 @@ func TestHTTPExporter_RetriesExhausted(t *testing.T) {
 	exporter, err := InitHTTPExporter(config, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.sleepFn = func(d time.Duration) {
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
 		sleepDurations = append(sleepDurations, d)
+		return ctx.Err() == nil
 	}
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
@@ -855,10 +864,215 @@ func TestHTTPExporter_DefaultRetryOn503_Succeeds(t *testing.T) {
 	}, "test-cluster", nil, "test-uid")
 	assert.NoError(t, err)
 
-	exporter.SendAdmissionAlert(&rulesv1.GenericRuleFailure{
+	exporter.SendAdmissionAlert(context.Background(), &rulesv1.GenericRuleFailure{
 		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
 		RuleID:           "R2003",
 	})
 
 	assert.Equal(t, 3, attempts)
+}
+
+
+func TestHTTPExporter_ContextCanceledDuringInFlightRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts int
+	var mu sync.Mutex
+	requestStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		select {
+		case requestStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer releaseHandler()
+
+	sleepCalled := false
+	exporter, err := InitHTTPExporter(HTTPExporterConfig{
+		URL:                  srv.URL,
+		Method:               "POST",
+		TimeoutSeconds:       10,
+		MaxRetries:           intPtr(3),
+		InitialRetryInterval: 5 * time.Second,
+		MaxRetryInterval:     5 * time.Second,
+	}, "test-cluster", nil, "test-uid")
+	require.NoError(t, err)
+
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
+		sleepCalled = true
+		return sleepWithContext(ctx, d)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		exporter.SendAdmissionAlert(ctx, &rulesv1.GenericRuleFailure{
+			BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
+			RuleID:           "R2003",
+		})
+	}()
+
+	select {
+	case <-requestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight request")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("SendAdmissionAlert did not abort promptly after context cancellation")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, attempts)
+	assert.False(t, sleepCalled, "should not sleep when request fails due to context cancellation")
+}
+
+func cancelOnBackoffEntry(exporter *HTTPExporter, cancel context.CancelFunc) <-chan struct{} {
+	inBackoff := make(chan struct{})
+	var notifyOnce sync.Once
+	exporter.sleepFn = func(ctx context.Context, d time.Duration) bool {
+		notifyOnce.Do(func() { close(inBackoff) })
+		return sleepWithContext(ctx, d)
+	}
+	go func() {
+		select {
+		case <-inBackoff:
+			cancel()
+		case <-time.After(5 * time.Second):
+			cancel()
+		}
+	}()
+	return inBackoff
+}
+
+func TestHTTPExporter_ContextCanceledDuringRetryBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts int
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		w.Header().Set("Retry-After", "10")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	exporter, err := InitHTTPExporter(HTTPExporterConfig{
+		URL:                  srv.URL,
+		Method:               "POST",
+		MaxRetries:           intPtr(3),
+		InitialRetryInterval: 5 * time.Second,
+		MaxRetryInterval:     10 * time.Second,
+	}, "test-cluster", nil, "test-uid")
+	require.NoError(t, err)
+
+	inBackoff := cancelOnBackoffEntry(exporter, cancel)
+	start := time.Now()
+
+	exporter.SendAdmissionAlert(ctx, &rulesv1.GenericRuleFailure{
+		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
+		RuleID:           "R2003",
+	})
+	elapsed := time.Since(start)
+
+	select {
+	case <-inBackoff:
+	default:
+		t.Fatal("expected retry backoff sleep to be entered")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, attempts)
+	assert.Less(t, elapsed, 500*time.Millisecond, "backoff sleep must abort promptly on context cancellation")
+}
+
+func TestHTTPExporter_SendRegistryStatus_ContextCanceledDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts int
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	exporter, err := InitHTTPExporter(HTTPExporterConfig{
+		URL:                  srv.URL,
+		Method:               "POST",
+		MaxRetries:           intPtr(3),
+		InitialRetryInterval: 5 * time.Second,
+		MaxRetryInterval:     5 * time.Second,
+	}, "test-cluster", nil, "test-uid")
+	require.NoError(t, err)
+
+	inBackoff := cancelOnBackoffEntry(exporter, cancel)
+	start := time.Now()
+
+	exporter.SendRegistryStatus(ctx, "guid-cancel", apitypes.RegistryScanStatus("InProgress"), "scanning", time.Now())
+	elapsed := time.Since(start)
+
+	select {
+	case <-inBackoff:
+	default:
+		t.Fatal("expected retry backoff sleep to be entered")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, attempts)
+	assert.Less(t, elapsed, 500*time.Millisecond, "SendRegistryStatus backoff must abort promptly on context cancellation")
+}
+
+func TestHTTPExporter_AlreadyCanceledContextSkipsRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	exporter, err := InitHTTPExporter(HTTPExporterConfig{
+		URL:        srv.URL,
+		Method:     "POST",
+		MaxRetries: intPtr(2),
+	}, "test-cluster", nil, "test-uid")
+	require.NoError(t, err)
+
+	exporter.SendAdmissionAlert(ctx, &rulesv1.GenericRuleFailure{
+		BaseRuntimeAlert: apitypes.BaseRuntimeAlert{AlertName: "test-alert", UniqueID: "ns/pod"},
+		RuleID:           "R2003",
+	})
+
+	assert.Equal(t, 0, attempts)
 }

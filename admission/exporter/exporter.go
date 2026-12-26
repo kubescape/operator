@@ -1,6 +1,7 @@
 package exporters
 
 import (
+	"context"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -8,6 +9,6 @@ import (
 )
 
 type Exporter interface {
-	SendAdmissionAlert(ruleFailure rules.RuleFailure)
-	SendRegistryStatus(guid string, status armotypes.RegistryScanStatus, statusMessage string, time time.Time)
+	SendAdmissionAlert(ctx context.Context, ruleFailure rules.RuleFailure)
+	SendRegistryStatus(ctx context.Context, guid string, status armotypes.RegistryScanStatus, statusMessage string, time time.Time)
 }

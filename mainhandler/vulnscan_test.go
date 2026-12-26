@@ -586,9 +586,9 @@ type recordingExporter struct {
 
 var _ exporters.Exporter = (*recordingExporter)(nil)
 
-func (r *recordingExporter) SendAdmissionAlert(_ rules.RuleFailure) {}
+func (r *recordingExporter) SendAdmissionAlert(_ context.Context, _ rules.RuleFailure) {}
 
-func (r *recordingExporter) SendRegistryStatus(guid string, status apitypes.RegistryScanStatus, statusMessage string, _ time.Time) {
+func (r *recordingExporter) SendRegistryStatus(_ context.Context, guid string, status apitypes.RegistryScanStatus, statusMessage string, _ time.Time) {
 	r.statuses = append(r.statuses, recordedRegistryStatus{
 		guid:          guid,
 		status:        status,

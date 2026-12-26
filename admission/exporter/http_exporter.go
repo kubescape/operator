@@ -55,7 +55,9 @@ type HTTPExporter struct {
 	alertLimitNotified bool
 	cloudMetadata      *apitypes.CloudMetadata
 	// sleepFn is used for backoff delays in exportMessage, customizable in tests
-	sleepFn func(d time.Duration)
+	sleepFn func(ctx context.Context, d time.Duration) bool
+	// beforeAlertCountLock is a test hook invoked right before acquiring alertCountLock
+	beforeAlertCountLock func()
 }
 
 var _ Exporter = (*HTTPExporter)(nil)
@@ -150,11 +152,11 @@ func InitHTTPExporter(config HTTPExporterConfig, clusterName string, cloudMetada
 		config:        config,
 		httpClient:    httpClient,
 		cloudMetadata: cloudMetadata,
-		sleepFn:       time.Sleep,
+		sleepFn:       sleepWithContext,
 	}, nil
 }
 
-func (exporter *HTTPExporter) sendAlertLimitReached(alertCount int, since time.Time) {
+func (exporter *HTTPExporter) sendAlertLimitReached(ctx context.Context, alertCount int, since time.Time) {
 	httpAlert := apitypes.RuntimeAlert{
 		Message:   "Alert limit reached",
 		HostName:  exporter.Host,
@@ -172,15 +174,26 @@ func (exporter *HTTPExporter) sendAlertLimitReached(alertCount int, since time.T
 	}
 
 	logger.L().Error("Alert limit reached", helpers.Int("alerts", alertCount), helpers.String("since", since.Format(time.RFC3339)))
-	exporter.sendInAlertList(httpAlert, apitypes.ProcessTree{})
+	if !exporter.sendInAlertList(ctx, httpAlert, apitypes.ProcessTree{}) && ctx != nil && ctx.Err() != nil {
+		exporter.releaseAlertLimitNotice(since)
+	}
 }
 
-func (exporter *HTTPExporter) SendAdmissionAlert(ruleFailure rules.RuleFailure) {
+func (exporter *HTTPExporter) SendAdmissionAlert(ctx context.Context, ruleFailure rules.RuleFailure) {
+	if ctx != nil && ctx.Err() != nil {
+		logger.L().Warning("admission alert export canceled, skipping", helpers.Error(ctx.Err()))
+		return
+	}
 	// Over the limit every alert is dropped until the window resets. Only the
 	// first one is replaced by the AlertLimitReached notice.
-	if limit := exporter.checkAlertLimit(); limit.overLimit {
+	limit := exporter.checkAlertLimit(ctx)
+	if limit.canceled {
+		logger.L().Warning("admission alert export canceled, skipping", helpers.Error(ctx.Err()))
+		return
+	}
+	if limit.overLimit {
 		if limit.notify {
-			exporter.sendAlertLimitReached(limit.alertCount, limit.since)
+			exporter.sendAlertLimitReached(ctx, limit.alertCount, limit.since)
 		}
 		return
 	}
@@ -203,10 +216,10 @@ func (exporter *HTTPExporter) SendAdmissionAlert(ruleFailure rules.RuleFailure) 
 		RuleAlert:              ruleFailure.GetRuleAlert(),
 		RuleID:                 ruleFailure.GetRuleId(),
 	}
-	exporter.sendInAlertList(httpAlert, apitypes.ProcessTree{})
+	exporter.sendInAlertList(ctx, httpAlert, apitypes.ProcessTree{})
 }
 
-func (exporter *HTTPExporter) sendInAlertList(httpAlert apitypes.RuntimeAlert, processTree apitypes.ProcessTree) {
+func (exporter *HTTPExporter) sendInAlertList(ctx context.Context, httpAlert apitypes.RuntimeAlert, processTree apitypes.ProcessTree) bool {
 	// create the HTTPAlertsListSpec struct
 	// TODO: accumulate alerts and send them in a batch
 	httpAlertsListSpec := HTTPAlertsListSpec{
@@ -225,15 +238,16 @@ func (exporter *HTTPExporter) sendInAlertList(httpAlert apitypes.RuntimeAlert, p
 	bodyBytes, err := json.Marshal(httpAlertsList)
 	if err != nil {
 		logger.L().Error("failed to marshal HTTPAlertsList", helpers.Error(err))
-		return
+		return false
 	}
 
-	exporter.exportMessage("runtimealerts", bodyBytes)
+	return exporter.exportMessage(ctx, "runtimealerts", bodyBytes)
 }
 
 // alertLimitCheck is the result of counting one alert against
 // MaxAlertsPerMinute. alertCount and since describe the current window.
 type alertLimitCheck struct {
+	canceled   bool
 	overLimit  bool
 	notify     bool
 	alertCount int
@@ -241,12 +255,20 @@ type alertLimitCheck struct {
 }
 
 // checkAlertLimit counts one alert in the current one-minute window. notify is
-// set only for the first alert over the limit in a window. It is decided under
-// alertCountLock, so concurrent callers send at most one AlertLimitReached
-// notice per window.
-func (exporter *HTTPExporter) checkAlertLimit() alertLimitCheck {
+// set only for the first alert over the limit in a window. Both context
+// cancellation and notice claiming are checked under alertCountLock, so a call
+// canceled while waiting for the lock cannot consume quota or claim the
+// AlertLimitReached notice.
+func (exporter *HTTPExporter) checkAlertLimit(ctx context.Context) alertLimitCheck {
+	if exporter.beforeAlertCountLock != nil {
+		exporter.beforeAlertCountLock()
+	}
 	exporter.alertCountLock.Lock()
 	defer exporter.alertCountLock.Unlock()
+
+	if ctx != nil && ctx.Err() != nil {
+		return alertLimitCheck{canceled: true}
+	}
 
 	if exporter.alertCountStart.IsZero() {
 		exporter.alertCountStart = time.Now()
@@ -271,7 +293,18 @@ func (exporter *HTTPExporter) checkAlertLimit() alertLimitCheck {
 	return check
 }
 
-func (exporter *HTTPExporter) SendRegistryStatus(guid string, status apitypes.RegistryScanStatus, statusMessage string, time time.Time) {
+// releaseAlertLimitNotice clears alertLimitNotified for the given window when
+// a claimed AlertLimitReached notice is canceled before delivery completes.
+func (exporter *HTTPExporter) releaseAlertLimitNotice(since time.Time) {
+	exporter.alertCountLock.Lock()
+	defer exporter.alertCountLock.Unlock()
+
+	if exporter.alertCountStart.Equal(since) {
+		exporter.alertLimitNotified = false
+	}
+}
+
+func (exporter *HTTPExporter) SendRegistryStatus(ctx context.Context, guid string, status apitypes.RegistryScanStatus, statusMessage string, time time.Time) {
 	updateRegistryStatusCRD := apitypes.GenericCRD[apitypes.ContainerImageRegistryScanStatusUpdate]{
 		Kind:       apitypes.RegistryScanStatusesKind,
 		ApiVersion: "kubescape.io/v1",
@@ -290,7 +323,7 @@ func (exporter *HTTPExporter) SendRegistryStatus(guid string, status apitypes.Re
 		return
 	}
 
-	exporter.exportMessage(apitypes.RegistryScanStatusesKindPath, bodyBytes)
+	exporter.exportMessage(ctx, apitypes.RegistryScanStatusesKindPath, bodyBytes)
 }
 
 // isRetryableStatus returns true if an HTTP status code indicates a transient condition
@@ -345,7 +378,44 @@ func (exporter *HTTPExporter) computeBackoff(attempt int, resp *http.Response) t
 	return time.Duration(backoff)
 }
 
-func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
+// sleepWithContext waits for d or returns false early if ctx is canceled.
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (exporter *HTTPExporter) sleepBeforeRetry(ctx context.Context, attempt int, delay time.Duration) bool {
+	if ctx.Err() != nil {
+		logger.L().Warning("retry backoff canceled", helpers.Error(ctx.Err()), helpers.Int("attempt", attempt+1))
+		return false
+	}
+	if exporter.sleepFn == nil {
+		return true
+	}
+	if !exporter.sleepFn(ctx, delay) {
+		logger.L().Warning("retry backoff canceled", helpers.Error(ctx.Err()), helpers.Int("attempt", attempt+1))
+		return false
+	}
+	return true
+}
+
+func (exporter *HTTPExporter) exportMessage(ctx context.Context, path string, bodyBytes []byte) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	maxRetries := 0
 	if exporter.config.MaxRetries != nil {
 		maxRetries = *exporter.config.MaxRetries
@@ -353,11 +423,16 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 	targetURL := fmt.Sprintf("%s/v1/%s", exporter.config.URL, path)
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			logger.L().Warning("HTTP export canceled, aborting", helpers.Error(err), helpers.Int("attempt", attempt+1))
+			return false
+		}
+
 		bodyReader := bytes.NewReader(bodyBytes)
-		req, err := http.NewRequestWithContext(context.TODO(), exporter.config.Method, targetURL, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, exporter.config.Method, targetURL, bodyReader)
 		if err != nil {
 			logger.L().Error("failed to create HTTP request", helpers.Error(err))
-			return
+			return false
 		}
 		for key, value := range exporter.config.Headers {
 			req.Header.Set(key, value)
@@ -365,6 +440,10 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 
 		resp, err := exporter.httpClient.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				logger.L().Warning("HTTP request canceled, aborting retries", helpers.Error(err), helpers.Int("attempt", attempt+1))
+				return false
+			}
 			if attempt < maxRetries {
 				delay := exporter.computeBackoff(attempt, nil)
 				logger.L().Warning("failed to send HTTP request, retrying",
@@ -372,13 +451,13 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 					helpers.Int("attempt", attempt+1),
 					helpers.Int("maxRetries", maxRetries),
 					helpers.String("backoff", delay.String()))
-				if exporter.sleepFn != nil {
-					exporter.sleepFn(delay)
+				if !exporter.sleepBeforeRetry(ctx, attempt, delay) {
+					return false
 				}
 				continue
 			}
 			logger.L().Error("failed to send HTTP request, retries exhausted", helpers.Error(err), helpers.Int("attempts", attempt+1))
-			return
+			return false
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -387,7 +466,7 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 				logger.L().Error("failed to clear response body", helpers.Error(err))
 			}
 			_ = resp.Body.Close()
-			return
+			return true
 		}
 
 		statusCode := resp.StatusCode
@@ -411,8 +490,8 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 				helpers.Int("maxRetries", maxRetries),
 				helpers.String("backoff", delay.String()),
 				helpers.String("response", string(errBodyBytes)))
-			if exporter.sleepFn != nil {
-				exporter.sleepFn(delay)
+			if !exporter.sleepBeforeRetry(ctx, attempt, delay) {
+				return false
 			}
 			continue
 		}
@@ -427,8 +506,9 @@ func (exporter *HTTPExporter) exportMessage(path string, bodyBytes []byte) {
 				helpers.Int("status", statusCode),
 				helpers.String("response", string(errBodyBytes)))
 		}
-		return
+		return false
 	}
+	return false
 }
 
 func (exporter *HTTPExporter) getCloudMetadata() apitypes.CloudMetadata {
