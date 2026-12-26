@@ -15,6 +15,13 @@ import (
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
 	"github.com/panjf2000/ants/v2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+)
+
+var (
+	unstartedPatchTimeout    = 5 * time.Second
+	unstartedPatchRetryDelay = 100 * time.Millisecond
+	unstartedPatchMaxDelay   = time.Second
 )
 
 type OperatorCommandsHandler struct {
@@ -46,6 +53,10 @@ func (ch *OperatorCommandsHandler) Start() {
 	logger.L().Info("starting OperatorCommandsHandler")
 
 	for {
+		if ch.ctx.Err() != nil {
+			logger.L().Ctx(ch.ctx).Info("OperatorCommandsHandler: context done")
+			return
+		}
 		select {
 		case cmd := <-ch.commands:
 			if cmd.Spec.CommandType != string(command.OperatorCommandTypeOperatorAPI) {
@@ -86,8 +97,53 @@ func (ch *OperatorCommandsHandler) invokeCommand(ctx context.Context, opcmd v1al
 	l.SetObj(*sessionObj)
 
 	// invoke the job - status will be updated in the job
-	if err := ch.pool.Invoke(l); err != nil {
+	markedUnstarted := opcmd.Status.Started || opcmd.Status.Executer == "operator"
+	err = utils.InvokeJobWithContextOnOverload(ctx, ch.pool, l, func() {
+		if !markedUnstarted {
+			markedUnstarted = markCommandUnstarted(ctx, sessionObj, opcmd.Spec.GUID)
+		}
+	})
+	if err != nil {
+		// Leave unsubmitted commands pending for the next startup list.
+		if ctx.Err() != nil {
+			if !markedUnstarted {
+				patchCtx, cancel := context.WithTimeout(context.Background(), unstartedPatchTimeout)
+				defer cancel()
+				markCommandUnstarted(patchCtx, sessionObj, opcmd.Spec.GUID)
+			}
+			return
+		}
 		logger.L().Ctx(ctx).Error("failed to invoke job", helpers.String("ID", cmd.GetID()), helpers.String("command", fmt.Sprintf("%v", cmd)), helpers.Error(err))
 		sessionObj.SetOperatorCommandStatus(ctx, utils.WithError(fmt.Errorf("failed to queue command for execution: %w", err)))
 	}
+}
+
+func markCommandUnstarted(ctx context.Context, sessionObj *utils.SessionObj, guid string) bool {
+	var patchErr error
+	backoff := unstartedPatchRetryDelay
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, unstartedPatchTimeout)
+		patchErr = sessionObj.SetOperatorCommandStatus(attemptCtx, utils.WithUnstarted())
+		cancel()
+		if patchErr == nil {
+			return true
+		}
+		if apierrors.IsNotFound(patchErr) || ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			logger.L().Ctx(ctx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
+			return false
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > unstartedPatchMaxDelay {
+			backoff = unstartedPatchMaxDelay
+		}
+	}
+	logger.L().Ctx(ctx).Error("failed to mark abandoned command unstarted", helpers.String("guid", guid), helpers.Error(patchErr))
+	return false
 }

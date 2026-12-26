@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -45,6 +46,7 @@ type MainHandler struct {
 	config                 config.IConfig
 	exporter               exporters.Exporter
 	workTelemetry          *telemetry.Recorder
+	watchersWG             sync.WaitGroup
 }
 
 type ActionHandler struct {
@@ -103,7 +105,7 @@ func NewMainHandler(config config.IConfig, k8sAPI *k8sinterface.KubernetesApi, e
 			return
 		}
 		mainHandler.handleRequest(j)
-	})
+	}, ants.WithNonblocking(true))
 	mainHandler.workTelemetry = telemetry.NewRecorder()
 	_, _ = telemetry.ObservePool(pool.Running, pool.Waiting, pool.Cap)
 	mainHandler.eventWorkerPool = pool
@@ -209,8 +211,29 @@ func (mainHandler *MainHandler) HandleWatchers(ctx context.Context) {
 		go securityExceptionWatchHandler.SecurityExceptionWatch(ctx)
 	}
 
-	go operatorCommandsHandler.Start()
+	mainHandler.watchersWG.Add(1)
+	go func() {
+		defer mainHandler.watchersWG.Done()
+		operatorCommandsHandler.Start()
+	}()
 	go commandWatchHandler.CommandWatch(ctx)
+}
+
+// WaitForWatchers waits up to timeout for tracked watcher goroutines to finish.
+func (mainHandler *MainHandler) WaitForWatchers(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		mainHandler.watchersWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func (h *MainHandler) StartContinuousScanning(_ context.Context) error {
@@ -617,7 +640,7 @@ func (mainHandler *MainHandler) StartupTriggerActions(ctx context.Context, actio
 			l := utils.Job{}
 			l.SetContext(ctx)
 			l.SetObj(*sessionObj)
-			if err := mainHandler.eventWorkerPool.Invoke(l); err != nil {
+			if err := utils.InvokeJobWithContext(ctx, mainHandler.eventWorkerPool, l); err != nil {
 				logger.L().Ctx(ctx).Error("failed to invoke job", helpers.String("wlid", actions[index].GetID()), helpers.String("command", fmt.Sprintf("%v", actions[index].CommandName)), helpers.String("args", fmt.Sprintf("%v", actions[index].Args)), helpers.Error(err))
 			}
 		}(i)

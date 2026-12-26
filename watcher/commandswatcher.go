@@ -127,7 +127,7 @@ func (cwh *CommandWatchHandler) AddHandler(obj runtime.Object) {
 		}
 
 		// Skip the command if it is older than the creation threshold
-		if cmd.CreationTimestamp.Time.Before(time.Now().Add(-minOperatorCommandAge)) && !isRecoverablePendingScan(cmd) {
+		if cmd.CreationTimestamp.Time.Before(time.Now().Add(-minOperatorCommandAge)) && !isRecoverablePendingScan(cmd) && !isAbandonedAdmissionCommand(cmd) {
 			logger.L().Info("Skipping old OperatorCommand", helpers.String("command", cmd.Name), helpers.String("GUID", cmd.Spec.GUID), helpers.String("CreationTimestamp", cmd.CreationTimestamp.String()))
 			return
 		}
@@ -142,6 +142,13 @@ func (cwh *CommandWatchHandler) AddHandler(obj runtime.Object) {
 			receiver <- *cmd
 		}
 	}
+}
+
+func isAbandonedAdmissionCommand(cmd *v1alpha1.OperatorCommand) bool {
+	return !cmd.Status.Started &&
+		!cmd.Status.Completed &&
+		cmd.Status.Executer == "operator" &&
+		cmd.Spec.CommandType == string(command.OperatorCommandTypeOperatorAPI)
 }
 
 func isRecoverablePendingScan(cmd *v1alpha1.OperatorCommand) bool {
