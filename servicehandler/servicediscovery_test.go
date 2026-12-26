@@ -429,20 +429,30 @@ func TestDiscoveryService_ListServicesError_DoesNotDeleteCRDs(t *testing.T) {
 // interval the way main does and runs the real loop: without a guard, a
 // missing or non-positive interval re-lists services in a tight loop.
 func TestDiscoveryServiceHandler_NonPositiveIntervalDoesNotSpin(t *testing.T) {
-	for name, serviceScanConfig := range map[string]string{
-		"missing":  `{"enabled":true}`,
-		"zero":     `{"enabled":true,"interval":"0s"}`,
-		"negative": `{"enabled":true,"interval":"-5s"}`,
+	for _, tc := range []struct {
+		name     string
+		config   string
+		interval time.Duration
+	}{
+		{name: "missing", config: `{"enabled":true}`},
+		{name: "zero", config: `{"enabled":true,"interval":"0s"}`},
+		{name: "negative", config: `{"enabled":true,"interval":"-5s"}`},
+		{name: "direct zero"},
+		{name: "direct negative", interval: -5 * time.Second},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				viper.Reset()
-				defer viper.Reset()
-				dir := t.TempDir()
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{"serviceScanConfig":`+serviceScanConfig+`}`), 0600))
-				components, err := config.LoadCapabilitiesConfig(dir)
-				require.NoError(t, err)
-				require.True(t, components.ServiceScanConfig.Enabled)
+				interval := tc.interval
+				if tc.config != "" {
+					viper.Reset()
+					defer viper.Reset()
+					dir := t.TempDir()
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{"serviceScanConfig":`+tc.config+`}`), 0600))
+					components, err := config.LoadCapabilitiesConfig(dir)
+					require.NoError(t, err)
+					require.True(t, components.ServiceScanConfig.Enabled)
+					interval = components.ServiceScanConfig.Interval
+				}
 
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
@@ -463,7 +473,7 @@ func TestDiscoveryServiceHandler_NonPositiveIntervalDoesNotSpin(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					DiscoveryServiceHandler(ctx, kubeClient, components.ServiceScanConfig.Interval)
+					DiscoveryServiceHandler(ctx, kubeClient, interval)
 				}()
 
 				require.Eventually(t, func() bool { return lists.Load() >= 1 }, time.Second, 5*time.Millisecond)
