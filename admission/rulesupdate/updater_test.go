@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
@@ -114,32 +115,34 @@ func TestSendUpdateRulesCommand_PropagatesCreateError(t *testing.T) {
 }
 
 func TestStartAndStop(t *testing.T) {
-	dynClient := newFakeDynamicClient()
-	k8sClient := &k8sinterface.KubernetesApi{DynamicClient: dynClient}
-	updater := NewRulesUpdator(context.Background(), k8sClient, RulesUpdaterConfig{
-		Interval:  15 * time.Millisecond,
-		Namespace: "kubescape",
+	synctest.Test(t, func(t *testing.T) {
+		dynClient := newFakeDynamicClient()
+		k8sClient := &k8sinterface.KubernetesApi{DynamicClient: dynClient}
+		updater := NewRulesUpdator(context.Background(), k8sClient, RulesUpdaterConfig{
+			Interval:  15 * time.Millisecond,
+			Namespace: "kubescape",
+		})
+
+		updater.Start()
+
+		require.Eventually(t, func() bool {
+			list, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
+			return err == nil && len(list.Items) >= 2
+		}, time.Second, 10*time.Millisecond)
+
+		updater.Stop()
+
+		// Stop must join the updater before returning.
+		synctest.Wait()
+		listAfterStop, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
+		require.NoError(t, err)
+		countAfterStop := len(listAfterStop.Items)
+
+		time.Sleep(50 * time.Millisecond)
+		listLater, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, countAfterStop, len(listLater.Items), "updater should stop creating commands after Stop()")
 	})
-
-	updater.Start()
-
-	require.Eventually(t, func() bool {
-		list, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
-		return err == nil && len(list.Items) >= 2
-	}, time.Second, 10*time.Millisecond)
-
-	updater.Stop()
-
-	// Allow any in-flight tick to finish before recording the stable count.
-	time.Sleep(40 * time.Millisecond)
-	listAfterStop, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
-	countAfterStop := len(listAfterStop.Items)
-
-	time.Sleep(50 * time.Millisecond)
-	listLater, err := dynClient.Resource(v1alpha1.SchemaGroupVersionResource).Namespace("kubescape").List(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
-	assert.Equal(t, countAfterStop, len(listLater.Items), "updater should stop creating commands after Stop()")
 }
 
 func seedOperatorCommand(t *testing.T, dynClient *dynamicfake.FakeDynamicClient, name, cmdType string, labels map[string]string, completed bool) {
