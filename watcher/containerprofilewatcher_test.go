@@ -963,36 +963,43 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		assert.Equal(t, livePod.Name, got.Name)
 	})
 
-	t.Run("legacy profile without template hash matches at CronJob scope while rejecting stray and foreign pods", func(t *testing.T) {
+	t.Run("legacy profile without template hash fails closed across retained revisions", func(t *testing.T) {
 		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
 		sharedLabels := map[string]string{"app": "shared"}
-		otherJob := &batchv1.Job{
+		oldJob := &batchv1.Job{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "a-other-28677845", Namespace: namespace, UID: "other-job-uid",
-				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: "stale-cron-uid"}},
-			},
-			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
-		}
-		ownedJob := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "nightly-28677846", Namespace: namespace, UID: "job-uid",
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
 				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
 			},
 			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
 		}
-		otherPod := newCronJobPod("a-other-pod", otherJob.Name, otherJob.UID, "registry.example/app:v1", "othercred", sharedLabels)
-		strayPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "b-stray-pod", Namespace: namespace, Labels: sharedLabels},
-			Spec:       corev1.PodSpec{ImagePullSecrets: []corev1.LocalObjectReference{{Name: "straycred"}}},
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
 		}
-		ownedPod := newCronJobPod("z-owned-pod", ownedJob.Name, ownedJob.UID, "registry.example/app:v1", "nightlycred", sharedLabels)
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
 
-		wh := newHandler(t, []runtime.Object{ownedPod, strayPod, otherPod}, []runtime.Object{cronJob, ownedJob, otherJob})
-		got, err := wh.podForProfile(cronJobProfile(cronJob.Name))
+		// Two retained revisions with different pull secrets: must not pick an unverified pod.
+		whBoth := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
+		legacy := cronJobProfile(cronJob.Name)
+		got, err := whBoth.podForProfile(legacy)
 		require.NoError(t, err)
-		require.NotNil(t, got)
-		assert.Equal(t, ownedPod.Name, got.Name)
-		assert.Equal(t, []corev1.LocalObjectReference{{Name: "nightlycred"}}, got.Spec.ImagePullSecrets)
+		assert.Nil(t, got, "legacy profile without template hash must not attach an unverified pod")
+		assert.False(t, hasMatchingPod(whBoth, legacy))
+		for _, action := range whBoth.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions() {
+			assert.NotEqual(t, "list", action.GetVerb(), "legacy profile must fail closed before listing Jobs")
+		}
+
+		// Only one revision's pod remaining (matching revision missing): must still return nil.
+		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
+		got, err = whOnlyNew.podForProfile(legacy)
+		require.NoError(t, err)
+		assert.Nil(t, got, "legacy profile must not match a retained pod from another revision")
+		assert.False(t, hasMatchingPod(whOnlyNew, legacy))
 	})
 
 	t.Run("returns nil when only a Job owned by a different CronJob UID exists", func(t *testing.T) {

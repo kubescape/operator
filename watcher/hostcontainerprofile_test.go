@@ -7,6 +7,7 @@ import (
 	"github.com/armosec/armoapi-go/apis"
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	beUtils "github.com/kubescape/backend/pkg/utils"
+	instanceidhandlerv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
@@ -15,6 +16,7 @@ import (
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -63,10 +65,48 @@ func TestHandleContainerProfileEvents_HostProfile(t *testing.T) {
 			},
 		},
 	}
+	cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "kubescape", UID: "cron-uid"}}
+	cronJobLabels := map[string]string{"job-name": "nightly-28677846"}
+	cronJobJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "nightly-28677846", Namespace: "kubescape", UID: "job-uid",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+		},
+		Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: cronJobLabels}},
+	}
+	cronJobPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "nightly-28677846-pod", Namespace: "kubescape", Labels: cronJobLabels,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: cronJobJob.Name, UID: cronJobJob.UID}},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "registry.example/app:v1"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	cronJobIDs, err := instanceidhandlerv1.GenerateInstanceIDFromRuntimeObj(cronJobPod, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, cronJobIDs)
+	spoofedLabels := cronJobIDs[0].GetLabels()
+	spoofedLabels[helpersv1.RelatedKindMetadataKey] = "CronJob"
+	spoofedLabels[helpersv1.RelatedNameMetadataKey] = cronJob.Name
+	spoofedLabels[helpersv1.RelatedNamespaceMetadataKey] = "kubescape"
+	spoofedCronJobHostProfile := &spdxv1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cronjob-nightly-spoofed-host",
+			Namespace: "kubescape",
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: cronJobIDs[0].GetStringFormatted(),
+				helpersv1.WlidMetadataKey:       "wlid://cluster-unknown/namespace-host/host-worker-1",
+				helpersv1.CompletionMetadataKey: helpersv1.Full,
+				helpersv1.StatusMetadataKey:     helpersv1.Completed,
+			},
+			Labels: spoofedLabels,
+		},
+	}
 	tests := []struct {
 		name      string
 		profile   *spdxv1beta1.ContainerProfile
 		nodes     []runtime.Object
+		dynObjs   []runtime.Object
 		exclude   []string
 		wantWlids []string
 	}{
@@ -93,6 +133,13 @@ func TestHandleContainerProfileEvents_HostProfile(t *testing.T) {
 			profile: deploymentProfile,
 			exclude: chartExcludeNamespaces,
 		},
+		{
+			name:    "CronJob profile in an excluded namespace with a host-shaped WLID is skipped",
+			profile: spoofedCronJobHostProfile,
+			nodes:   []runtime.Object{&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}, cronJobPod},
+			dynObjs: []runtime.Object{cronJob, cronJobJob},
+			exclude: chartExcludeNamespaces,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -105,9 +152,10 @@ func TestHandleContainerProfileEvents_HostProfile(t *testing.T) {
 
 			sch := runtime.NewScheme()
 			require.NoError(t, scheme.AddToScheme(sch))
+			dynObjs := append(append([]runtime.Object{}, tt.nodes...), tt.dynObjs...)
 			k8sAPI := &k8sinterface.KubernetesApi{
 				KubernetesClient: k8sfake.NewClientset(tt.nodes...),
-				DynamicClient:    dynamicfake.NewSimpleDynamicClient(sch, tt.nodes...),
+				DynamicClient:    dynamicfake.NewSimpleDynamicClient(sch, dynObjs...),
 			}
 			wh := NewWatchHandler(operatorConfig, k8sAPI, kssfake.NewSimpleClientset(tt.profile), nil)
 

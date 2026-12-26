@@ -135,14 +135,19 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			continue
 		}
 
-		if wh.cfg != nil && wh.cfg.SkipNamespace(utils.ContainerProfileFilterNamespace(obj.Annotations[helpersv1.WlidMetadataKey], obj.Namespace)) {
+		filterNamespace := obj.Namespace
+		hostNode, isHost := utils.IsHostContainerProfile(obj)
+		if isHost {
+			filterNamespace = utils.HostNamespace
+		}
+		if wh.cfg != nil && wh.cfg.SkipNamespace(filterNamespace) {
 			continue
 		}
 
 		var pod *corev1.Pod
 		// The host profile has no pod: its instance is the Node it was learned on.
-		if node, ok := hostProfileNode(obj); ok {
-			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(node) {
+		if isHost {
+			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(hostNode) {
 				continue
 			}
 		} else {
@@ -210,10 +215,7 @@ func (wh *WatchHandler) getContainerProfileWatcher() (watch.Interface, error) {
 // hostProfileNode returns the node of a ContainerProfile written by node-agent's host
 // monitoring, which carries a host WLID and the Node workload kind.
 func hostProfileNode(obj *spdxv1beta1.ContainerProfile) (string, bool) {
-	if obj.Labels[helpersv1.RelatedKindMetadataKey] != "Node" {
-		return "", false
-	}
-	return utils.HostNodeFromWlid(obj.Annotations[helpersv1.WlidMetadataKey])
+	return utils.IsHostContainerProfile(obj)
 }
 
 func getPod(client kubernetes.Interface, obj *spdxv1beta1.ContainerProfile) (*corev1.Pod, error) {
@@ -302,21 +304,22 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 var jobsGVR = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
 
 // matchingCronJobPod resolves a CronJob profile through the Jobs it owns, because a
-// CronJob has no spec.selector of its own. When the profile carries a template hash
-// (from node-agent's TemplateHashKey label or a CronJob child-Job instance ID), only
-// a pod whose computed pod-template hash matches is accepted; legacy profiles without
-// a template hash match at CronJob scope, mirroring the Deployment fallback above.
+// CronJob has no spec.selector of its own. Only a pod whose computed pod-template hash
+// matches the profile's hash (from node-agent's TemplateHashKey label or a CronJob
+// child-Job instance ID) is accepted. Legacy profiles without a usable template hash
+// fail closed so another revision's pod or pull secrets are never attached.
 func (wh *WatchHandler) matchingCronJobPod(obj *spdxv1beta1.ContainerProfile, cronJob *unstructured.Unstructured, name, namespace string) *corev1.Pod {
 	cronJobUID := cronJob.GetUID()
 	if cronJobUID == "" {
 		return nil
 	}
 	expectedHash := cronJobTemplateHash(obj, namespace)
-	var matchPod func(*corev1.Pod) bool
-	if expectedHash != "" {
-		matchPod = func(pod *corev1.Pod) bool {
-			return wh.cronJobPodMatchesTemplate(pod, expectedHash)
-		}
+	if expectedHash == "" {
+		logger.L().Debug("matchingPod - skipping cronjob profile without template hash", helpers.String("namespace", namespace), helpers.String("name", name), helpers.String("profile", obj.Name))
+		return nil
+	}
+	matchPod := func(pod *corev1.Pod) bool {
+		return wh.cronJobPodMatchesTemplate(pod, expectedHash)
 	}
 	jobs, err := wh.k8sAPI.DynamicClient.Resource(jobsGVR).Namespace(namespace).List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
