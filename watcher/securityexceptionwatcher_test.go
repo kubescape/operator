@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 const testClusterName = "test-cluster"
@@ -217,10 +218,32 @@ func TestSecurityExceptionWatchDispatchesForLiveCreate(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go wh.SecurityExceptionWatch(ctx)
-
-	// give the informer a moment to establish its watch before creating
-	time.Sleep(50 * time.Millisecond)
+	client := wh.dynamicClient.(*dynamicfake.FakeDynamicClient)
+	ready := make(chan struct{}, 1)
+	client.PrependWatchReactor(securityExceptionGVR.Resource, func(action clienttesting.Action) (bool, watch.Interface, error) {
+		stream, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace())
+		if err == nil {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		}
+		return true, stream, err
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.SecurityExceptionWatch(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("security exception watch did not start")
+	}
 	_, err := wh.dynamicClient.Resource(securityExceptionGVR).Namespace("prod").
 		Create(ctx, newSecurityException("prod", "created-live", ""), metav1.CreateOptions{})
 	require.NoError(t, err)
