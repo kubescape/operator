@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -64,4 +65,26 @@ func TestVEXSourceImageRescan(t *testing.T) {
 		return nil
 	})
 	require.Equal(t, 4, calls)
+}
+
+func TestVEXRescanBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+		start := time.Now()
+		var calls []time.Duration
+		watchVEXRevisions(ctx, store, testClusterName, time.Second, func(context.Context, *apis.Command) error {
+			calls = append(calls, time.Since(start))
+			if len(calls) == 3 {
+				// New revisions must not wait for a previous failure's backoff.
+				require.NoError(t, store.Add(readyVEXSource(time.Now())))
+			}
+			if len(calls) == 5 {
+				cancel()
+			}
+			return errors.New("workload temporarily unavailable")
+		})
+		require.Equal(t, []time.Duration{0, time.Second, 3 * time.Second, 4 * time.Second, 5 * time.Second}, calls)
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -494,6 +495,10 @@ func prepareSessionChain(sessionObj *utils.SessionObj, websocketScanCommand *api
 	websocketScanCommand.Session.JobIDs = append(websocketScanCommand.Session.JobIDs, websocketScanCommand.GetJobID())
 }
 
+// Bound submission, including the existing connection-refused retries. The
+// scanner processes the workload asynchronously after accepting the POST.
+const scannerSubmissionTimeout = 30 * time.Second
+
 // send workload to the kubevuln with credentials
 func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command apis.ImageScanCommand) error {
 	jsonScannerC, err := json.Marshal(command)
@@ -519,12 +524,20 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 
 	headers := map[string]string{"Content-Type": "application/json"}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.MapCarrier(headers))
-	resp, err := httputils.HttpPost(VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC)
-	refusedNum := 0
-	for ; refusedNum < 5 && err != nil && strings.Contains(err.Error(), "connection refused"); resp, err = httputils.HttpPost(VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC) {
+	ctx, cancel := context.WithTimeout(ctx, scannerSubmissionTimeout)
+	defer cancel()
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		resp, err = httputils.HttpPostWithContext(ctx, VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC, -1, func(*http.Response) bool { return true })
+		if attempt >= 5 || err == nil || !strings.Contains(err.Error(), "connection refused") {
+			break
+		}
 		logger.L().Ctx(ctx).Error("failed posting to vulnerability scanner", helpers.String("query", command.GetImageTag()), helpers.Error(err))
-		time.Sleep(5 * time.Second)
-		refusedNum++
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
 	}
 	if authErr := utils.AuthRejected(resp, "kubevuln"); authErr != nil {
 		resp.Body.Close()
@@ -532,7 +545,7 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 		return authErr
 	}
 	if err != nil {
-		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %s", command.GetImageTag(), err.Error())
+		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %w", command.GetImageTag(), err)
 	}
 	if resp == nil {
 		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: 'empty response'", command.GetImageTag())

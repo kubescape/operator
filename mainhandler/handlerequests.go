@@ -515,7 +515,11 @@ func (mainHandler *MainHandler) handleImageScanningScopedRequest(ctx context.Con
 				// get container data
 				containerData, err := utils.PodToContainerData(mainHandler.k8sAPI, pod, instanceID, mainHandler.config.ClusterName())
 				if err != nil {
-					// if pod is not running, we can't get the image id
+					// A running pod may still have containers without an image.
+					// Other failures, including owner lookups, need a retry.
+					if !errors.Is(err, utils.ErrImageUnavailable) {
+						failures.Add(err)
+					}
 					continue
 				}
 

@@ -96,21 +96,30 @@ func activeVEXRevisions(objects []any, now time.Time) map[string]vexRevision {
 // bursts across sources and detects expiry even if kubevuln stops writing.
 // A startup scan also clears results for sources deleted during downtime.
 func watchVEXRevisions(ctx context.Context, store cache.Store, cluster string, throttle time.Duration, dispatch func(context.Context, *apis.Command) error) {
-	var previous map[string]vexRevision
+	var attempted map[string]vexRevision
+	var retryAt time.Time
+	delay := throttle
 	for ctx.Err() == nil {
-		current := activeVEXRevisions(store.List(), time.Now())
-		if previous == nil || !maps.Equal(current, previous) {
+		now := time.Now()
+		current := activeVEXRevisions(store.List(), now)
+		changed := attempted == nil || !maps.Equal(current, attempted)
+		if changed || (!retryAt.IsZero() && !now.Before(retryAt)) {
+			if changed {
+				delay = throttle
+			}
+			attempted = current
 			cmd := &apis.Command{CommandName: apis.TypeScanImages, WildWlid: pkgwlid.GetK8sWLID(cluster, "", "", "")}
 			if err := dispatch(ctx, cmd); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				// The worker can fail after submitting a subset of the scan.
-				// Retry even if the source set reverts before the next tick.
-				previous = nil
+				// A partial failure also resubmits healthy workloads. Back off
+				// unchanged revisions, while still sampling for changes every tick.
+				retryAt = time.Now().Add(delay)
+				delay = min(2*delay, 2*time.Minute)
 				logger.L().Ctx(ctx).Error("dispatching VEXSource image rescan, will retry", helpers.Error(err))
 			} else {
-				previous = current
+				retryAt = time.Time{}
 			}
 		}
 		if !sleepCtx(ctx, throttle) {

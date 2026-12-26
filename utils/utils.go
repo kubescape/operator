@@ -109,6 +109,9 @@ func ExtractContainersToImageIDsFromPod(pod *corev1.Pod) map[string]string {
 	return containersToImageIDs
 }
 
+// ErrImageUnavailable means a container has no image tag or image ID yet.
+var ErrImageUnavailable = errors.New("failed to get image ID")
+
 func PodToContainerData(k8sAPI *k8sinterface.KubernetesApi, pod *corev1.Pod, instanceID instanceidhandler.IInstanceID, clusterName string) (*ContainerData, error) {
 
 	wlid, err := GetParentIDForPod(k8sAPI, pod, clusterName)
@@ -119,8 +122,7 @@ func PodToContainerData(k8sAPI *k8sinterface.KubernetesApi, pod *corev1.Pod, ins
 
 	imageTag, imageID, ok := getImage(pod, instanceID)
 	if !ok {
-		// this should never happen
-		return nil, errors.New("failed to get image ID")
+		return nil, ErrImageUnavailable
 	}
 
 	return &ContainerData{

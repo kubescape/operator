@@ -2,9 +2,13 @@ package mainhandler
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/armosec/armoapi-go/apis"
 	pkgwlid "github.com/armosec/utils-k8s-go/wlid"
@@ -15,6 +19,9 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -79,6 +86,15 @@ func TestHandleImageScanningScopedRequest_ClusterWideHonoursIncludedNamespaces(t
 	assert.Equal(t, 1, scanner.requestCount(), "only the pod in the included namespace is scanned")
 }
 
+func runScopedScan(ctx context.Context, handler *MainHandler) error {
+	result := errors.New("worker did not report scan completion")
+	job := utils.Job{OnScopedScanComplete: func(err error) { result = err }}
+	job.SetContext(ctx)
+	job.SetObj(*clusterWideImageScan())
+	handler.handleRequest(job)
+	return result
+}
+
 func TestScopedScanReportsScannerFailureToWorker(t *testing.T) {
 	pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
 	client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
@@ -87,10 +103,89 @@ func TestScopedScanReportsScannerFailureToWorker(t *testing.T) {
 	}))
 	defer server.Close()
 	handler := newMainHandlerForTest(client, kssfake.NewClientset(), &scannerStub{server: server})
-	var result error
-	job := utils.Job{OnScopedScanComplete: func(err error) { result = err }}
-	job.SetContext(t.Context())
-	job.SetObj(*clusterWideImageScan())
-	handler.handleRequest(job)
+	result := runScopedScan(t.Context(), handler)
 	require.ErrorContains(t, result, "503")
+}
+
+func TestScopedScanRetriesOwnerLookupFailure(t *testing.T) {
+	pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-rs", UID: "rs-uid"}}
+	client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
+	scanner := newScannerStub(t)
+	handler := newMainHandlerForTest(client, kssfake.NewClientset(), scanner)
+	owners := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	attempts := 0
+	owners.PrependReactor("get", "replicasets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		attempts++
+		if attempts == 1 {
+			return true, nil, errors.New("temporary owner lookup failure")
+		}
+		return true, &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1", "kind": "ReplicaSet",
+			"metadata": map[string]any{"name": "api-rs", "namespace": "default"},
+		}}, nil
+	})
+	handler.k8sAPI.DynamicClient = owners
+	err := runScopedScan(t.Context(), handler)
+	require.ErrorContains(t, err, "temporary owner lookup failure")
+	require.Zero(t, scanner.requestCount())
+	require.NoError(t, runScopedScan(t.Context(), handler))
+	require.Equal(t, 1, scanner.requestCount())
+}
+
+func TestScopedScanSkipsMissingImage(t *testing.T) {
+	pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+	pod.Status.ContainerStatuses[0].ImageID = ""
+	client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
+	scanner := newScannerStub(t)
+	handler := newMainHandlerForTest(client, kssfake.NewClientset(), scanner)
+	require.NoError(t, runScopedScan(t.Context(), handler))
+	require.Zero(t, scanner.requestCount())
+}
+
+func TestScopedScanCancelsStalledPost(t *testing.T) {
+	pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+	client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("scanner POST outlived the canceled worker")
+		}
+	}))
+	defer server.Close()
+	handler := newMainHandlerForTest(client, kssfake.NewClientset(), &scannerStub{server: server})
+	result := runScopedScan(ctx, handler)
+	require.ErrorIs(t, result, context.Canceled)
+}
+
+type stalledScanner struct{}
+
+func (stalledScanner) Do(req *http.Request) (*http.Response, error) {
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(time.Minute):
+		return nil, errors.New("scanner request was never canceled")
+	}
+}
+
+func TestScannerSubmissionDeadline(t *testing.T) {
+	previous := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = previous })
+	scanner := newScannerStub(t)
+	synctest.Test(t, func(t *testing.T) {
+		pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+		client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
+		handler := newMainHandlerForTest(client, kssfake.NewClientset(), scanner)
+		VulnScanHttpClient = stalledScanner{}
+		start := time.Now()
+		result := runScopedScan(t.Context(), handler)
+		require.ErrorIs(t, result, context.DeadlineExceeded)
+		require.Equal(t, 30*time.Second, time.Since(start))
+	})
 }
