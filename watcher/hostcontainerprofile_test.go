@@ -2,7 +2,6 @@ package watcher
 
 import (
 	"testing"
-	"time"
 
 	"github.com/armosec/armoapi-go/apis"
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
@@ -111,12 +110,12 @@ func TestHandleContainerProfileEvents_HostProfile(t *testing.T) {
 			}
 			wh := NewWatchHandler(operatorConfig, k8sAPI, kssfake.NewSimpleClientset(tt.profile), nil)
 
-			queue := NewCooldownQueueWithParams(200*time.Millisecond, 50*time.Millisecond)
+			queue := NewCooldownQueueWithParams(0, 0)
 			cmdCh := make(chan *apis.Command, 4)
 			errCh := make(chan error, 4)
 			go wh.HandleContainerProfileEvents(queue, cmdCh, errCh)
 			queue.Enqueue(watch.Event{Type: watch.Added, Object: tt.profile})
-			time.Sleep(time.Second)
+			queue.seenEvents.EvictExpired()
 			queue.Stop()
 			for err := range errCh {
 				require.NoError(t, err)
