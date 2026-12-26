@@ -157,6 +157,40 @@ func TestContainerProfileFilterNamespace(t *testing.T) {
 	assert.Equal(t, "", ContainerProfileFilterNamespace("wlid://cluster-c/namespace-payments/deployment-api", ""))
 }
 
+func TestIsHostContainerProfile(t *testing.T) {
+	hostWLID := "wlid://cluster-unknown/namespace-host/host-worker-1"
+	node, ok := IsHostContainerProfile(&spdxv1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{helpersv1.WlidMetadataKey: hostWLID},
+			Labels:      map[string]string{helpersv1.RelatedKindMetadataKey: "Node"},
+		},
+	})
+	assert.True(t, ok)
+	assert.Equal(t, "worker-1", node)
+
+	// Host-shaped WLID with non-Node or missing kind must not be treated as a host profile.
+	for _, kind := range []string{"", "CronJob", "Deployment", "Pod"} {
+		_, ok := IsHostContainerProfile(&spdxv1beta1.ContainerProfile{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{helpersv1.WlidMetadataKey: hostWLID},
+				Labels:      map[string]string{helpersv1.RelatedKindMetadataKey: kind},
+			},
+		})
+		assert.False(t, ok, "kind=%q must not match host profile", kind)
+	}
+	_, ok = IsHostContainerProfile(nil)
+	assert.False(t, ok)
+}
+
+func TestContainerProfileFilterNamespaceForTarget(t *testing.T) {
+	hostWLID := "wlid://cluster-unknown/namespace-host/host-worker-1"
+	assert.Equal(t, HostNamespace, ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "Node", false))
+	assert.Equal(t, HostNamespace, ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "", false))
+	assert.Equal(t, "kubescape", ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "CronJob", false))
+	assert.Equal(t, "kubescape", ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "Node", true))
+	assert.Equal(t, "kubescape", ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "", true))
+}
+
 func TestGetContainerProfileForRelevancyScan(t *testing.T) {
 	ctx := context.Background()
 

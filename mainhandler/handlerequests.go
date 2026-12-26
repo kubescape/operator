@@ -310,15 +310,23 @@ func (actionHandler *ActionHandler) runCommand(ctx context.Context) error {
 	switch c.CommandName {
 	case apis.TypeScanImages, utils.CommandScanContainerProfile, apis.TypeRunKubescape, apis.TypeRunKubescapeJob:
 		namespace := pkgwlid.GetNamespaceFromWlid(actionHandler.wlid)
-		if namespace == "" {
-			if pod, ok := c.Args[utils.ArgsPod].(*corev1.Pod); ok && pod != nil {
-				namespace = pod.Namespace
+		var podNS string
+		hasPod := false
+		if pod, ok := c.Args[utils.ArgsPod].(*corev1.Pod); ok && pod != nil {
+			hasPod = true
+			podNS = pod.Namespace
+			if namespace == "" {
+				namespace = podNS
 			}
 		}
 		if c.CommandName == utils.CommandScanContainerProfile {
 			targetNamespace, _ := c.Args[utils.ArgsNamespace].(string)
-			if filterNamespace := utils.ContainerProfileFilterNamespace(actionHandler.wlid, targetNamespace); filterNamespace != "" {
+			relatedKind, _ := c.Args[utils.ArgsKind].(string)
+			if filterNamespace := utils.ContainerProfileFilterNamespaceForTarget(actionHandler.wlid, targetNamespace, relatedKind, hasPod); filterNamespace != "" {
 				namespace = filterNamespace
+			}
+			if podNS != "" && actionHandler.config.SkipNamespace(podNS) {
+				return nil
 			}
 		}
 		if namespace != "" && actionHandler.config.SkipNamespace(namespace) {

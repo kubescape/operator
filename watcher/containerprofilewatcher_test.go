@@ -10,6 +10,7 @@ import (
 	"github.com/armosec/armoapi-go/apis"
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	beUtils "github.com/kubescape/backend/pkg/utils"
+	instanceidhandlerv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
@@ -23,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -697,6 +699,379 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 	got, err = wh.podForProfile(profileFor("batch", "Job", job.Name))
 	require.NoError(t, err)
 	assert.Nil(t, got, "another workload's pod must not lend its credentials to the Job")
+}
+
+func TestPodForProfile_CronJob(t *testing.T) {
+	const namespace = "batch-ns"
+	cronJobProfile := func(name string) *spdxv1beta1.ContainerProfile {
+		return &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name:      "cronjob-" + name,
+			Namespace: namespace,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "apiVersion-batch/v1/namespace-" + namespace + "/kind-CronJob/name-" + name + "/containerName-app",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-" + namespace + "/cronjob-" + name,
+			},
+			Labels: map[string]string{
+				helpersv1.ApiGroupMetadataKey:         "batch",
+				helpersv1.ApiVersionMetadataKey:       "v1",
+				helpersv1.RelatedKindMetadataKey:      "CronJob",
+				helpersv1.RelatedNameMetadataKey:      name,
+				helpersv1.RelatedNamespaceMetadataKey: namespace,
+			},
+		}}
+	}
+	generatedCronJobProfile := func(t *testing.T, cronJobName string, pod *corev1.Pod, excludeJsonPaths []string) *spdxv1beta1.ContainerProfile {
+		t.Helper()
+		ids, err := instanceidhandlerv1.GenerateInstanceIDFromRuntimeObj(pod, excludeJsonPaths)
+		require.NoError(t, err)
+		require.NotEmpty(t, ids)
+		require.NotEmpty(t, ids[0].GetTemplateHash(), "fixture pod must produce a CronJob template hash")
+		labels := ids[0].GetLabels()
+		labels[helpersv1.ApiGroupMetadataKey] = "batch"
+		labels[helpersv1.ApiVersionMetadataKey] = "v1"
+		labels[helpersv1.RelatedKindMetadataKey] = "CronJob"
+		labels[helpersv1.RelatedNameMetadataKey] = cronJobName
+		labels[helpersv1.RelatedNamespaceMetadataKey] = namespace
+		return &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name:      "cronjob-" + cronJobName + "-" + ids[0].GetTemplateHash(),
+			Namespace: namespace,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: ids[0].GetStringFormatted(),
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-" + namespace + "/cronjob-" + cronJobName,
+			},
+			Labels: labels,
+		}}
+	}
+	newCronJobPod := func(name, jobName string, jobUID types.UID, image, pullSecret string, labels map[string]string, env ...corev1.EnvVar) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            name,
+				Namespace:       namespace,
+				Labels:          labels,
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: jobName, UID: jobUID}},
+			},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: pullSecret}},
+				Containers:       []corev1.Container{{Name: "app", Image: image, Env: env}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}
+	}
+	newHandler := func(t *testing.T, k8sObjs []runtime.Object, dynObjs []runtime.Object, excludeJsonPaths ...string) *WatchHandler {
+		t.Helper()
+		sch := runtime.NewScheme()
+		require.NoError(t, scheme.AddToScheme(sch))
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		require.True(t, cfg.SkipProfilesWithoutInstances)
+		cfg.ExcludeJsonPaths = excludeJsonPaths
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		k8sAPI := &k8sinterface.KubernetesApi{
+			KubernetesClient: k8sfake.NewClientset(k8sObjs...),
+			DynamicClient:    dynamicfake.NewSimpleDynamicClient(sch, dynObjs...),
+		}
+		return NewWatchHandler(operatorConfig, k8sAPI, nil, nil)
+	}
+
+	// Names are chosen so rejected candidates sort before accepted candidates
+	// under client-go's fake tracker ordering (namespace, name).
+	t.Run("matches realistic profile revision across two retained Jobs with different pull secrets", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		otherJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "a-other-28677845", Namespace: namespace, UID: "other-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: "stale-cron-uid"}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		otherPod := newCronJobPod("a-other-pod", otherJob.Name, otherJob.UID, "registry.example/app:v2", "othercred", sharedLabels)
+		strayPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "b-stray-pod", Namespace: namespace, Labels: sharedLabels},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: "straycred"}},
+				Containers:       []corev1.Container{{Name: "app", Image: "registry.example/app:v2"}},
+			},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		wh := newHandler(t, []runtime.Object{newPod, oldPod, strayPod, otherPod}, []runtime.Object{cronJob, newJob, oldJob, otherJob})
+		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
+
+		got, err := wh.podForProfile(newProfile)
+		require.NoError(t, err)
+		require.NotNil(t, got, "new CronJob profile must resolve to the matching revision pod")
+		assert.Equal(t, newPod.Name, got.Name)
+		assert.Equal(t, []corev1.LocalObjectReference{{Name: "newcred"}}, got.Spec.ImagePullSecrets)
+		assert.True(t, hasMatchingPod(wh, newProfile))
+
+		// Verify HandleContainerProfileEvents emits a scan command carrying the matching pod
+		// when skipProfilesWithoutInstances is enabled.
+		events := make(chan watch.Event, 1)
+		events <- watch.Event{Type: watch.Added, Object: newProfile}
+		close(events)
+		cmdCh := make(chan *apis.Command, 1)
+		errCh := make(chan error, 1)
+		wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		require.Empty(t, errCh)
+		require.Len(t, cmdCh, 1)
+		cmd := <-cmdCh
+		cmdPod, _ := cmd.Args[utils.ArgsPod].(*corev1.Pod)
+		require.NotNil(t, cmdPod)
+		assert.Equal(t, newPod.Name, cmdPod.Name)
+		assert.Equal(t, []corev1.LocalObjectReference{{Name: "newcred"}}, cmdPod.Spec.ImagePullSecrets)
+	})
+
+	t.Run("recovers template hash from instance-id annotation when template hash label is missing", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		profile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
+		delete(profile.Labels, helpersv1.TemplateHashKey)
+
+		wh := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
+		got, err := wh.podForProfile(profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, newPod.Name, got.Name)
+		assert.Equal(t, []corev1.LocalObjectReference{{Name: "newcred"}}, got.Spec.ImagePullSecrets)
+	})
+
+	t.Run("returns nil when the matching revision has no remaining pod", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		// Only the new revision's pod remains; the old revision's profile must not match it.
+		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
+		oldProfile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
+		got, err := whOnlyNew.podForProfile(oldProfile)
+		require.NoError(t, err)
+		assert.Nil(t, got, "old revision profile must not match a pod from the new revision")
+		assert.False(t, hasMatchingPod(whOnlyNew, oldProfile))
+
+		// Only the old revision's pod remains; the new revision's profile must not reuse oldcred.
+		whOnlyOld := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob, newJob})
+		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
+		got, err = whOnlyOld.podForProfile(newProfile)
+		require.NoError(t, err)
+		assert.Nil(t, got, "new revision profile must not match a pod from the old revision")
+		assert.False(t, hasMatchingPod(whOnlyOld, newProfile))
+	})
+
+	t.Run("skips owned Jobs without a selector or present pod before checking later Jobs", func(t *testing.T) {
+		now := metav1.Now()
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		// nightly-28677844 < nightly-28677845 < nightly-28677846 in client-go's sorted list order.
+		noSelectorJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677844", Namespace: namespace, UID: "job-1-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+		}
+		terminatingJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677845", Namespace: namespace, UID: "job-2-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677845"}}},
+		}
+		liveJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "job-3-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
+		}
+		terminatingPod := newCronJobPod("a-terminating-pod", terminatingJob.Name, terminatingJob.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": terminatingJob.Name})
+		terminatingPod.DeletionTimestamp = &now
+		livePod := newCronJobPod("z-live-pod", liveJob.Name, liveJob.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": liveJob.Name})
+
+		wh := newHandler(t, []runtime.Object{livePod, terminatingPod}, []runtime.Object{cronJob, liveJob, terminatingJob, noSelectorJob})
+		got, err := wh.podForProfile(generatedCronJobProfile(t, cronJob.Name, livePod, nil))
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, livePod.Name, got.Name)
+	})
+
+	t.Run("respects excludeJsonPaths when matching CronJob pod template hashes", func(t *testing.T) {
+		const excludePath = `.containers[*].env[?(@.name=="RUN_ID")]`
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		labels := map[string]string{"job-name": "nightly-28677846"}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+		}
+		profilePod := newCronJobPod("profile-pod", job.Name, job.UID, "registry.example/app:v1", "cred", labels, corev1.EnvVar{Name: "RUN_ID", Value: "1"})
+		livePod := newCronJobPod("live-pod", job.Name, job.UID, "registry.example/app:v1", "cred", labels, corev1.EnvVar{Name: "RUN_ID", Value: "2"})
+
+		profile := generatedCronJobProfile(t, cronJob.Name, profilePod, []string{excludePath})
+		whWithExclude := newHandler(t, []runtime.Object{livePod}, []runtime.Object{cronJob, job}, excludePath)
+		got, err := whWithExclude.podForProfile(profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, livePod.Name, got.Name)
+	})
+
+	t.Run("legacy profile without template hash fails closed across retained revisions", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		// Two retained revisions with different pull secrets: must not pick an unverified pod.
+		whBoth := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
+		legacy := cronJobProfile(cronJob.Name)
+		got, err := whBoth.podForProfile(legacy)
+		require.NoError(t, err)
+		assert.Nil(t, got, "legacy profile without template hash must not attach an unverified pod")
+		assert.False(t, hasMatchingPod(whBoth, legacy))
+		for _, action := range whBoth.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions() {
+			assert.NotEqual(t, "list", action.GetVerb(), "legacy profile must fail closed before listing Jobs")
+		}
+
+		// Only one revision's pod remaining (matching revision missing): must still return nil.
+		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
+		got, err = whOnlyNew.podForProfile(legacy)
+		require.NoError(t, err)
+		assert.Nil(t, got, "legacy profile must not match a retained pod from another revision")
+		assert.False(t, hasMatchingPod(whOnlyNew, legacy))
+	})
+
+	t.Run("returns nil when only a Job owned by a different CronJob UID exists", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "new-cron-uid"}}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: "old-cron-uid"}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
+		}
+		oldPod := newCronJobPod("nightly-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", map[string]string{"job-name": oldJob.Name})
+
+		wh := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob})
+		got, err := wh.podForProfile(cronJobProfile(cronJob.Name))
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("returns nil when CronJob has empty UID", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace}}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
+		}
+		pod := newCronJobPod("nightly-job-pod", job.Name, job.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": job.Name})
+
+		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
+		got, err := wh.podForProfile(cronJobProfile(cronJob.Name))
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("returns nil when workload-namespace label differs from profile namespace", func(t *testing.T) {
+		const targetNS = "other-ns"
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: targetNS, UID: "cron-uid"}}
+		labels := map[string]string{"job-name": "nightly-28677846"}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: targetNS, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846-pod", Namespace: targetNS, Labels: labels,
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID}},
+			},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: "other-ns-secret"}},
+				Containers:       []corev1.Container{{Name: "app", Image: "registry.example/app:v1"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}
+
+		// Profile lives in batch-ns but points its workload-namespace label at other-ns.
+		profile := generatedCronJobProfile(t, cronJob.Name, pod, nil)
+		profile.Namespace = namespace
+		profile.Labels[helpersv1.RelatedNamespaceMetadataKey] = targetNS
+
+		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
+		got, err := wh.podForProfile(profile)
+		require.NoError(t, err)
+		assert.Nil(t, got, "CronJob profile must not resolve pods from a different namespace")
+		assert.False(t, hasMatchingPod(wh, profile))
+		assert.Empty(t, wh.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions(), "must reject before querying the foreign namespace")
+		assert.Empty(t, wh.k8sAPI.KubernetesClient.(*k8sfake.Clientset).Actions(), "must reject before listing pods in the foreign namespace")
+	})
 }
 
 func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
