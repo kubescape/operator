@@ -283,3 +283,62 @@ func TestScopedReadDeadlines(t *testing.T) {
 		})
 	}
 }
+
+func TestScopedRegistryLookupDeadline(t *testing.T) {
+	previous := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = previous })
+	scanner := &scannerStub{server: &httptest.Server{URL: "http://scanner"}}
+	for _, path := range []string{"image", "profile"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pod := nakedRunningPodForHandler("default", "api", []string{"nginx"})
+				pod.Spec.ServiceAccountName = "fixture"
+				client := k8sfake.NewClientset(namespaceForHandler("default"), pod)
+				// Simulate a non-cancelable call inside the shared registry
+				// helper without reaching an external provider.
+				client.PrependReactor("get", "serviceaccounts", func(clienttesting.Action) (bool, runtime.Object, error) {
+					time.Sleep(time.Minute)
+					return true, &corev1.ServiceAccount{}, nil
+				})
+				storage := kssfake.NewClientset()
+				if path == "profile" {
+					slug := withContainerSlugsForHandler(t, pod)[0]
+					storage = kssfake.NewClientset(containerProfileForHandler("default", slug))
+				}
+				handler := newMainHandlerForTest(client, storage, scanner)
+				start := time.Now()
+				err := runScopedScan(t.Context(), handler)
+				elapsed := time.Since(start)
+				// Let the uncancelable call return after the worker is gone.
+				// A blocked handoff would leave the test bubble deadlocked.
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, 30*time.Second, elapsed)
+			})
+		})
+	}
+}
+
+type slowRegistryScanner struct{}
+
+func (slowRegistryScanner) Do(req *http.Request) (*http.Response, error) {
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(31 * time.Second):
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}
+}
+
+func TestRegistrySubmissionUsesCallerDeadline(t *testing.T) {
+	previous := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = previous })
+	handler := newMainHandlerForTest(k8sfake.NewClientset(), kssfake.NewClientset(), newScannerStub(t))
+	VulnScanHttpClient = slowRegistryScanner{}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		require.NoError(t, sendWorkloadToRegistryScan(ctx, handler.config, &apis.RegistryScanCommand{}))
+	})
+}
