@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -261,24 +262,15 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 		logger.L().Debug("matchingPod - failed to get workload matching labels", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
 		return nil
 	}
-	// extract the workload's complete pod selector
-	selectorMap, found, err := unstructured.NestedMap(workloadObj.Object, "spec", "selector")
-	if err != nil || !found {
-		logger.L().Debug("matchingPod - failed to get pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
-		return nil
+	workloadKind := labels[helpersv1.RelatedKindMetadataKey]
+	if workloadKind == "CronJob" {
+		return wh.matchingCronJobPod(workloadObj, name, namespace)
 	}
-	var selector metav1.LabelSelector
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(selectorMap, &selector); err != nil {
-		logger.L().Debug("matchingPod - invalid pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
-		return nil
-	}
-	labelSelector, err := metav1.LabelSelectorAsSelector(&selector)
-	if err != nil || labelSelector.Empty() {
-		logger.L().Debug("matchingPod - empty pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name))
+	labelSelector, ok := podSelectorFromWorkload(workloadObj, gvr, namespace, name)
+	if !ok {
 		return nil
 	}
 	var revisionLabel, revisionConstraint string
-	workloadKind := labels[helpersv1.RelatedKindMetadataKey]
 	switch workloadKind {
 	case "Deployment":
 		// Older profiles without a template hash match at Deployment scope.
@@ -299,6 +291,59 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 			revisionConstraint = strings.TrimPrefix(instanceID.Name, name+"-")
 		}
 	}
+	return wh.matchingPodForSelector(labelSelector, workloadKind, name, namespace, workloadObj.GetUID(), revisionLabel, revisionConstraint)
+}
+
+var jobsGVR = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
+
+// matchingCronJobPod resolves a CronJob profile through the Jobs it owns, because a
+// CronJob has no spec.selector of its own.
+func (wh *WatchHandler) matchingCronJobPod(cronJob *unstructured.Unstructured, name, namespace string) *corev1.Pod {
+	cronJobUID := cronJob.GetUID()
+	if cronJobUID == "" {
+		return nil
+	}
+	jobs, err := wh.k8sAPI.DynamicClient.Resource(jobsGVR).Namespace(namespace).List(context.TODO(), metav1.ListOptions{})
+	if err != nil {
+		logger.L().Debug("matchingPod - failed to list jobs for cronjob", helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
+		return nil
+	}
+	for i := range jobs.Items {
+		job := &jobs.Items[i]
+		if !hasOwnerReference(job.GetOwnerReferences(), "CronJob", name, cronJobUID) {
+			continue
+		}
+		labelSelector, ok := podSelectorFromWorkload(job, jobsGVR, namespace, job.GetName())
+		if !ok {
+			continue
+		}
+		if pod := wh.matchingPodForSelector(labelSelector, "CronJob", name, namespace, cronJobUID, "", ""); pod != nil {
+			return pod
+		}
+	}
+	return nil
+}
+
+func podSelectorFromWorkload(workloadObj *unstructured.Unstructured, gvr schema.GroupVersionResource, namespace, name string) (k8slabels.Selector, bool) {
+	selectorMap, found, err := unstructured.NestedMap(workloadObj.Object, "spec", "selector")
+	if err != nil || !found {
+		logger.L().Debug("matchingPod - failed to get pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
+		return nil, false
+	}
+	var selector metav1.LabelSelector
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(selectorMap, &selector); err != nil {
+		logger.L().Debug("matchingPod - invalid pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
+		return nil, false
+	}
+	labelSelector, err := metav1.LabelSelectorAsSelector(&selector)
+	if err != nil || labelSelector.Empty() {
+		logger.L().Debug("matchingPod - empty pod selector from workload", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name))
+		return nil, false
+	}
+	return labelSelector, true
+}
+
+func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector, workloadKind, name, namespace string, uid types.UID, revisionLabel, revisionConstraint string) *corev1.Pod {
 	// list pods matching the selector
 	podList, err := wh.k8sAPI.KubernetesClient.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{
 		LabelSelector: labelSelector.String(),
@@ -315,7 +360,7 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 		if revisionLabel != "" && pod.Labels[revisionLabel] != revisionConstraint {
 			continue
 		}
-		if wh.ownsPod(pod, workloadKind, name, namespace, workloadObj.GetUID()) {
+		if wh.ownsPod(pod, workloadKind, name, namespace, uid) {
 			return pod
 		}
 	}
@@ -340,7 +385,7 @@ func (wh *WatchHandler) ownsPod(pod *corev1.Pod, kind, name, namespace string, u
 		case kind == "Deployment" && owner.Kind == "ReplicaSet":
 			via = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
 		case kind == "CronJob" && owner.Kind == "Job":
-			via = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
+			via = jobsGVR
 		default:
 			continue
 		}
@@ -348,10 +393,17 @@ func (wh *WatchHandler) ownsPod(pod *corev1.Pod, kind, name, namespace string, u
 		if err != nil || middle.GetUID() != owner.UID {
 			continue
 		}
-		for _, grand := range middle.GetOwnerReferences() {
-			if grand.Kind == kind && grand.Name == name && grand.UID == uid {
-				return true
-			}
+		if hasOwnerReference(middle.GetOwnerReferences(), kind, name, uid) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOwnerReference(refs []metav1.OwnerReference, kind, name string, uid types.UID) bool {
+	for _, ref := range refs {
+		if ref.Kind == kind && ref.Name == name && ref.UID == uid {
+			return true
 		}
 	}
 	return false
