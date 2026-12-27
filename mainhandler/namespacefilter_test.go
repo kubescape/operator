@@ -14,6 +14,8 @@ import (
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
@@ -118,5 +120,36 @@ func TestHostContainerProfileScanDispatch(t *testing.T) {
 	_, err = cfg.UpdateNamespaceFilters([]byte(`{"includeNamespaces":[],"excludeNamespaces":["host"]}`))
 	require.NoError(t, err)
 	require.NoError(t, handler.runCommand(context.Background()))
+	require.Equal(t, int32(1), calls.Load())
+
+	// Non-host metadata (an attached Pod or non-Node kind) must not receive the host exemption.
+	_, err = cfg.UpdateNamespaceFilters([]byte(`{"includeNamespaces":[],"excludeNamespaces":["kubescape"]}`))
+	require.NoError(t, err)
+	spoofedWithPod := &apis.Command{
+		CommandName: utils.CommandScanContainerProfile,
+		Wlid:        "wlid://cluster-unknown/namespace-host/host-worker-1",
+		Args: map[string]interface{}{
+			utils.ArgsNamespace: "kubescape",
+			utils.ArgsName:      "cronjob-nightly",
+			utils.ArgsPod:       &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nightly-pod", Namespace: "kubescape"}},
+		},
+	}
+	spoofedHandler := &ActionHandler{config: cfg, k8sAPI: utils.NewK8sInterfaceFake(k8sfake.NewSimpleClientset()), sessionObj: &utils.SessionObj{Command: spoofedWithPod}}
+	require.NoError(t, spoofedHandler.runCommand(context.Background()))
+	require.NoError(t, spoofedHandler.scanContainerProfile(context.Background()))
+	require.Equal(t, int32(1), calls.Load())
+
+	spoofedWithKind := &apis.Command{
+		CommandName: utils.CommandScanContainerProfile,
+		Wlid:        "wlid://cluster-unknown/namespace-host/host-worker-1",
+		Args: map[string]interface{}{
+			utils.ArgsNamespace: "kubescape",
+			utils.ArgsName:      "cronjob-nightly",
+			utils.ArgsKind:      "CronJob",
+		},
+	}
+	spoofedKindHandler := &ActionHandler{config: cfg, k8sAPI: utils.NewK8sInterfaceFake(k8sfake.NewSimpleClientset()), sessionObj: &utils.SessionObj{Command: spoofedWithKind}}
+	require.NoError(t, spoofedKindHandler.runCommand(context.Background()))
+	require.NoError(t, spoofedKindHandler.scanContainerProfile(context.Background()))
 	require.Equal(t, int32(1), calls.Load())
 }

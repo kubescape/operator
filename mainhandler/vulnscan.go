@@ -354,7 +354,10 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 	// kubevuln pulls the image when it has no SBOM of it, so it needs the credentials of the
 	// registry scan secrets too. It uses the first entry for a registry: the pull secrets
 	// stay in front. A host has no image to pull.
-	if _, isHost := utils.HostNodeFromWlid(actionHandler.wlid); !isHost {
+	relatedKind, _ := actionHandler.sessionObj.Command.Args[utils.ArgsKind].(string)
+	_, isHostWlid := utils.HostNodeFromWlid(actionHandler.wlid)
+	isHost := isHostWlid && pod == nil && (relatedKind == "" || relatedKind == "Node")
+	if !isHost {
 		imageScanConfig, err := getImageScanConfig(actionHandler.k8sAPI, actionHandler.config.Namespace(), nil, "")
 		if err != nil {
 			return fmt.Errorf("failed to get registry scan credentials: %w", err)
@@ -376,7 +379,10 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 
 	prepareSessionChain(actionHandler.sessionObj, cmd, actionHandler)
 
-	if _, err := sendCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile); err != nil {
+	if pod != nil && pod.Namespace != "" && actionHandler.config.SkipNamespace(pod.Namespace) {
+		return nil
+	}
+	if _, err := dispatchCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile, isHost); err != nil {
 		return fmt.Errorf("failed to send command to scanner: %w", err)
 	}
 	return nil
@@ -564,13 +570,21 @@ func sendWorkloadToCVEScan(ctx context.Context, config config.IConfig, websocket
 // sendCommandToScanner reports whether the scanner accepted the command.
 // A filtered namespace is skipped without an error.
 func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType) (bool, error) {
+	return dispatchCommandToScanner(ctx, config, webSocketScanCommand, command, command == apis.TypeScanApplicationProfile)
+}
+
+func dispatchCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType, allowHostExemption bool) (bool, error) {
 	// Check at dispatch as a request may have waited in a worker queue while
 	// the namespace filters changed. SBOM storage namespaces are not workload namespaces.
 	namespace := pkgwlid.GetNamespaceFromWlid(webSocketScanCommand.Wlid)
 	if command == apis.TypeScanApplicationProfile {
 		targetNamespace, _ := webSocketScanCommand.Args[utils.ArgsNamespace].(string)
-		if filterNamespace := utils.ContainerProfileFilterNamespace(webSocketScanCommand.Wlid, targetNamespace); filterNamespace != "" {
-			namespace = filterNamespace
+		if allowHostExemption {
+			if filterNamespace := utils.ContainerProfileFilterNamespace(webSocketScanCommand.Wlid, targetNamespace); filterNamespace != "" {
+				namespace = filterNamespace
+			}
+		} else if targetNamespace != "" {
+			namespace = targetNamespace
 		}
 	}
 	if namespace != "" && config.SkipNamespace(namespace) {
