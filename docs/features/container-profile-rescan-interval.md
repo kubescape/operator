@@ -1,0 +1,37 @@
+# Container profile rescan interval
+
+## Overview
+
+`ContainerProfileWatch` (`watcher/containerprofilewatcher.go`) sends a `scanContainerProfile`
+command to kubevuln when a ContainerProfile is added or modified. node-agent rewrites a
+live profile every few minutes, and an aggregate profile changes whenever one of its pods
+opens a new file or restarts, so without a limit the same profile is scanned many times
+an hour. Each scan is a full relevancy scan and a full report upload.
+
+`containerProfileRescanInterval` (default `1h`) is the minimum time between two scans of
+the same profile while its learning state is unchanged.
+
+## How it works
+
+`HandleContainerProfileEvents` remembers, per profile UID, the resourceVersion, the
+learning state and the time of the last scan it sent.
+
+| Event | Result |
+|-------|--------|
+| First event for a profile | Scanned at once |
+| Same resourceVersion as the last scan (watch replay) | Skipped |
+| `kubescape.io/status` or `kubescape.io/completion` changed | Scanned at once |
+| Any other update inside the interval | Deferred: the latest such update is scanned when the interval ends |
+| Update after the interval | Scanned at once |
+| Profile deleted | Its state and any deferred scan are dropped |
+
+The watch carries metadata only, so the handler cannot tell which part of the profile
+changed; the learning state is the only content signal it has.
+
+## Configuration
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `containerProfileRescanInterval` | `1h` | Minimum time between relevancy scans of one ContainerProfile in the same learning state. `0` scans on every update. |
+
+The state is in memory: after an operator restart every profile is scanned once more.

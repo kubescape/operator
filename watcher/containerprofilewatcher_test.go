@@ -1078,6 +1078,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 	cfg, err := config.LoadConfig("../configuration")
 	require.NoError(t, err)
+	cfg.ContainerProfileRescanInterval = 0
 	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
 	require.NoError(t, err)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
@@ -1125,4 +1126,82 @@ func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 			require.Len(t, commands, tc.wantCommands)
 		})
 	}
+}
+
+func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	profile := func(version, completion string) *spdxv1beta1.ContainerProfile {
+		return &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-web", Namespace: pod.Namespace, UID: "original", ResourceVersion: version,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "instance",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.StatusMetadataKey:     helpersv1.Completed,
+				helpersv1.CompletionMetadataKey: completion,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
+		}}
+	}
+	newHandler := func(t *testing.T, interval time.Duration) *WatchHandler {
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = interval
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		return NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sfake.NewClientset(pod)), nil, nil)
+	}
+	added := func(obj *spdxv1beta1.ContainerProfile) watch.Event {
+		return watch.Event{Type: watch.Modified, Object: obj}
+	}
+
+	t.Run("updates inside the interval are one scan", func(t *testing.T) {
+		events := make(chan watch.Event, 3)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- added(profile("3", helpersv1.Partial))
+		close(events)
+		commands := make(chan *apis.Command, 3)
+		newHandler(t, time.Hour).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		require.Len(t, commands, 1)
+	})
+
+	t.Run("a learning state change is scanned at once", func(t *testing.T) {
+		events := make(chan watch.Event, 2)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Full))
+		close(events)
+		commands := make(chan *apis.Command, 2)
+		newHandler(t, time.Hour).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		require.Len(t, commands, 2)
+	})
+
+	t.Run("the last update inside the interval is scanned when it ends", func(t *testing.T) {
+		queue := NewCooldownQueueWithParams(10*time.Millisecond, 5*time.Millisecond)
+		defer queue.Stop()
+		commands := make(chan *apis.Command, 3)
+		go newHandler(t, 300*time.Millisecond).HandleContainerProfileEvents(queue, commands, make(chan error, 1))
+
+		queue.Enqueue(added(profile("1", helpersv1.Partial)))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, time.Second, 5*time.Millisecond)
+		queue.Enqueue(added(profile("2", helpersv1.Partial)))
+		require.Never(t, func() bool { return len(commands) > 1 }, 150*time.Millisecond, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
+		queue := NewCooldownQueueWithParams(10*time.Millisecond, 5*time.Millisecond)
+		defer queue.Stop()
+		commands := make(chan *apis.Command, 3)
+		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(queue, commands, make(chan error, 1))
+
+		queue.Enqueue(added(profile("1", helpersv1.Partial)))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, time.Second, 5*time.Millisecond)
+		queue.Enqueue(added(profile("2", helpersv1.Partial)))
+		time.Sleep(50 * time.Millisecond)
+		queue.Enqueue(watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)})
+		require.Never(t, func() bool { return len(commands) > 1 }, 400*time.Millisecond, 5*time.Millisecond)
+	})
 }
