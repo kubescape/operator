@@ -227,9 +227,36 @@ func (s *ClusterSource) namespace(ctx context.Context, name string) (*corev1.Nam
 	return ns, nil
 }
 
-// EnsureBundle implements Source.
-func (s *ClusterSource) EnsureBundle(ctx context.Context, namespace string, data []byte) error {
-	return s.ensureBundle(ctx, namespace, string(data))
+// EnsureBundle implements Source. It reads and writes through the API server, never the cache.
+func (s *ClusterSource) EnsureBundle(ctx context.Context, namespace string, data []byte) ([]byte, bool, error) {
+	cms := s.client.CoreV1().ConfigMaps(namespace)
+	cm, err := cms.Get(ctx, s.bundleName, metav1.GetOptions{})
+	switch {
+	case k8serrors.IsNotFound(err):
+		cm, err = cms.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: s.bundleName, Namespace: namespace, Labels: map[string]string{ManagedLabel: "true"}},
+			Data:       map[string]string{s.bundleKey: string(data)},
+		}, metav1.CreateOptions{})
+		if k8serrors.IsAlreadyExists(err) {
+			cm, err = cms.Get(ctx, s.bundleName, metav1.GetOptions{})
+		}
+	case err != nil:
+	case cm.Labels[ManagedLabel] != "true":
+		// A pod's creation must not change a ConfigMap someone else owns.
+		return nil, false, fmt.Errorf("ConfigMap %s/%s has no %s label; the operator does not change it", namespace, s.bundleName, ManagedLabel)
+	case cm.Data[s.bundleKey] != string(data):
+		cm = cm.DeepCopy()
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		cm.Data[s.bundleKey] = string(data)
+		cm, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("writing ConfigMap %s/%s: %w", namespace, s.bundleName, err)
+	}
+	stored, found := cm.Data[s.bundleKey]
+	return []byte(stored), found, nil
 }
 
 // Bundle implements Source.

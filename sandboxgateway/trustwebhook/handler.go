@@ -35,8 +35,9 @@ type Source interface {
 	Select(ctx context.Context, namespace string, podLabels map[string]string) (Selection, map[string]string, error)
 	// Bundle returns the trust bundle ConfigMap's key in a namespace; found is false when it is missing.
 	Bundle(ctx context.Context, namespace string) (data []byte, found bool, err error)
-	// EnsureBundle sets the bundle key of a namespace's ConfigMap, creating it when missing.
-	EnsureBundle(ctx context.Context, namespace string, data []byte) error
+	// EnsureBundle creates a namespace's missing bundle ConfigMap or updates one the operator wrote, and returns
+	// the bundle key the API server then holds. It refuses a ConfigMap the operator did not write.
+	EnsureBundle(ctx context.Context, namespace string, data []byte) (stored []byte, found bool, err error)
 }
 
 // Handler is the mutating admission handler. It always allows the pod.
@@ -200,12 +201,9 @@ func (h *Handler) namespaceBundle(ctx context.Context, namespace string, dryRun 
 	if !ready {
 		return nil, problem
 	}
-	if err := h.source.EnsureBundle(ctx, namespace, data); err != nil {
+	// The API server's copy, not the cache's: another writer may have created it first.
+	if bundle, found, err = h.source.EnsureBundle(ctx, namespace, data); err != nil {
 		return nil, fmt.Errorf("%w; writing it: %v", problem, err)
-	}
-	// Read it back: another writer may have created it first.
-	if bundle, found, err = h.source.Bundle(ctx, namespace); err != nil {
-		return nil, err
 	}
 	if problem := h.bundleProblem(namespace, bundle, found); problem != nil {
 		return nil, problem

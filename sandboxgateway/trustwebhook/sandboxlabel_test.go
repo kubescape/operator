@@ -127,7 +127,8 @@ func TestCoveredNamespacesKeepWrittenBundles(t *testing.T) {
 	t.Parallel()
 	s := labelSource(t)
 	ctx := context.Background()
-	require.NoError(t, s.EnsureBundle(ctx, "sandboxed", []byte("OLD")))
+	_, _, err := s.EnsureBundle(ctx, "sandboxed", []byte("OLD"))
+	require.NoError(t, err)
 	require.Eventually(t, func() bool { got, _ := s.CoveredNamespaces(); return len(got) == 1 }, 5*time.Second, 10*time.Millisecond)
 	got, err := s.CoveredNamespaces()
 	require.NoError(t, err)
@@ -137,4 +138,51 @@ func TestCoveredNamespacesKeepWrittenBundles(t *testing.T) {
 	cm, err := s.client.CoreV1().ConfigMaps("sandboxed").Get(ctx, "sandbox-gateway-trust", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "NEW", cm.Data["ca.crt"])
+}
+
+// A stale bundle the operator wrote is replaced and the pod prepared, even while the cache still holds the old data.
+// One the operator did not write is left as it is, and the pod stays unprepared.
+func TestSandboxLabelRefreshesOnlyManagedBundles(t *testing.T) {
+	t.Parallel()
+	bundle, fingerprint := bundleFor(t)
+	roots, err := trustbundle.ParseRoots(bundle)
+	require.NoError(t, err)
+	required := func() ([]string, bool) { return []string{trustbundle.Fingerprint(roots[0])}, true }
+	stale, _ := bundleFor(t)
+	for name, managed := range map[string]bool{"written by the operator": true, "written by someone else": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := labelSource(t)
+			ctx := context.Background()
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "sandbox-gateway-trust", Namespace: "sandboxed"}, Data: map[string]string{"ca.crt": string(stale)}}
+			if managed {
+				cm.Labels = map[string]string{ManagedLabel: "true"}
+			}
+			_, err := s.client.CoreV1().ConfigMaps("sandboxed").Create(ctx, cm, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				_, err := s.configMaps.ConfigMaps("sandboxed").Get("sandbox-gateway-trust")
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond)
+
+			h := NewHandler(Settings{BundleConfigMap: "sandbox-gateway-trust", BundleKey: "ca.crt", InitImage: "init:1", GatewayPort: 18443, Namespace: operatorNamespace}, s).
+				RequireRoots(required).WriteBundle(func() ([]byte, bool) { return bundle, true })
+			pod := testPod(corev1.Container{Name: "app", Image: "agent:1"})
+			pod.Namespace, pod.Labels = "sandboxed", map[string]string{SandboxLabel: SandboxLabelValue}
+			resp := reviewIn(t, h, "sandboxed", pod, false)
+
+			got, err := s.client.CoreV1().ConfigMaps("sandboxed").Get(ctx, "sandbox-gateway-trust", metav1.GetOptions{})
+			require.NoError(t, err)
+			if !managed {
+				assert.Equal(t, string(stale), got.Data["ca.crt"], "a ConfigMap the operator did not write is not changed")
+				assert.Nil(t, resp.Patch)
+				require.Len(t, resp.Warnings, 1)
+				assert.Contains(t, resp.Warnings[0], "does not change it")
+				return
+			}
+			assert.Equal(t, string(bundle), got.Data["ca.crt"])
+			require.NotNil(t, resp.Patch, "warnings: %v", resp.Warnings)
+			assert.Equal(t, fingerprint, applyPatch(t, pod, resp.Patch).Annotations[PreparedAnnotation])
+		})
+	}
 }

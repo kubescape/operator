@@ -58,8 +58,11 @@ bundle the operator wrote (see `sandbox-gateway-ca.md`). When the bundle of a
 selected pod's namespace is missing, or lacks the root the gateway signs with
 or, during a rotation, the next root, the webhook writes the current bundle
 first, then prepares the pod. So the first sandboxed pod of a namespace is
-prepared too. The webhook does not write in a dry run or in the operator's own
-namespace. When the bundle is still missing or stale after that, or the CA is
+prepared too. It creates a missing ConfigMap with the label
+`sandbox.kubescape.io/gateway-trust-bundle: "true"`, and changes an existing
+one only when it has that label. It reads the result from the API server, not
+from the cache. The webhook does not write in a dry run or in the operator's
+own namespace. When the bundle is still missing or stale after that, or the CA is
 not ready yet, the pod is left unprepared and its creator gets an admission
 warning.
 
@@ -281,6 +284,8 @@ name and create on ConfigMaps (the bundle sync and the webhook); create on event
   `keytool` from JDK 8 and 21 (`sandboxgateway/trustinit/testdata`).
   `TestSandboxLabelSelectsThePod` covers selection by the sandbox label, the
   bundle the webhook writes, and the pods the label does not prepare.
+  `TestSandboxLabelRefreshesOnlyManagedBundles` covers the refresh of a stale
+  bundle and a ConfigMap the operator did not write.
 - Integration: `go test -tags=integration ./sandboxgateway/trustwebhook/` runs
   k3s with the chart's RBAC, a stand-in Istio injector and the real
   `sandbox-trust-init` image. It checks that a prepared pod's container finds
