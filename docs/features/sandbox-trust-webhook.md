@@ -24,27 +24,50 @@ warning and does not serve the webhook.
 
 ## Which pods
 
-A pod is prepared at creation when an active `SandboxPolicy` (same namespace)
-or `ClusterSandboxPolicy` (by namespace selector) with an `http` section selects
-it: `spec.mode` is not `off`, the pod selector matches, and at least one of the
-pod's containers matches `spec.containers` (`*` matches regular containers
-only; init containers are matched by name). The webhook reads the policies with
-informers and never changes a running pod. A pod that existed before its policy
-stays as it is until its owner restarts it; node-agent leaves such pods unbound
-and reports them as needing a restart. A pod the webhook does not prepare,
-selected or not, loses a `sandbox.kubescape.io/gateway-prepared` annotation
-its creator set, even next to the webhook's own init container.
+The webhook prepares a pod at creation in two cases:
+
+- The pod has the sandbox label `kubescape.io/sandbox: "true"` (the backend
+  sets it on the workload's pod template). No policy is necessary. Every
+  regular container is selected, and the containers that policies name (below)
+  are added. So a sandboxed pod goes through the gateway from its first start,
+  in observe-only mode when no policy has an `http` section. A gateway rule
+  added later applies with no restart. The label does not prepare a pod that
+  the gateway cannot serve: a pod on the host network, and a pod in
+  `kube-system` or in the operator's own namespace. When the policy cache has
+  not synced yet (for example just after an operator restart) or the pod's
+  namespace cannot be read, a labelled pod is left unprepared and its creator
+  gets an admission warning. A pod without the label gets no warning then.
+- An active `SandboxPolicy` (same namespace) or `ClusterSandboxPolicy` (by
+  namespace selector) with an `http` section selects it: `spec.mode` is not
+  `off`, the pod selector matches, and at least one of the pod's containers
+  matches `spec.containers` (`*` matches regular containers only; init
+  containers are matched by name).
+
+The webhook reads the policies with informers and never changes a running pod.
+A pod that existed before it was prepared stays as it is until its owner
+restarts it; node-agent leaves such pods unbound and reports them as needing a
+restart. A pod the webhook does not prepare, selected or not, loses a
+`sandbox.kubescape.io/gateway-prepared` annotation its creator set, even next
+to the webhook's own init container.
 
 ## What it changes
 
 The trust bundle is read from a ConfigMap in the pod's own namespace, named by
 `sandboxGateway.trustWebhook.bundleConfigMap` (default `sandbox-gateway-trust`)
 with the PEM bundle under `bundleKey` (default `ca.crt`). The operator's
-gateway CA writes it into every namespace an active policy with an `http`
-section covers, every 30 seconds (see `sandbox-gateway-ca.md`). When it is
-missing, or lacks the root the gateway signs with or, during a rotation, the
-next root, or the CA is not ready yet, the pod is left unprepared and its
-creator gets an admission warning.
+gateway CA writes it every 30 seconds into every namespace an active policy
+with an `http` section covers, and into every namespace that already has a
+bundle the operator wrote (see `sandbox-gateway-ca.md`). When the bundle of a
+selected pod's namespace is missing, or lacks the root the gateway signs with
+or, during a rotation, the next root, the webhook writes the current bundle
+first, then prepares the pod. So the first sandboxed pod of a namespace is
+prepared too. It creates a missing ConfigMap with the label
+`sandbox.kubescape.io/gateway-trust-bundle: "true"`, and changes an existing
+one only when it has that label. It reads the result from the API server, not
+from the cache. The webhook does not write in a dry run or in the operator's
+own namespace. When the bundle is still missing or stale after that, or the CA is
+not ready yet, the pod is left unprepared and its creator gets an admission
+warning.
 
 The webhook also declines, with a warning, a pod that runs on Windows, one
 none of whose containers matches the policies' container names, and one that
@@ -207,6 +230,8 @@ cannot write its files at all.
   they keep going direct. With `Fail`, an operator outage would block every pod
   creation the webhook's rules match, cluster-wide. The webhook itself never
   denies a pod.
+- `sideEffects: NoneOnDryRun`: the webhook can write the bundle ConfigMap
+  (see "What it changes"), never in a dry run.
 - The API server calls mutating webhook configurations in name order. The
   mesh annotations must be on the pod before the mesh injector reads them, and
   Istio's injector does not ask to be reinvoked by default. So the chart names
@@ -251,7 +276,7 @@ RBAC the operator needs: get, list and watch on `sandboxpolicies` and
 `clustersandboxpolicies` (`kubescape.io`), on namespaces and on pods, and on
 ConfigMaps restricted to the bundle's name (the operator lists them with a
 `metadata.name` field selector, which RBAC authorizes by name); update on that
-name and create on ConfigMaps (the bundle sync); create on events.
+name and create on ConfigMaps (the bundle sync and the webhook); create on events.
 
 ## Testing
 
@@ -260,13 +285,21 @@ name and create on ConfigMaps (the bundle sync); create on events.
   reinvocation, the mesh merge, the fingerprint, the patch the handler returns,
   the fallback events, and `extend` against JKS and PKCS#12 stores made by
   `keytool` from JDK 8 and 21 (`sandboxgateway/trustinit/testdata`).
+  `TestSandboxLabelSelectsThePod` covers selection by the sandbox label, the
+  bundle the webhook writes, and the pods the label does not prepare.
+  `TestSandboxLabelRefreshesOnlyManagedBundles` covers the refresh of a stale
+  bundle and a ConfigMap the operator did not write.
 - Integration: `go test -tags=integration ./sandboxgateway/trustwebhook/` runs
   k3s with the chart's RBAC, a stand-in Istio injector and the real
   `sandbox-trust-init` image. It checks that a prepared pod's container finds
   the gateway root in `SSL_CERT_FILE` and a trust store, that the injector sees
   the exclusion with the shipped configuration name and misses it with a name
-  that sorts after its own, and that unselected pods, pods in a namespace
-  without the bundle and pods created before their policy are left unchanged.
+  that sorts after its own, and that unselected pods and pods created before
+  their policy are left unchanged. The handler is wired as in `main.go`: in a
+  namespace without the bundle, a pod that an `http` policy selects and a pod
+  with only the sandbox label are prepared, after the webhook writes the bundle
+  as the operator under the chart's RBAC (update on the bundle's name, create on
+  ConfigMaps).
   It checks that a reinvocation returns no warning, and that a pod with a
   forged init container and annotation gets the webhook's own and starts
   with the gateway root.
