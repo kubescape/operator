@@ -36,6 +36,9 @@ func (f fakeSource) Select(context.Context, string, map[string]string) (Selectio
 func (f fakeSource) Bundle(context.Context, string) ([]byte, bool, error) {
 	return f.bundle, f.found, f.bundleErr
 }
+func (f fakeSource) EnsureBundle(context.Context, string, []byte) error {
+	return errors.New("not written")
+}
 
 func review(t *testing.T, h http.Handler, kind string, op admissionv1.Operation, pod *corev1.Pod) *admissionv1.AdmissionResponse {
 	t.Helper()

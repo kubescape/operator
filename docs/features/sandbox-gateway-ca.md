@@ -100,9 +100,12 @@ namespace. At start, as soon as the caches have synced and the CA is ready,
 and then every 30 seconds, the operator writes the same `ca.crt` into the
 bundle ConfigMap of each namespace that an active `SandboxPolicy` or
 `ClusterSandboxPolicy` with an `http` section covers, creating it (labelled
-`sandbox.kubescape.io/gateway-trust-bundle: "true"`) when missing. The webhook
+`sandbox.kubescape.io/gateway-trust-bundle: "true"`) when missing. It also
+updates the ConfigMap of each namespace that has one with that label: the
+webhook writes it for the first sandboxed pod of a namespace. The webhook
 prepares a pod only when that ConfigMap holds the current root and, during a
-rotation, the next root; otherwise it leaves the pod unprepared and warns, so
+rotation, the next root; when it does not, the webhook writes the current
+bundle first. If it still does not, it leaves the pod unprepared and warns, so
 a stale bundle never yields a bound pod that distrusts its node's
 intermediate. Before the CA is ready it prepares nothing.
 

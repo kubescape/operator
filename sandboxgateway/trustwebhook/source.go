@@ -227,6 +227,11 @@ func (s *ClusterSource) namespace(ctx context.Context, name string) (*corev1.Nam
 	return ns, nil
 }
 
+// EnsureBundle implements Source.
+func (s *ClusterSource) EnsureBundle(ctx context.Context, namespace string, data []byte) error {
+	return s.ensureBundle(ctx, namespace, string(data))
+}
+
 // Bundle implements Source.
 func (s *ClusterSource) Bundle(ctx context.Context, namespace string) ([]byte, bool, error) {
 	cm, err := s.configMaps.ConfigMaps(namespace).Get(s.bundleName)

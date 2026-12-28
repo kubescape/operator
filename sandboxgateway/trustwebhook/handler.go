@@ -31,9 +31,12 @@ type Source interface {
 	// Synced reports whether the policy and namespace caches have loaded.
 	Synced() bool
 	// Select returns which containers of a pod the active policies with an http section name.
+	// The handler adds every regular container of a sandboxed pod.
 	Select(ctx context.Context, namespace string, podLabels map[string]string) (Selection, map[string]string, error)
 	// Bundle returns the trust bundle ConfigMap's key in a namespace; found is false when it is missing.
 	Bundle(ctx context.Context, namespace string) (data []byte, found bool, err error)
+	// EnsureBundle sets the bundle key of a namespace's ConfigMap, creating it when missing.
+	EnsureBundle(ctx context.Context, namespace string, data []byte) error
 }
 
 // Handler is the mutating admission handler. It always allows the pod.
@@ -41,11 +44,18 @@ type Handler struct {
 	settings Settings
 	source   Source
 	required func() ([]string, bool)
+	bundle   func() ([]byte, bool)
 }
 
 // NewHandler returns the webhook handler.
 func NewHandler(settings Settings, source Source) *Handler {
 	return &Handler{settings: settings, source: source}
+}
+
+// WriteBundle makes the handler write a missing or stale bundle ConfigMap before it prepares a pod.
+func (h *Handler) WriteBundle(bundle func() (pem []byte, ready bool)) *Handler {
+	h.bundle = bundle
+	return h
 }
 
 // RequireRoots makes the handler prepare a pod only when its namespace's bundle holds every root required returns.
@@ -96,7 +106,7 @@ func (h *Handler) review(ctx context.Context, req *admissionv1.AdmissionRequest)
 	if namespace == "" {
 		namespace = pod.Namespace
 	}
-	result, err := h.prepare(ctx, namespace, &pod)
+	result, err := h.prepare(ctx, namespace, &pod, req.DryRun != nil && *req.DryRun)
 	if err != nil {
 		logger.L().Warning("sandbox trust webhook: pod left unprepared", helpers.String("namespace", namespace),
 			helpers.String("pod", podName(&pod)), helpers.Error(err))
@@ -142,7 +152,7 @@ func (h *Handler) stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionRespon
 	resp.Warnings = append(resp.Warnings, forgedAnnotationWarning)
 }
 
-func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod) (Result, error) {
+func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod, dryRun bool) (Result, error) {
 	if !h.source.Synced() {
 		return Result{}, fmt.Errorf("%w: policy cache has not synced", errNoSelection)
 	}
@@ -150,21 +160,67 @@ func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", errNoSelection, err)
 	}
+	if h.sandboxed(namespace, pod) {
+		// A sandboxed pod is prepared with or without a policy, so a gateway rule added later needs no restart.
+		sel.AllRegular = true
+	}
 	if sel.Empty() {
 		// Unselected: Prepare only drops a forged prepared annotation.
 		return Prepare(pod, sel, nil, nsAnnotations, h.settings), nil
 	}
-	bundle, found, err := h.source.Bundle(ctx, namespace)
+	bundle, err := h.namespaceBundle(ctx, namespace, dryRun)
 	if err != nil {
 		return Result{}, err
 	}
+	return Prepare(pod, sel, bundle, nsAnnotations, h.settings), nil
+}
+
+// sandboxed reports whether the pod carries the sandbox label and the gateway can serve it.
+func (h *Handler) sandboxed(namespace string, pod *corev1.Pod) bool {
+	if pod.Labels[SandboxLabel] != SandboxLabelValue || pod.Spec.HostNetwork {
+		return false
+	}
+	return namespace != metav1.NamespaceSystem && namespace != h.settings.Namespace
+}
+
+// namespaceBundle returns the namespace's bundle. A missing or stale one is written first, outside a dry run.
+func (h *Handler) namespaceBundle(ctx context.Context, namespace string, dryRun bool) ([]byte, error) {
+	bundle, found, err := h.source.Bundle(ctx, namespace)
+	if err != nil {
+		return nil, err
+	}
+	problem := h.bundleProblem(namespace, bundle, found)
+	if problem == nil {
+		return bundle, nil
+	}
+	if dryRun || h.bundle == nil || namespace == h.settings.Namespace {
+		return nil, problem
+	}
+	data, ready := h.bundle()
+	if !ready {
+		return nil, problem
+	}
+	if err := h.source.EnsureBundle(ctx, namespace, data); err != nil {
+		return nil, fmt.Errorf("%w; writing it: %v", problem, err)
+	}
+	// Read it back: another writer may have created it first.
+	if bundle, found, err = h.source.Bundle(ctx, namespace); err != nil {
+		return nil, err
+	}
+	if problem := h.bundleProblem(namespace, bundle, found); problem != nil {
+		return nil, problem
+	}
+	return bundle, nil
+}
+
+func (h *Handler) bundleProblem(namespace string, bundle []byte, found bool) error {
 	if !found {
-		return Result{}, fmt.Errorf("no ConfigMap %s with key %s in namespace %s", h.settings.BundleConfigMap, h.settings.BundleKey, namespace)
+		return fmt.Errorf("no ConfigMap %s with key %s in namespace %s", h.settings.BundleConfigMap, h.settings.BundleKey, namespace)
 	}
 	if err := h.checkRoots(bundle); err != nil {
-		return Result{}, fmt.Errorf("ConfigMap %s in namespace %s: %w", h.settings.BundleConfigMap, namespace, err)
+		return fmt.Errorf("ConfigMap %s in namespace %s: %w", h.settings.BundleConfigMap, namespace, err)
 	}
-	return Prepare(pod, sel, bundle, nsAnnotations, h.settings), nil
+	return nil
 }
 
 // checkRoots refuses a bundle that lacks a root the gateway signs with or will sign with.
