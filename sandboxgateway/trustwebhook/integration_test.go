@@ -154,7 +154,7 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 	roots, err := trustbundle.ParseRoots([]byte(gateway.PEM))
 	require.NoError(t, err)
 	marker := strings.Split(gateway.PEM, "\n")[1]
-	for _, ns := range []string{"team", "nobundle"} {
+	for _, ns := range []string{"team", "nobundle", "labelled"} {
 		_, err := admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{"sandbox-test": "true"}}}, metav1.CreateOptions{})
 		require.NoError(t, err)
 	}
@@ -166,7 +166,7 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 	// The source reads as the operator, under the RBAC the chart grants.
 	asOperator := rest.CopyConfig(cfg)
 	asOperator.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + itOperatorNS + ":operator"}
-	settings := Settings{BundleConfigMap: "sandbox-gateway-trust", BundleKey: "ca.crt", InitImage: itInitImage, GatewayPort: 18443}
+	settings := Settings{BundleConfigMap: "sandbox-gateway-trust", BundleKey: "ca.crt", InitImage: itInitImage, GatewayPort: 18443, Namespace: itOperatorNS}
 	source := NewClusterSource(kubernetes.NewForConfigOrDie(asOperator), dynamic.NewForConfigOrDie(asOperator), settings.BundleConfigMap, settings.BundleKey, 0)
 	source.Start(ctx)
 	require.Eventually(t, source.Synced, time.Minute, 100*time.Millisecond, "informers sync under the chart's RBAC")
@@ -174,7 +174,11 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 
 	istio := &recorder{seen: map[string]map[string]string{}}
 	mux := http.NewServeMux()
-	mux.Handle(Path, NewHandler(settings, source))
+	// Wired as in main.go: the handler writes a missing bundle, as the operator, under the chart's RBAC.
+	required := []string{trustbundle.Fingerprint(roots[0])}
+	mux.Handle(Path, NewHandler(settings, source).
+		RequireRoots(func() ([]string, bool) { return required, true }).
+		WriteBundle(func() ([]byte, bool) { return []byte(gateway.PEM), true }))
 	mux.Handle("/istio", istio)
 	cert, err := tls.X509KeyPair([]byte(serving.PEM), testca.KeyPEM(t, serving))
 	require.NoError(t, err)
@@ -206,7 +210,7 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 			Rules:                   []admissionregistrationv1.RuleWithOperations{{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create}, Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}}},
 			NamespaceSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"sandbox-test": "true"}},
 			FailurePolicy:           ptr.To(admissionregistrationv1.Ignore),
-			SideEffects:             ptr.To(admissionregistrationv1.SideEffectClassNone),
+			SideEffects:             ptr.To(admissionregistrationv1.SideEffectClassNoneOnDryRun),
 			ReinvocationPolicy:      ptr.To(reinvoke),
 			AdmissionReviewVersions: []string{"v1"},
 			TimeoutSeconds:          ptr.To(int32(5)),
@@ -271,9 +275,22 @@ func TestIntegrationTrustWebhook(t *testing.T) {
 		assert.Empty(t, web.Spec.InitContainers, "a pod no policy selects is unchanged")
 		assert.NotContains(t, web.Annotations, PreparedAnnotation)
 
-		missing := createPod(t, ctx, admin, "nobundle", "agent", map[string]string{"app": "agent", "case": "nobundle"}, marker)
-		assert.Empty(t, missing.Spec.InitContainers, "no bundle in the namespace: left unprepared")
-		assert.NotContains(t, missing.Annotations, PreparedAnnotation)
+		// No bundle in the namespace: the webhook writes it as the operator, then prepares the pod.
+		for _, c := range []struct{ ns, why string }{
+			{"nobundle", "a policy with an http section selects it"},
+			{"labelled", "the sandbox label alone, with no policy"},
+		} {
+			labels := map[string]string{"app": "agent", "case": c.ns}
+			if c.ns == "labelled" {
+				labels = map[string]string{SandboxLabel: SandboxLabelValue, "case": c.ns}
+			}
+			first := createPod(t, ctx, admin, c.ns, "agent", labels, marker)
+			assert.Equal(t, trustbundle.PreparedValue(roots), first.Annotations[PreparedAnnotation], c.why)
+			cm, err := admin.CoreV1().ConfigMaps(c.ns).Get(ctx, "sandbox-gateway-trust", metav1.GetOptions{})
+			require.NoError(t, err, "the webhook wrote the bundle (%s)", c.why)
+			assert.Equal(t, "true", cm.Labels[ManagedLabel])
+			assert.Contains(t, waitForLogs(t, ctx, admin, c.ns, "agent", "app", "gateway root found"), "gateway root found")
+		}
 
 		got, err := admin.CoreV1().Pods("team").Get(ctx, early.Name, metav1.GetOptions{})
 		require.NoError(t, err)
@@ -424,7 +441,8 @@ func seedRBAC(t *testing.T, ctx context.Context, admin kubernetes.Interface) {
 	_, err = admin.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "operator-sandbox-trust"}, Rules: []rbacv1.PolicyRule{
 		{APIGroups: []string{"kubescape.io"}, Resources: []string{"sandboxpolicies", "clustersandboxpolicies"}, Verbs: []string{"get", "list", "watch"}},
 		{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get", "list", "watch"}},
-		{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{"sandbox-gateway-trust"}, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{"sandbox-gateway-trust"}, Verbs: []string{"get", "list", "watch", "update"}},
+		{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"create"}},
 		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list", "watch"}},
 		{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create", "patch"}},
 	}}, metav1.CreateOptions{})

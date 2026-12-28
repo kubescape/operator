@@ -33,7 +33,10 @@ The webhook prepares a pod at creation in two cases:
   in observe-only mode when no policy has an `http` section. A gateway rule
   added later applies with no restart. The label does not prepare a pod that
   the gateway cannot serve: a pod on the host network, and a pod in
-  `kube-system` or in the operator's own namespace.
+  `kube-system` or in the operator's own namespace. When the policy cache has
+  not synced yet (for example just after an operator restart) or the pod's
+  namespace cannot be read, a labelled pod is left unprepared and its creator
+  gets an admission warning. A pod without the label gets no warning then.
 - An active `SandboxPolicy` (same namespace) or `ClusterSandboxPolicy` (by
   namespace selector) with an `http` section selects it: `spec.mode` is not
   `off`, the pod selector matches, and at least one of the pod's containers
@@ -291,8 +294,12 @@ name and create on ConfigMaps (the bundle sync and the webhook); create on event
   `sandbox-trust-init` image. It checks that a prepared pod's container finds
   the gateway root in `SSL_CERT_FILE` and a trust store, that the injector sees
   the exclusion with the shipped configuration name and misses it with a name
-  that sorts after its own, and that unselected pods, pods in a namespace
-  without the bundle and pods created before their policy are left unchanged.
+  that sorts after its own, and that unselected pods and pods created before
+  their policy are left unchanged. The handler is wired as in `main.go`: in a
+  namespace without the bundle, a pod that an `http` policy selects and a pod
+  with only the sandbox label are prepared, after the webhook writes the bundle
+  as the operator under the chart's RBAC (update on the bundle's name, create on
+  ConfigMaps).
   It checks that a reinvocation returns no warning, and that a pod with a
   forged init container and annotation gets the webhook's own and starts
   with the gateway root.

@@ -259,3 +259,30 @@ func TestEnsureBundleRechecksAfterAConflict(t *testing.T) {
 		assert.Equal(t, []string{"get", "update", "get", "update"}, calls)
 	})
 }
+
+// A pod with the sandbox label that cannot be prepared because the caches or the namespace cannot be read gets a
+// warning; a pod without the label does not, as before.
+func TestSandboxLabelWarnsWhenTheCachesCannotAnswer(t *testing.T) {
+	t.Parallel()
+	settings := testSettings
+	settings.Namespace = operatorNamespace
+	for name, src := range map[string]fakeSource{
+		"caches not synced":   {synced: false},
+		"namespace not found": {synced: true, selErr: errors.New("reading namespace sandboxed: not found")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := NewHandler(settings, src)
+			labelled := testPod(corev1.Container{Name: "app", Image: "agent:1"})
+			labelled.Namespace, labelled.Labels = "sandboxed", map[string]string{SandboxLabel: SandboxLabelValue}
+			resp := reviewIn(t, h, "sandboxed", labelled, false)
+			assert.Nil(t, resp.Patch)
+			require.Len(t, resp.Warnings, 1, "the creator of a sandboxed pod is told")
+			assert.Contains(t, resp.Warnings[0], "pod not prepared")
+
+			plain := testPod(corev1.Container{Name: "app", Image: "agent:1"})
+			plain.Namespace = "sandboxed"
+			assert.Empty(t, reviewIn(t, h, "sandboxed", plain, false).Warnings, "no warning before a policy selects the pod")
+		})
+	}
+}

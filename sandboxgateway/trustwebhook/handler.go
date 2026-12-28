@@ -23,6 +23,9 @@ const Path = "/mutate/sandbox-gateway-trust"
 
 var errNoSelection = errors.New("cannot tell which policies select the pod")
 
+// errSandboxedNotSelected is errNoSelection for a pod with the sandbox label: its creator gets a warning.
+var errSandboxedNotSelected = errors.New("sandboxed pod: cannot read the policies or the namespace")
+
 // maxReviewBytes bounds a review body; a pod creation carries one object.
 const maxReviewBytes = 16 << 20
 
@@ -154,14 +157,20 @@ func (h *Handler) stripForged(pod *corev1.Pod, resp *admissionv1.AdmissionRespon
 }
 
 func (h *Handler) prepare(ctx context.Context, namespace string, pod *corev1.Pod, dryRun bool) (Result, error) {
+	// A sandboxed pod is selected by its label, so its creator gets the warning even before the caches answer.
+	sandboxed := h.sandboxed(namespace, pod)
+	noSelection := errNoSelection
+	if sandboxed {
+		noSelection = errSandboxedNotSelected
+	}
 	if !h.source.Synced() {
-		return Result{}, fmt.Errorf("%w: policy cache has not synced", errNoSelection)
+		return Result{}, fmt.Errorf("%w: policy cache has not synced", noSelection)
 	}
 	sel, nsAnnotations, err := h.source.Select(ctx, namespace, pod.Labels)
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: %v", errNoSelection, err)
+		return Result{}, fmt.Errorf("%w: %v", noSelection, err)
 	}
-	if h.sandboxed(namespace, pod) {
+	if sandboxed {
 		// A sandboxed pod is prepared with or without a policy, so a gateway rule added later needs no restart.
 		sel.AllRegular = true
 	}
