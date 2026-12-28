@@ -144,28 +144,29 @@ func reconcileRegistryRequestConfigMap(ctx context.Context, k8sAPI *k8sinterface
 	}
 
 	existingAnnotation := strings.TrimSpace(cm.Annotations[utils.RegistryGUIDAnnotation])
-	guid := existingAnnotation
-	if guid == "" {
-		regInfo, ok := cmd.Args[armotypes.RegistryInfoArgKey].(map[string]interface{})
-		if !ok || regInfo == nil {
-			return nil
-		}
-		regInfoBytes, err := json.Marshal(regInfo)
-		if err != nil {
-			return nil
-		}
-		imageRegistry, err := safeUnmarshalRegistry(regInfoBytes)
-		if err != nil || imageRegistry == nil || imageRegistry.GetBase() == nil {
-			return nil
-		}
-		guid = strings.TrimSpace(imageRegistry.GetBase().GUID)
-		if guid == "" {
-			return nil
+	payloadGUID := ""
+	if regInfo, ok := cmd.Args[armotypes.RegistryInfoArgKey].(map[string]interface{}); ok && regInfo != nil {
+		if regInfoBytes, err := json.Marshal(regInfo); err == nil {
+			if imageRegistry, err := safeUnmarshalRegistry(regInfoBytes); err == nil && imageRegistry != nil && imageRegistry.GetBase() != nil {
+				payloadGUID = strings.TrimSpace(imageRegistry.GetBase().GUID)
+			}
 		}
 	}
 
+	// If registryInfo-v1 parses cleanly with a non-empty GUID, prefer it over a
+	// stale annotation left behind by an older watcher's in-place body update.
+	// When registryInfo-v1 is missing/malformed, keep the existing annotation so
+	// a corrupted payload cannot erase an already-verified identity.
+	guid := payloadGUID
+	if guid == "" {
+		guid = existingAnnotation
+	}
+	if guid == "" {
+		return nil
+	}
+
 	changed := false
-	if existingAnnotation == "" {
+	if existingAnnotation != guid {
 		if cm.Annotations == nil {
 			cm.Annotations = map[string]string{}
 		}
@@ -173,7 +174,7 @@ func reconcileRegistryRequestConfigMap(ctx context.Context, k8sAPI *k8sinterface
 		changed = true
 	}
 
-	if existingArg, ok := cmd.Args[identifiers.AttributeRegistryID].(string); !ok || strings.TrimSpace(existingArg) == "" {
+	if existingArg, ok := cmd.Args[identifiers.AttributeRegistryID].(string); !ok || strings.TrimSpace(existingArg) != guid {
 		cmd.Args[identifiers.AttributeRegistryID] = guid
 		updatedBody, err := json.Marshal(commands)
 		if err != nil {

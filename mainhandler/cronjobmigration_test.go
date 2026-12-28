@@ -391,6 +391,7 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 	missingProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-missing-provider")
 	unsupportedProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-unsupported-provider")
 	whitespaceProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-ws-provider")
+	staleAnnotationSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-stale-annotation")
 	annotatedSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-annotated")
 
 	validCmds := apis.Commands{
@@ -495,6 +496,28 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 		ObjectMeta: metav1.ObjectMeta{Name: "reg-ws-provider", Namespace: "kubescape"},
 		Data:       map[string]string{armotypes.RegistryCommandBody: string(whitespaceProviderBody)},
 	}
+	staleAnnotationBody, err := json.Marshal(apis.Commands{
+		Commands: []apis.Command{{
+			CommandName: apis.TypeScanRegistryV2,
+			Args: map[string]interface{}{
+				armotypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider":     armotypes.AWS,
+					"guid":         "guid-new-owner",
+					"resourceName": "reg-stale-annotation",
+				},
+				armotypes.RegistrySecretNameArgKey: "reg-stale-annotation",
+			},
+		}},
+	})
+	require.NoError(t, err)
+	cmStaleAnnotation := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "reg-stale-annotation",
+			Namespace:   "kubescape",
+			Annotations: map[string]string{utils.RegistryGUIDAnnotation: "guid-old-owner"},
+		},
+		Data: map[string]string{armotypes.RegistryCommandBody: string(staleAnnotationBody)},
+	}
 	cmAnnotated := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "reg-annotated",
@@ -511,12 +534,14 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 		missingProviderSchedule,
 		unsupportedProviderSchedule,
 		whitespaceProviderSchedule,
+		staleAnnotationSchedule,
 		annotatedSchedule,
 		cmA,
 		cmMalformed,
 		cmMissingProvider,
 		cmUnsupportedProvider,
 		cmWhitespaceProvider,
+		cmStaleAnnotation,
 		cmAnnotated,
 	)
 
@@ -539,6 +564,16 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 		require.NoError(t, err)
 		assert.Empty(t, got.Annotations[utils.RegistryGUIDAnnotation], name)
 	}
+
+	// Stale annotation left by an older watcher's in-place body rewrite is
+	// reconciled to match the valid registryInfo-v1 GUID.
+	gotStale, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-stale-annotation", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "guid-new-owner", gotStale.Annotations[utils.RegistryGUIDAnnotation])
+	var parsedStale apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(gotStale.Data[armotypes.RegistryCommandBody]), &parsedStale))
+	require.Len(t, parsedStale.Commands, 1)
+	assert.Equal(t, "guid-new-owner", parsedStale.Commands[0].Args[identifiers.AttributeRegistryID])
 
 	// Already-annotated schedule keeps its verified GUID even when registryInfo is corrupted.
 	gotAnnotated, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-annotated", metav1.GetOptions{})
