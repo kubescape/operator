@@ -133,6 +133,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 			Args: map[string]interface{}{
 				utils.ArgsName:      "replicaset-nginx-6ccd565b7d",
 				utils.ArgsNamespace: "systest-ns-rarz",
+				utils.ArgsKind:      "",
 			},
 		},
 		{
@@ -141,6 +142,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 			Args: map[string]interface{}{
 				utils.ArgsName:      "replicaset-nginx-7584b6f84c",
 				utils.ArgsNamespace: "systest-ns-rarz",
+				utils.ArgsKind:      "",
 			},
 		},
 		{
@@ -149,6 +151,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 			Args: map[string]interface{}{
 				utils.ArgsName:      "workflow-foo2-2747274700",
 				utils.ArgsNamespace: "systest-ns-rarz",
+				utils.ArgsKind:      "Pod",
 				utils.ArgsPod: &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "foo2-2747274700",

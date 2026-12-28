@@ -354,9 +354,7 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 	// kubevuln pulls the image when it has no SBOM of it, so it needs the credentials of the
 	// registry scan secrets too. It uses the first entry for a registry: the pull secrets
 	// stay in front. A host has no image to pull.
-	relatedKind, _ := actionHandler.sessionObj.Command.Args[utils.ArgsKind].(string)
-	_, isHostWlid := utils.HostNodeFromWlid(actionHandler.wlid)
-	isHost := isHostWlid && pod == nil && (relatedKind == "" || relatedKind == "Node")
+	isHost := utils.IsHostContainerProfileArgs(actionHandler.wlid, actionHandler.sessionObj.Command.Args, pod != nil)
 	if !isHost {
 		imageScanConfig, err := getImageScanConfig(actionHandler.k8sAPI, actionHandler.config.Namespace(), nil, "")
 		if err != nil {
