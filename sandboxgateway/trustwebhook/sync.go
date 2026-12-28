@@ -17,17 +17,30 @@ import (
 // ManagedLabel marks the bundle ConfigMaps the operator writes.
 const ManagedLabel = "sandbox.kubescape.io/gateway-trust-bundle"
 
-// CoveredNamespaces are the namespaces an active policy with an http section may select pods in, sorted.
+// CoveredNamespaces are the namespaces an active policy with an http section may select pods in, and those
+// with a bundle the operator wrote (the webhook writes one for the first sandboxed pod), sorted.
 func (s *ClusterSource) CoveredNamespaces() ([]string, error) {
 	all, err := s.namespaces.List(labels.Everything())
 	if err != nil {
 		return nil, err
+	}
+	cms, err := s.configMaps.List(labels.SelectorFromSet(labels.Set{ManagedLabel: "true"}))
+	if err != nil {
+		return nil, err
+	}
+	written := map[string]bool{}
+	for _, cm := range cms {
+		written[cm.Namespace] = true
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []string
 	for _, ns := range all {
 		if ns.DeletionTimestamp != nil {
+			continue
+		}
+		if written[ns.Name] {
+			out = append(out, ns.Name)
 			continue
 		}
 		for _, p := range s.policies {

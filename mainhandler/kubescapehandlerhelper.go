@@ -1,7 +1,6 @@
 package mainhandler
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,8 +18,6 @@ import (
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
 	v1 "k8s.io/api/batch/v1"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
@@ -147,23 +144,8 @@ func getKubescapeRequest(args map[string]interface{}, defaultFrameworks []string
 }
 
 func setCronJobTemplate(jobTemplateObj *v1.CronJob, name, schedule, jobID, targetName string, targetType utilsapisv1.NotificationPolicyKind, hostScanner *bool) {
+	setCronJobNameAndSchedule(jobTemplateObj, name, schedule)
 
-	jobTemplateObj.Name = name
-	if schedule != "" {
-		jobTemplateObj.Spec.Schedule = schedule
-	}
-
-	// update volume name
-	for i, v := range jobTemplateObj.Spec.JobTemplate.Spec.Template.Spec.Volumes {
-		if v.Name == requestVolumeName {
-			jobTemplateObj.Spec.JobTemplate.Spec.Template.Spec.Volumes[i].ConfigMap.Name = name
-		}
-	}
-
-	// add annotations
-	if jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations == nil {
-		jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations = make(map[string]string)
-	}
 	jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations[armotypes.CronJobTemplateAnnotationArmoJobIDKeyDeprecated] = jobID // deprecated
 	if targetType != "" {
 		jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations[strings.ToLower(fmt.Sprintf("armo.%s", targetType))] = targetName
@@ -171,37 +153,14 @@ func setCronJobTemplate(jobTemplateObj *v1.CronJob, name, schedule, jobID, targe
 	if hostScanner != nil {
 		jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations[armotypes.CronJobTemplateAnnotationHostScannerKey] = boolutils.BoolPointerToString(hostScanner)
 	}
-
-	// add annotations
-	if jobTemplateObj.ObjectMeta.Labels == nil {
-		jobTemplateObj.ObjectMeta.Labels = make(map[string]string)
-	}
-	jobTemplateObj.ObjectMeta.Labels["app"] = name
-
 }
 
 func createTriggerRequestConfigMap(k8sAPI *k8sinterface.KubernetesApi, namespace string, name string, req *utilsmetav1.PostScanRequest) error {
-	// create config map
-	configMap := corev1.ConfigMap{}
-	configMap.Name = name
-	if configMap.Labels == nil {
-		configMap.Labels = make(map[string]string)
-	}
-	configMap.Labels["app"] = name
-
-	if configMap.Data == nil {
-		configMap.Data = make(map[string]string)
-	}
 	command, err := wrapRequestWithCommand(req)
 	if err != nil {
 		return err
 	}
-
-	configMap.Data["request-body.json"] = string(command)
-	if _, err := k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Create(context.Background(), &configMap, metav1.CreateOptions{}); err != nil {
-		return err
-	}
-	return nil
+	return createRequestConfigMap(k8sAPI, namespace, name, command)
 }
 
 func combineKubescapeCMDArgsWithFrameworkName(frameworkName string, currentArgs []string) []string {

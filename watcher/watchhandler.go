@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/goradd/maps"
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -33,13 +34,14 @@ type WatchHandler struct {
 	ImageToContainerData maps.SafeMap[string, utils.ContainerData] // map of <hash> : <container data>
 	SlugToImageID        maps.SafeMap[string, string]              // map of <Slug> : string <image ID>
 	WlidAndImageID       mapset.Set[string]                        // set of <wlid+imageID>
-	sbomRetryAttempts    maps.SafeMap[string, int]                 // map of <SBOM key> : retry attempts so far
+	sbomRetryAttempts    maps.SafeMap[string, *sbomRetry]          // active Wlid timer per SBOM key
 	storageClient        kssc.Interface
 	cfg                  config.IConfig
 	k8sAPI               *k8sinterface.KubernetesApi
 	eventQueue           *CooldownQueue
-	sbomObserver         SBOMObserver // also told about SBOMWatch's events, when set
-	imageScansDisabled   bool         // SBOMWatch sends no scan commands (kubevuln is off)
+	sbomObserver         SBOMObserver           // also told about SBOMWatch's events, when set
+	imageScansDisabled   bool                   // SBOMWatch sends no scan commands (kubevuln is off)
+	podWatchBackOff      func() backoff.BackOff // retry policy of the pod watch; newBackOff when nil
 }
 
 // SBOMObserver is told about the pod and SBOM events SBOMWatch receives, such

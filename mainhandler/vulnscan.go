@@ -141,11 +141,11 @@ func (actionHandler *ActionHandler) scanRegistriesV2AndUpdateStatus(ctx context.
 	scanTime := time.Now()
 	imageRegistry, err := actionHandler.loadRegistryFromSessionObj()
 	if err != nil {
-		// Scheduled registry scans have no parent OperatorCommand to patch. Use
-		// the registry identity carried alongside the command so a malformed
-		// scan payload still produces a durable failure status.
-		if guid, ok := actionHandler.standaloneRegistryGUID(); ok {
-			actionHandler.exporter.SendRegistryStatus(guid, apitypes.Failed, err.Error(), scanTime)
+		// Scheduled registry scans have no parent OperatorCommand to patch. Only
+		// emit a Failed status when the registry identity is verified against
+		// the schedule's operator-managed request ConfigMap annotation.
+		if guid, ok := actionHandler.verifiedStandaloneRegistryGUID(ctx); ok {
+			actionHandler.exporter.SendRegistryStatus(ctx, guid, apitypes.Failed, err.Error(), scanTime)
 		}
 		return fmt.Errorf("failed to load registry from sessionObj: %w", err)
 	}
@@ -153,14 +153,14 @@ func (actionHandler *ActionHandler) scanRegistriesV2AndUpdateStatus(ctx context.
 	err = actionHandler.scanRegistriesV2(ctx, imageRegistry)
 	if err != nil {
 		if err.Error() == noImagesToScanError { // nothing to scan
-			actionHandler.exporter.SendRegistryStatus(imageRegistry.GetBase().GUID, apitypes.Completed, "", scanTime)
+			actionHandler.exporter.SendRegistryStatus(ctx, imageRegistry.GetBase().GUID, apitypes.Completed, "", scanTime)
 			return nil
 		}
-		actionHandler.exporter.SendRegistryStatus(imageRegistry.GetBase().GUID, apitypes.Failed, err.Error(), scanTime)
+		actionHandler.exporter.SendRegistryStatus(ctx, imageRegistry.GetBase().GUID, apitypes.Failed, err.Error(), scanTime)
 		return err
 	}
 
-	actionHandler.exporter.SendRegistryStatus(imageRegistry.GetBase().GUID, apitypes.InProgress, "", scanTime)
+	actionHandler.exporter.SendRegistryStatus(ctx, imageRegistry.GetBase().GUID, apitypes.InProgress, "", scanTime)
 	return nil
 }
 
@@ -247,19 +247,35 @@ func (actionHandler *ActionHandler) loadRegistrySecret(ctx context.Context, imag
 	return nil
 }
 
-// standaloneRegistryGUID returns the registry identity carried independently
-// of registryInfo-v1. Scheduled scans include it when generating the command,
-// so a malformed registryInfo payload can still be reported against the right
-// registry. Invalid identities are ignored rather than guessed.
-func (actionHandler *ActionHandler) standaloneRegistryGUID() (string, bool) {
-	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil {
+// verifiedStandaloneRegistryGUID resolves a scheduled scan's registry identity
+// from the operator-managed request ConfigMap annotation identified by
+// registrySecretName. Caller-supplied AttributeRegistryID values are never
+// trusted on their own: when present they must match the ConfigMap annotation
+// exactly, or the fallback is rejected.
+func (actionHandler *ActionHandler) verifiedStandaloneRegistryGUID(ctx context.Context) (string, bool) {
+	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil ||
+		actionHandler.k8sAPI == nil || actionHandler.k8sAPI.KubernetesClient == nil {
 		return "", false
 	}
-	guid, ok := actionHandler.sessionObj.Command.Args[identifiers.AttributeRegistryID].(string)
-	if !ok || strings.TrimSpace(guid) == "" {
+	secretName, ok := actionHandler.sessionObj.Command.Args[apitypes.RegistrySecretNameArgKey].(string)
+	if !ok || strings.TrimSpace(secretName) == "" {
 		return "", false
 	}
-	return guid, true
+	cm, err := actionHandler.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(actionHandler.config.Namespace()).Get(ctx, secretName, metav1.GetOptions{})
+	if err != nil {
+		return "", false
+	}
+	trustedGUID := strings.TrimSpace(cm.Annotations[utils.RegistryGUIDAnnotation])
+	if trustedGUID == "" {
+		return "", false
+	}
+	if rawArg, present := actionHandler.sessionObj.Command.Args[identifiers.AttributeRegistryID]; present {
+		argGUID, ok := rawArg.(string)
+		if !ok || strings.TrimSpace(argGUID) != trustedGUID {
+			return "", false
+		}
+	}
+	return trustedGUID, true
 }
 
 func (actionHandler *ActionHandler) loadRegistryFromSessionObj() (apitypes.ContainerImageRegistry, error) {
@@ -343,7 +359,8 @@ func (actionHandler *ActionHandler) scanImage(ctx context.Context) error {
 	span.AddEvent("scanning", trace.WithAttributes(attribute.String("wlid", actionHandler.wlid)))
 	cmd := actionHandler.getImageScanCommand(containerData, imageScanConfig)
 
-	if err := sendCommandToScanner(ctx, actionHandler.config, cmd, actionHandler.sessionObj.Command.CommandName); err != nil {
+	actionHandler.imageScanSubmitted, err = sendCommandToScanner(ctx, actionHandler.config, cmd, actionHandler.sessionObj.Command.CommandName)
+	if err != nil {
 		return fmt.Errorf("failed to send command to scanner: %w", err)
 	}
 	return nil
@@ -371,6 +388,19 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 			authConfigs = append(authConfigs, secrets[i]...)
 		}
 	}
+	// kubevuln pulls the image when it has no SBOM of it, so it needs the credentials of the
+	// registry scan secrets too. It uses the first entry for a registry: the pull secrets
+	// stay in front. A host has no image to pull.
+	relatedKind, _ := actionHandler.sessionObj.Command.Args[utils.ArgsKind].(string)
+	_, isHostWlid := utils.HostNodeFromWlid(actionHandler.wlid)
+	isHost := isHostWlid && pod == nil && (relatedKind == "" || relatedKind == "Node")
+	if !isHost {
+		imageScanConfig, err := getImageScanConfig(actionHandler.k8sAPI, actionHandler.config.Namespace(), nil, "")
+		if err != nil {
+			return fmt.Errorf("failed to get registry scan credentials: %w", err)
+		}
+		authConfigs = append(authConfigs, imageScanConfig.authConfigs...)
+	}
 
 	span.AddEvent("scanning", trace.WithAttributes(attribute.String("wlid", actionHandler.wlid)))
 	cmd := &apis.WebsocketScanCommand{
@@ -386,7 +416,10 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 
 	prepareSessionChain(actionHandler.sessionObj, cmd, actionHandler)
 
-	if err := sendCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile); err != nil {
+	if pod != nil && pod.Namespace != "" && actionHandler.config.SkipNamespace(pod.Namespace) {
+		return nil
+	}
+	if _, err := dispatchCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile, isHost); err != nil {
 		return fmt.Errorf("failed to send command to scanner: %w", err)
 	}
 	return nil
@@ -571,18 +604,28 @@ func sendWorkloadToCVEScan(ctx context.Context, config config.IConfig, websocket
 	return sendWorkloadWithCredentials(ctx, getVulnScanURL(config), websocketScanCommand)
 }
 
-func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType) error {
+// sendCommandToScanner reports whether the scanner accepted the command.
+// A filtered namespace is skipped without an error.
+func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType) (bool, error) {
+	return dispatchCommandToScanner(ctx, config, webSocketScanCommand, command, command == apis.TypeScanApplicationProfile)
+}
+
+func dispatchCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType, allowHostExemption bool) (bool, error) {
 	// Check at dispatch as a request may have waited in a worker queue while
 	// the namespace filters changed. SBOM storage namespaces are not workload namespaces.
 	namespace := pkgwlid.GetNamespaceFromWlid(webSocketScanCommand.Wlid)
 	if command == apis.TypeScanApplicationProfile {
 		targetNamespace, _ := webSocketScanCommand.Args[utils.ArgsNamespace].(string)
-		if filterNamespace := utils.ContainerProfileFilterNamespace(webSocketScanCommand.Wlid, targetNamespace); filterNamespace != "" {
-			namespace = filterNamespace
+		if allowHostExemption {
+			if filterNamespace := utils.ContainerProfileFilterNamespace(webSocketScanCommand.Wlid, targetNamespace); filterNamespace != "" {
+				namespace = filterNamespace
+			}
+		} else if targetNamespace != "" {
+			namespace = targetNamespace
 		}
 	}
 	if namespace != "" && config.SkipNamespace(namespace) {
-		return nil
+		return false, nil
 	}
 	var err error
 	switch command {
@@ -593,7 +636,7 @@ func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketS
 	default:
 		err = fmt.Errorf("unknown command: %s", command)
 	}
-	return err
+	return err == nil, err
 }
 
 func normalizeReference(ref string) string {

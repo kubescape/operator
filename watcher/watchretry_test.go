@@ -204,3 +204,41 @@ func TestCommandWatchRetryResumesWhereItLeftOff(t *testing.T) {
 	_, version = watches.next(t)
 	assert.Equal(t, "", version)
 }
+
+func TestWatchRetry_SkipsNonPodOrNilObject(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{ClusterName: "test"}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+	k8sClient := k8sfake.NewSimpleClientset()
+	watches := newScriptedWatches()
+	k8sClient.PrependWatchReactor("pods", watches.react)
+	wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sClient), kssfake.NewSimpleClientset(), NewCooldownQueueWithParams(10*time.Millisecond, 10*time.Millisecond))
+
+	go wh.watchRetry(context.Background(), metav1.ListOptions{Watch: true})
+
+	first, _ := watches.next(t)
+	// Non-Pod, literal nil, and typed-nil Pod objects must not panic watchRetry or ResumeFrom.
+	first.Action(watch.Added, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cm", Namespace: "default"}})
+	first.Action(watch.Added, nil)
+	first.Action(watch.Added, (*corev1.Pod)(nil))
+
+	// A subsequent valid Pod must still be enqueued.
+	expectedPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "valid-pod", Namespace: "default", ResourceVersion: "10"}}
+	first.Add(expectedPod)
+
+	select {
+	case got := <-wh.eventQueue.ResultChan:
+		gotPod, ok := got.Object.(*corev1.Pod)
+		require.True(t, ok)
+		assert.Equal(t, "valid-pod", gotPod.Name)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for valid pod event after non-pod event")
+	}
+
+	// Valid bookmark must still update the resume ResourceVersion.
+	first.Action(watch.Bookmark, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "11"}})
+	first.Stop()
+	_, version := watches.next(t)
+	assert.Equal(t, "11", version)
+}

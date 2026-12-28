@@ -35,6 +35,7 @@ const ArgsPod = "pod"
 const ArgsContainerData = "containerData"
 const ArgsName = "name"
 const ArgsNamespace = "namespace"
+const ArgsKind = "kind"
 const dockerPullableURN = "docker-pullable://"
 
 const CommandScanContainerProfile = "scanContainerProfile"

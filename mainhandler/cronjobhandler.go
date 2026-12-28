@@ -82,27 +82,25 @@ func getJobParams(command *armoapi.Command) *armoapi.CronJobParams {
 }
 
 func createConfigMapForTriggerRequest(k8sAPI *k8sinterface.KubernetesApi, namespace string, name string, req *armoapi.Commands) error {
-	// create config map
-	configMap := corev1.ConfigMap{}
-	configMap.Name = name
-	if configMap.Labels == nil {
-		configMap.Labels = make(map[string]string)
-	}
-	configMap.Labels["app"] = name
-
-	if configMap.Data == nil {
-		configMap.Data = make(map[string]string)
-	}
 	reqByte, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
+	return createRequestConfigMap(k8sAPI, namespace, name, reqByte)
+}
 
-	configMap.Data[requestBodyFile] = string(reqByte)
-	if _, err := k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Create(context.Background(), &configMap, metav1.CreateOptions{}); err != nil {
-		return err
+// createRequestConfigMap creates the ConfigMap a scheduled scan's CronJob mounts
+// to read its request body from.
+func createRequestConfigMap(k8sAPI *k8sinterface.KubernetesApi, namespace string, name string, body []byte) error {
+	configMap := corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: map[string]string{"app": name},
+		},
+		Data: map[string]string{requestBodyFile: string(body)},
 	}
-	return nil
+	_, err := k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Create(context.Background(), &configMap, metav1.CreateOptions{})
+	return err
 }
 
 // cleanUpRequestConfigMap removes the request ConfigMap of a CronJob whose
@@ -136,7 +134,16 @@ func createRejected(err error) bool {
 }
 
 func setCronJobForTriggerRequest(jobTemplateObj *v1.CronJob, name, schedule, jobID string) {
+	setCronJobNameAndSchedule(jobTemplateObj, name, schedule)
 
+	jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations[armotypes.CronJobTemplateAnnotationArmoCloudJobIDKeyDeprecated] = jobID // deprecated
+	jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations[armotypes.CronJobTemplateAnnotationJobIDKey] = jobID
+}
+
+// setCronJobNameAndSchedule names the CronJob and points it at the request
+// ConfigMap of the same name. It leaves the pod template annotations non-nil, so
+// callers can add their own.
+func setCronJobNameAndSchedule(jobTemplateObj *v1.CronJob, name, schedule string) {
 	jobTemplateObj.Name = name
 	if schedule != "" {
 		jobTemplateObj.Spec.Schedule = schedule
@@ -149,17 +156,12 @@ func setCronJobForTriggerRequest(jobTemplateObj *v1.CronJob, name, schedule, job
 		}
 	}
 
-	// add annotations
 	if jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations == nil {
 		jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations = make(map[string]string)
 	}
-	jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations[armotypes.CronJobTemplateAnnotationArmoCloudJobIDKeyDeprecated] = jobID // deprecated
-	jobTemplateObj.Spec.JobTemplate.Spec.Template.Annotations[armotypes.CronJobTemplateAnnotationJobIDKey] = jobID
 
-	// add annotations
 	if jobTemplateObj.ObjectMeta.Labels == nil {
 		jobTemplateObj.ObjectMeta.Labels = make(map[string]string)
 	}
 	jobTemplateObj.ObjectMeta.Labels["app"] = name
-
 }

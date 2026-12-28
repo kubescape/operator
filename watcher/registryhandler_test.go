@@ -20,6 +20,7 @@ import (
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
+	"github.com/kubescape/operator/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -148,6 +149,38 @@ func TestGetCommandForConfigMap_IncludesStandaloneRegistryID(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(body), &commands))
 	require.Len(t, commands.Commands, 1)
 	assert.Equal(t, "reg-guid-configmap", commands.Commands[0].Args[identifiers.AttributeRegistryID])
+
+	h, _ := newRegistryHandler(t)
+	cm, err := h.generateConfigMapObject(&registry)
+	require.NoError(t, err)
+	assert.Equal(t, "reg-guid-configmap", cm.Annotations[utils.RegistryGUIDAnnotation])
+}
+
+// An update carries the whole registry, so one without a scan frequency has no schedule
+// any more, and the CronJob of the earlier schedule must not go on scanning.
+func TestUpdateRegistryWithoutScanFrequencyRemovesTheSchedule(t *testing.T) {
+	for _, withSchedule := range []bool{true, false} {
+		name := "had no schedule"
+		if withSchedule {
+			name = "had a schedule"
+		}
+		t.Run(name, func(t *testing.T) {
+			objects := append(registryObjects("registry-a", withSchedule), registryObjects("registry-b", true)...)
+			h, client := newRegistryHandler(t, objects...)
+			dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			dynamicClient.PrependReactor("patch", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, nil // the fake tracker does not support server-side apply
+			})
+			h.k8sAPI.DynamicClient = dynamicClient
+			cmd := deleteRegistryCommand(t, "registry-a") // same body, no scan frequency
+			cmd.Spec.CommandType = string(command.OperatorCommandTypeUpdateRegistry)
+
+			require.NoError(t, h.upsertRegistry(context.Background(), cmd, false))
+
+			assert.Equal(t, map[string]bool{"secret": true, "configmap": true, "job": true, "cronjob": false}, remaining(t, client, "registry-a"))
+			assert.True(t, remaining(t, client, "registry-b")["cronjob"], "another registry's schedule stays")
+		})
+	}
 }
 
 func checkRegistryCommand(t *testing.T, name string) v1alpha1.OperatorCommand {

@@ -653,3 +653,45 @@ func TestAutoscalerReloadsTemplatePublishedDuringWatchBackoff(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond)
 	t.Log("rendered node-agent:replacement without a follow-up file event")
 }
+
+// A failed lookup of the operator Deployment must neither remove the owner
+// reference of a managed DaemonSet nor be final: helm uninstall relies on it.
+func TestReconcileRecoversOwnerReferenceAfterFailedLookup(t *testing.T) {
+	const operatorName = "operator"
+	ctx := context.Background()
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: operatorName, Namespace: "kubescape", UID: "operator-uid"}}
+	a, client := coverageAutoscaler(t, coverageNode("a", "a", true), deployment)
+	a.operatorDeployment = operatorName
+	owners := func(name string) []metav1.OwnerReference {
+		ds, err := client.AppsV1().DaemonSets("kubescape").Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return ds.OwnerReferences
+	}
+
+	require.NoError(t, a.initOwnerReference(ctx))
+	require.NoError(t, a.Reconcile(ctx))
+	require.Len(t, owners("node-agent-a"), 1)
+
+	// The operator restarts and cannot read its Deployment at first.
+	a.ownerRef = nil
+	lookupFails := true
+	client.PrependReactor("get", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		if lookupFails {
+			return true, nil, errors.New("API server is not reachable")
+		}
+		return false, nil, nil
+	})
+	_, err := client.CoreV1().Nodes().Create(ctx, coverageNode("b", "b", true), metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, a.Reconcile(ctx))
+	require.Len(t, owners("node-agent-a"), 1, "the owner reference must survive the failed lookup")
+	require.Empty(t, owners("node-agent-b"))
+
+	lookupFails = false
+	require.NoError(t, a.Reconcile(ctx))
+	for _, name := range []string{"node-agent-a", "node-agent-b"} {
+		refs := owners(name)
+		require.Len(t, refs, 1, name)
+		require.Equal(t, deployment.UID, refs[0].UID, name)
+	}
+}

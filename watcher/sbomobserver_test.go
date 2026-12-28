@@ -107,12 +107,13 @@ func TestHandleSBOMEvents_TellsTheObserverOnceWhileWaitingForTheWlid(t *testing.
 		sbomRetryMaxDelay = origMax
 		sbomRetryMaxAttempts = origAttempts
 	})
-	wh := newTestHandler(t)
+	sbom := testSBOM("nginx-sbom")
+	wh := newTestHandler(t, sbom.DeepCopy())
 	observer := &recordingObserver{}
 	wh.SetSBOMObserver(observer)
 	eventQueue, _, errorCh := startHandleSBOMEvents(t, wh)
 
-	eventQueue.Enqueue(watch.Event{Type: watch.Added, Object: testSBOM("nginx-sbom")})
+	eventQueue.Enqueue(watch.Event{Type: watch.Added, Object: sbom})
 
 	select {
 	case err := <-errorCh:

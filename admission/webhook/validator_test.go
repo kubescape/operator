@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/operator/admission/rulebinding"
@@ -590,36 +591,39 @@ func (r *trackingRuleEvaluator) SetParameters(_ map[string]interface{}) {}
 func (r *trackingRuleEvaluator) GetParameters() map[string]interface{}  { return nil }
 
 func TestValidator_EvaluationAbortsWhenJobDeadlineExceeded(t *testing.T) {
-	rule := &trackingRuleEvaluator{}
-	cache := &contextCapturingCache{
-		delay: 60 * time.Millisecond,
-		rules: []rules.RuleEvaluator{rule},
-	}
-	av := newTestValidator(cache)
-	av.SetWorkerPool(1, 4)
+	synctest.Test(t, func(t *testing.T) {
+		rule := &trackingRuleEvaluator{}
+		cache := &contextCapturingCache{
+			delay: 60 * time.Millisecond,
+			rules: []rules.RuleEvaluator{rule},
+		}
+		av := newTestValidator(cache)
+		av.SetWorkerPool(1, 4)
 
-	// Deadline expires during cache lookup before rule evaluation
-	reqCtx, cancelReq := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancelReq()
+		// Deadline expires during cache lookup before rule evaluation
+		reqCtx, cancelReq := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancelReq()
 
-	workerCtx, cancelWorker := context.WithCancel(context.Background())
-	defer cancelWorker()
-	av.Start(workerCtx)
+		workerCtx, cancelWorker := context.WithCancel(context.Background())
+		defer cancelWorker()
+		av.Start(workerCtx)
 
-	attrs := newSelfTestAttributes("kubernetes-admin")
-	if err := av.Validate(reqCtx, attrs, nil); err != nil {
-		t.Fatalf("Validate returned error: %v", err)
-	}
+		attrs := newSelfTestAttributes("kubernetes-admin")
+		if err := av.Validate(reqCtx, attrs, nil); err != nil {
+			t.Fatalf("Validate returned error: %v", err)
+		}
 
-	// Wait for cache lookup and evaluation attempt to complete
-	time.Sleep(150 * time.Millisecond)
+		// Advance past the simulated cache lookup and wait for evaluation to finish.
+		time.Sleep(cache.delay)
+		synctest.Wait()
 
-	if got := cache.calls.Load(); got != 1 {
-		t.Errorf("cache calls = %d, want 1", got)
-	}
-	if got := rule.evaluated.Load(); got != 0 {
-		t.Errorf("rule evaluations = %d, want 0 (evaluation should have aborted on deadline exceeded)", got)
-	}
+		if got := cache.calls.Load(); got != 1 {
+			t.Errorf("cache calls = %d, want 1", got)
+		}
+		if got := rule.evaluated.Load(); got != 0 {
+			t.Errorf("rule evaluations = %d, want 0 (evaluation should have aborted on deadline exceeded)", got)
+		}
+	})
 }
 
 func TestValidator_EvaluationAbortsWhenWorkerLifecycleContextCanceled(t *testing.T) {

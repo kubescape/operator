@@ -133,3 +133,16 @@ func TestSetOperatorCommandStatus_MultipleErrorsFiltersNil(t *testing.T) {
 		assert.Equal(t, "only-one", status.Error.Message)
 	})
 }
+
+func TestSetOperatorCommandStatus_WithPending(t *testing.T) {
+	session, captured := newSessionWithPatchCapture(t)
+	require.NoError(t, session.SetOperatorCommandStatus(context.Background(), WithPending()))
+
+	status := decodeStatusPatch(t, *captured)
+	assert.Equal(t, "operator", status.Executer)
+	assert.True(t, status.Started)
+	assert.NotNil(t, status.StartedAt)
+	assert.False(t, status.Completed)
+	assert.Nil(t, status.CompletedAt)
+	assert.Nil(t, status.Error)
+}

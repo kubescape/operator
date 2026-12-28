@@ -2,13 +2,17 @@ package mainhandler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"testing"
 
+	"github.com/armosec/armoapi-go/apis"
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/operator/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -379,4 +383,115 @@ func TestMigrateScheduleCronJobsLeavesSchedulesWithTheTemplatePodMetadataAlone(t
 	require.NoError(t, MigrateScheduleCronJobs(context.Background(), api, "kubescape"))
 
 	assert.Empty(t, updatedNames(client))
+}
+
+func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) {
+	regSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-a")
+	malformedSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-malformed")
+	annotatedSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-annotated")
+
+	validCmds := apis.Commands{
+		Commands: []apis.Command{
+			{
+				CommandName: apis.TypeScanRegistryV2,
+				Args: map[string]interface{}{
+					armotypes.RegistryInfoArgKey: map[string]interface{}{
+						"provider":     armotypes.AWS,
+						"guid":         "guid-reg-a",
+						"resourceName": "reg-a",
+					},
+					armotypes.RegistrySecretNameArgKey: "reg-a",
+				},
+			},
+		},
+	}
+	validBody, err := json.Marshal(validCmds)
+	require.NoError(t, err)
+
+	malformedCmds := apis.Commands{
+		Commands: []apis.Command{
+			{
+				CommandName: apis.TypeScanRegistryV2,
+				Args: map[string]interface{}{
+					armotypes.RegistryInfoArgKey:       "not-a-map",
+					armotypes.RegistrySecretNameArgKey: "reg-malformed",
+				},
+			},
+		},
+	}
+	malformedBody, err := json.Marshal(malformedCmds)
+	require.NoError(t, err)
+
+	annotatedCmds := apis.Commands{
+		Commands: []apis.Command{
+			{
+				CommandName: apis.TypeScanRegistryV2,
+				Args: map[string]interface{}{
+					armotypes.RegistryInfoArgKey:       "corrupted",
+					armotypes.RegistrySecretNameArgKey: "reg-annotated",
+				},
+			},
+		},
+	}
+	annotatedBody, err := json.Marshal(annotatedCmds)
+	require.NoError(t, err)
+
+	cmA := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-a", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(validBody)},
+	}
+	cmMalformed := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-malformed", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(malformedBody)},
+	}
+	cmAnnotated := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "reg-annotated",
+			Namespace:   "kubescape",
+			Annotations: map[string]string{utils.RegistryGUIDAnnotation: "guid-reg-annotated"},
+		},
+		Data: map[string]string{armotypes.RegistryCommandBody: string(annotatedBody)},
+	}
+
+	api, client := newMigrationAPI(
+		parseTemplate(t, opsToolTemplate, "registry-scan"),
+		regSchedule,
+		malformedSchedule,
+		annotatedSchedule,
+		cmA,
+		cmMalformed,
+		cmAnnotated,
+	)
+
+	require.NoError(t, MigrateScheduleCronJobs(context.Background(), api, "kubescape"))
+
+	// Pre-upgrade valid schedule gets both annotation and standalone registryID.
+	gotA, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-a", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "guid-reg-a", gotA.Annotations[utils.RegistryGUIDAnnotation])
+	var parsedA apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(gotA.Data[armotypes.RegistryCommandBody]), &parsedA))
+	require.Len(t, parsedA.Commands, 1)
+	assert.Equal(t, "guid-reg-a", parsedA.Commands[0].Args[identifiers.AttributeRegistryID])
+
+	// Pre-upgrade malformed schedule without annotation is left untouched.
+	gotMalformed, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-malformed", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, gotMalformed.Annotations[utils.RegistryGUIDAnnotation])
+
+	// Already-annotated schedule keeps its verified GUID even when registryInfo is corrupted.
+	gotAnnotated, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-annotated", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "guid-reg-annotated", gotAnnotated.Annotations[utils.RegistryGUIDAnnotation])
+	var parsedAnnotated apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(gotAnnotated.Data[armotypes.RegistryCommandBody]), &parsedAnnotated))
+	require.Len(t, parsedAnnotated.Commands, 1)
+	assert.Equal(t, "guid-reg-annotated", parsedAnnotated.Commands[0].Args[identifiers.AttributeRegistryID])
+
+	// Re-running migration is a no-op for ConfigMaps.
+	client.ClearActions()
+	require.NoError(t, MigrateScheduleCronJobs(context.Background(), api, "kubescape"))
+	for _, action := range client.Actions() {
+		assert.NotEqual(t, "update", action.GetVerb(), "unexpected update on second migration pass: %s", action.GetResource().Resource)
+	}
 }

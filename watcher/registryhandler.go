@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/armosec/registryx/common"
@@ -20,6 +21,7 @@ import (
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/registrylisting"
+	"github.com/kubescape/operator/utils"
 	"golang.org/x/sync/errgroup"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -322,6 +324,13 @@ func (ch *RegistryCommandsHandler) upsertRegistry(ctx context.Context, cmd v1alp
 				logger.L().Error("upsertRegistry - failed to upsert job resource", helpers.Error(err))
 				return err
 			}
+			return nil
+		}
+		// No schedule: remove the CronJob that an earlier version of the registry had.
+		err := ch.k8sAPI.KubernetesClient.BatchV1().CronJobs(ch.config.Namespace()).Delete(groupCtx, registry.GetBase().ResourceName, metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationBackground)})
+		if err != nil && !apierrors.IsNotFound(err) {
+			logger.L().Error("upsertRegistry - failed to delete cron job resource", helpers.Error(err))
+			return fmt.Errorf("failed to delete cronjob %s: %w", registry.GetBase().ResourceName, err)
 		}
 		return nil
 	})
@@ -433,6 +442,9 @@ func (ch *RegistryCommandsHandler) generateConfigMapObject(registry armotypes.Co
 	configMap.APIVersion = armotypes.K8sApiVersionV1
 	configMap.Namespace = ch.config.Namespace()
 	configMap.Labels = map[string]string{"app": registry.GetBase().ResourceName}
+	if guid := strings.TrimSpace(registry.GetBase().GUID); guid != "" {
+		configMap.Annotations = map[string]string{utils.RegistryGUIDAnnotation: guid}
+	}
 	cmd, err := getCommandForConfigMap(registry, registry.GetBase().ResourceName)
 	if err != nil {
 		return nil, err

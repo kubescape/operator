@@ -37,6 +37,7 @@ The **Kubescape Operator** is the central orchestration engine for [Kubescape](h
 - [Troubleshooting](#troubleshooting)
 - [Contributing](#contributing)
 - [License](#license)
+- [Contributors](#contributors)
 
 ---
 
@@ -988,3 +989,13 @@ We welcome contributions! Please see our [Contributing Guidelines](https://githu
 Copyright 2021-2024 Kubescape Authors
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full license text.
+
+---
+
+## Contributors
+
+Thanks to everyone who has contributed to Kubescape Operator!
+
+<a href="https://github.com/kubescape/operator/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=kubescape/operator" alt="Kubescape Operator Contributors" />
+</a>

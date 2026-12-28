@@ -1,6 +1,7 @@
 package exporters
 
 import (
+	"context"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -11,7 +12,7 @@ type MockExporter struct{}
 
 var _ Exporter = (*MockExporter)(nil)
 
-func (m MockExporter) SendAdmissionAlert(_ rules.RuleFailure) {}
+func (m MockExporter) SendAdmissionAlert(_ context.Context, _ rules.RuleFailure) {}
 
-func (m MockExporter) SendRegistryStatus(_ string, _ armotypes.RegistryScanStatus, _ string, _ time.Time) {
+func (m MockExporter) SendRegistryStatus(_ context.Context, _ string, _ armotypes.RegistryScanStatus, _ string, _ time.Time) {
 }

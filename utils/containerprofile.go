@@ -30,6 +30,15 @@ func HostNodeFromWlid(wlid string) (string, bool) {
 	return r[3], true
 }
 
+// IsHostContainerProfile returns the node of a ContainerProfile written by node-agent's
+// host monitoring, which carries both a host WLID and the Node workload kind.
+func IsHostContainerProfile(obj *v1beta1.ContainerProfile) (string, bool) {
+	if obj == nil || obj.Labels[helpersv1.RelatedKindMetadataKey] != "Node" {
+		return "", false
+	}
+	return HostNodeFromWlid(obj.Annotations[helpersv1.WlidMetadataKey])
+}
+
 // ContainerProfileFilterNamespace returns the namespace the namespace filters apply to
 // for a ContainerProfile scan. That is the profile's namespace, except for the host,
 // whose profile node-agent stores in its own namespace (usually kubescape, which is
@@ -37,6 +46,16 @@ func HostNodeFromWlid(wlid string) (string, bool) {
 func ContainerProfileFilterNamespace(wlid, profileNamespace string) string {
 	if _, ok := HostNodeFromWlid(wlid); ok {
 		return HostNamespace
+	}
+	return profileNamespace
+}
+
+// ContainerProfileFilterNamespaceForTarget returns the namespace filters apply to for a
+// ContainerProfile scan command. The synthetic "host" exemption applies only when no pod
+// is attached, the workload kind (when provided) is "Node", and the WLID is a host WLID.
+func ContainerProfileFilterNamespaceForTarget(wlid, profileNamespace, relatedKind string, hasPod bool) string {
+	if !hasPod && (relatedKind == "" || relatedKind == "Node") {
+		return ContainerProfileFilterNamespace(wlid, profileNamespace)
 	}
 	return profileNamespace
 }

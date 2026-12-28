@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/sandboxgateway/gatewayca"
+	"github.com/spf13/viper"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -64,5 +67,42 @@ func TestSandboxGatewayCAListenFailureStops(t *testing.T) {
 	case <-stopped:
 	case <-ctx.Done():
 		t.Fatal("listen failure did not stop the operator")
+	}
+}
+
+// An install from before the handoff port, with gatewayPort 18445 and no gatewayHandoffPort, keeps its webhook.
+func TestTrustSettingsUpgradeKeepsAGatewayPortOf18445(t *testing.T) {
+	load := func(trustWebhook string) config.SandboxTrustWebhookConfig {
+		t.Helper()
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		dir := t.TempDir()
+		body := `{"sandboxGateway":{"trustWebhook":{"initImage":"quay.io/kubescape/operator:v1",` + trustWebhook + `}}}`
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.LoadConfig(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.SandboxGateway.TrustWebhook
+	}
+	s, err := trustSettings(load(`"gatewayPort":18445`))
+	if err != nil || s.GatewayPort != 18445 || s.HandoffPort != 0 {
+		t.Fatalf("omitted handoff port: settings %+v, err %v; want the webhook on 18445 alone", s, err)
+	}
+	s, err = trustSettings(load(`"gatewayPort":18443,"gatewayHandoffPort":18445`))
+	if err != nil || s.GatewayPort != 18443 || s.HandoffPort != 18445 {
+		t.Fatalf("both ports: settings %+v, err %v", s, err)
+	}
+	// An explicit conflict is reported, and the webhook still serves on gatewayPort.
+	for _, bad := range []string{`"gatewayPort":18445,"gatewayHandoffPort":18445`, `"gatewayPort":18443,"gatewayHandoffPort":70000`} {
+		s, err = trustSettings(load(bad))
+		if err == nil || errors.Is(err, errTrustWebhookOff) || s.GatewayPort == 0 || s.HandoffPort != 0 {
+			t.Errorf("%s: settings %+v, err %v; want the webhook without the handoff port, and an error", bad, s, err)
+		}
+	}
+	if _, err := trustSettings(load(`"gatewayPort":0`)); !errors.Is(err, errTrustWebhookOff) {
+		t.Errorf("no gateway port: %v, want the webhook off", err)
 	}
 }

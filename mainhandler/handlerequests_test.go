@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,6 +215,36 @@ func newMainHandlerForTest(k8sClient *k8sfake.Clientset, storageClient *kssfake.
 	}
 }
 
+func TestImageScanJobReleasesFailedDispatch(t *testing.T) {
+	originalClient := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = originalClient })
+	calls := 0
+	var requests atomic.Int32
+	scanner := &scannerStub{server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))}
+	t.Cleanup(scanner.server.Close)
+	handler := newMainHandlerForTest(k8sfake.NewSimpleClientset(), kssfake.NewSimpleClientset(), scanner)
+	data := &utils.ContainerData{ImageTag: "nginx:latest", Wlid: "wlid://cluster-test/namespace-default/deployment-nginx"}
+	cmd := &apis.Command{
+		CommandName: apis.TypeScanImages,
+		Wlid:        data.Wlid,
+		Args:        map[string]interface{}{utils.ArgsContainerData: data},
+	}
+	job := utils.Job{OnFailure: func() { calls++ }}
+	job.SetContext(t.Context())
+	job.SetObj(*utils.NewSessionObj(t.Context(), handler.config, cmd, "", ""))
+	handler.handleRequest(job)
+	require.Equal(t, 1, calls)
+	handler.handleRequest(job)
+	require.Equal(t, int32(2), requests.Load())
+	require.Equal(t, 1, calls, "successful dispatch must retain its reservation")
+}
+
 func sessionObjForNamespaceForHandler(ns string) *utils.SessionObj {
 	return &utils.SessionObj{
 		Command: &apis.Command{
@@ -358,3 +389,40 @@ func TestGetNamespaces(t *testing.T) {
 	})
 }
 
+func TestFilteredSBOMJobReleasesDispatch(t *testing.T) {
+	originalClient := VulnScanHttpClient
+	t.Cleanup(func() { VulnScanHttpClient = originalClient })
+	var requests atomic.Int32
+	scanner := &scannerStub{server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))}
+	t.Cleanup(scanner.server.Close)
+	handler := newMainHandlerForTest(k8sfake.NewSimpleClientset(), kssfake.NewSimpleClientset(), scanner)
+	cfg := handler.config.(*config.OperatorConfig)
+	const workload = "wlid://cluster-test/namespace-payments/deployment-nginx"
+	for _, tc := range []struct{ name, wlid string }{
+		{"before command", workload},
+		{"before scanner request", "wlid://cluster-test/namespace-other/deployment-nginx"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := &utils.ContainerData{ImageTag: "nginx:latest", Wlid: workload}
+			cmd := &apis.Command{CommandName: apis.TypeScanImages, Wlid: tc.wlid, Args: map[string]interface{}{utils.ArgsContainerData: data}}
+			released := 0
+			job := utils.Job{OnFailure: func() { released++ }}
+			job.SetContext(t.Context())
+			job.SetObj(*utils.NewSessionObj(t.Context(), cfg, cmd, "", ""))
+			before := requests.Load()
+			_, err := cfg.UpdateNamespaceFilters([]byte(`{"includeNamespaces":[],"excludeNamespaces":["payments"]}`))
+			require.NoError(t, err)
+			handler.handleRequest(job)
+			require.Equal(t, before, requests.Load())
+			require.Equal(t, 1, released, "filtered work must be eligible for replay")
+			_, err = cfg.UpdateNamespaceFilters([]byte(`{"includeNamespaces":[],"excludeNamespaces":[]}`))
+			require.NoError(t, err)
+			handler.handleRequest(job)
+			require.Equal(t, before+1, requests.Load())
+			require.Equal(t, 1, released)
+		})
+	}
+}
