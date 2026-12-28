@@ -154,7 +154,7 @@ func reconcileRegistryRequestConfigMap(ctx context.Context, k8sAPI *k8sinterface
 		if err != nil {
 			return nil
 		}
-		imageRegistry, err := armotypes.UnmarshalRegistry(regInfoBytes)
+		imageRegistry, err := safeUnmarshalRegistry(regInfoBytes)
 		if err != nil || imageRegistry == nil || imageRegistry.GetBase() == nil {
 			return nil
 		}

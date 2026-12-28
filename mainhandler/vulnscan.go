@@ -290,11 +290,32 @@ func (actionHandler *ActionHandler) loadRegistryFromSessionObj() (apitypes.Conta
 	if err != nil {
 		return nil, fmt.Errorf("scanRegistriesV2 failed to marshal command arg: %w", err)
 	}
-	imageRegistry, err := apitypes.UnmarshalRegistry(regInfoBytes)
+	imageRegistry, err := safeUnmarshalRegistry(regInfoBytes)
 	if err != nil {
 		return nil, fmt.Errorf("scanRegistriesV2 failed to unmarshal command: %w", err)
 	}
 	return imageRegistry, nil
+}
+
+// safeUnmarshalRegistry validates the registry provider before delegating to
+// armotypes.UnmarshalRegistry, which panics if the provider is missing,
+// unsupported, or maps to a nil constructor in RegistryTypeMap.
+func safeUnmarshalRegistry(payload []byte) (apitypes.ContainerImageRegistry, error) {
+	var providerHolder struct {
+		Provider string `json:"provider"`
+	}
+	if err := json.Unmarshal(payload, &providerHolder); err != nil {
+		return nil, err
+	}
+	provider := strings.TrimSpace(providerHolder.Provider)
+	if provider == "" {
+		return nil, errors.New("missing registry provider")
+	}
+	ctor, ok := apitypes.RegistryTypeMap[apitypes.RegistryProvider(provider)]
+	if !ok || ctor == nil {
+		return nil, fmt.Errorf("unsupported registry provider %q", provider)
+	}
+	return apitypes.UnmarshalRegistry(payload)
 }
 
 func (actionHandler *ActionHandler) getRegistryImageScanCommands(client interfaces.RegistryClient, imageRegistry apitypes.ContainerImageRegistry, images map[string]string) ([]*apis.RegistryScanCommand, error) {

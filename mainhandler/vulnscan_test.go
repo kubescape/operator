@@ -856,6 +856,53 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			wantOperatorPatch:  false,
 		},
 		{
+			name: "scheduled command with missing provider in registryInfo sends Failed status via verified ConfigMap annotation",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey:       map[string]interface{}{},
+				apitypes.RegistrySecretNameArgKey: "reg-missing-provider",
+				identifiers.AttributeRegistryID:   "reg-guid-missing-provider",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-missing-provider",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-missing-provider"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-missing-provider",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   "missing registry provider",
+		},
+		{
+			name: "scheduled command with unsupported provider in registryInfo sends Failed status via verified ConfigMap annotation",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider": "bogus",
+					"guid":     "reg-guid-bad-provider",
+				},
+				apitypes.RegistrySecretNameArgKey: "reg-bad-provider",
+				identifiers.AttributeRegistryID:   "reg-guid-bad-provider",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-bad-provider",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-bad-provider"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-bad-provider",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   "unsupported registry provider",
+		},
+		{
 			name:               "OperatorCommand without registryInfo patches OperatorCommand error only",
 			args:               map[string]interface{}{},
 			withParentCommand:  true,
