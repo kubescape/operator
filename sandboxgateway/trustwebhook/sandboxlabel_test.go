@@ -206,8 +206,23 @@ func TestEnsureBundleRechecksAfterAConflict(t *testing.T) {
 			return true, nil, k8serrors.NewAlreadyExists(gr, "sandbox-gateway-trust")
 		})
 		_, found, err := s.EnsureBundle(ctx, "sandboxed", []byte("OURS"))
-		require.Error(t, err)
+		require.ErrorContains(t, err, "has no "+ManagedLabel+" label")
 		assert.False(t, found)
+	})
+
+	t.Run("another writer creates a stale managed ConfigMap first", func(t *testing.T) {
+		t.Parallel()
+		s := labelSource(t)
+		client := s.client.(*fake.Clientset)
+		client.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			_ = client.Tracker().Add(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "sandbox-gateway-trust", Namespace: "sandboxed",
+				Labels: map[string]string{ManagedLabel: "true"}}, Data: map[string]string{"ca.crt": "OLD"}})
+			return true, nil, k8serrors.NewAlreadyExists(gr, "sandbox-gateway-trust")
+		})
+		stored, found, err := s.EnsureBundle(ctx, "sandboxed", []byte("NEW"))
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, "NEW", string(stored))
 	})
 
 	t.Run("an update conflict is retried", func(t *testing.T) {
@@ -219,8 +234,15 @@ func TestEnsureBundleRechecksAfterAConflict(t *testing.T) {
 			Data:       map[string]string{"ca.crt": "OLD"},
 		}, metav1.CreateOptions{})
 		require.NoError(t, err)
+		// Each update must follow its own fresh read, as a real API server requires after a conflict.
+		var calls []string
 		conflicts := 1
+		client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			calls = append(calls, "get")
+			return false, nil, nil
+		})
 		client.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			calls = append(calls, "update")
 			if conflicts == 0 {
 				return false, nil, nil
 			}
@@ -231,5 +253,6 @@ func TestEnsureBundleRechecksAfterAConflict(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, "NEW", string(stored))
+		assert.Equal(t, []string{"get", "update", "get", "update"}, calls)
 	})
 }
