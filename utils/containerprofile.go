@@ -50,14 +50,21 @@ func ContainerProfileFilterNamespace(wlid, profileNamespace string) string {
 	return profileNamespace
 }
 
-// ContainerProfileFilterNamespaceForTarget returns the namespace filters apply to for a
-// ContainerProfile scan command. The synthetic "host" exemption applies only when no pod
-// is attached, the workload kind (when provided) is "Node", and the WLID is a host WLID.
-func ContainerProfileFilterNamespaceForTarget(wlid, profileNamespace, relatedKind string, hasPod bool) string {
-	if !hasPod && (relatedKind == "" || relatedKind == "Node") {
-		return ContainerProfileFilterNamespace(wlid, profileNamespace)
+// IsHostContainerProfileArgs reports whether a ContainerProfile scan command carries
+// consistent host metadata. When ArgsKind is present, it must be the string "Node";
+// when ArgsKind is absent (legacy callers), only a pod-less command with a host WLID matches.
+func IsHostContainerProfileArgs(wlid string, args map[string]interface{}, hasPod bool) bool {
+	if hasPod {
+		return false
 	}
-	return profileNamespace
+	if rawKind, hasKind := args[ArgsKind]; hasKind {
+		kind, ok := rawKind.(string)
+		if !ok || kind != "Node" {
+			return false
+		}
+	}
+	_, ok := HostNodeFromWlid(wlid)
+	return ok
 }
 
 func SkipContainerProfile(annotations map[string]string) (bool, error) {
@@ -114,6 +121,7 @@ func GetContainerProfileScanCommand(profile *v1beta1.ContainerProfile, pod *core
 			ArgsName:      profile.Name,
 			ArgsNamespace: profile.Namespace,
 			ArgsPod:       pod,
+			ArgsKind:      profile.Labels[helpersv1.RelatedKindMetadataKey],
 		},
 	}
 }

@@ -174,6 +174,7 @@ func TestHandleContainerProfileEvents_HostProfile(t *testing.T) {
 			for cmd := range cmdCh {
 				assert.Equal(t, apis.NotificationPolicyType(utils.CommandScanContainerProfile), cmd.CommandName)
 				assert.Equal(t, tt.profile.Namespace, cmd.Args[utils.ArgsNamespace])
+				assert.Equal(t, "Node", cmd.Args[utils.ArgsKind])
 				wlids = append(wlids, cmd.Wlid)
 			}
 			assert.Equal(t, tt.wantWlids, wlids)

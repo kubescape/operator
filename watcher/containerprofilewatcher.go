@@ -182,6 +182,7 @@ func (wh *WatchHandler) sendContainerProfileCommand(obj *spdxv1beta1.ContainerPr
 	args := map[string]interface{}{
 		utils.ArgsName:      obj.Name,
 		utils.ArgsNamespace: obj.Namespace,
+		utils.ArgsKind:      obj.Labels[helpersv1.RelatedKindMetadataKey],
 	}
 	if pod != nil {
 		args[utils.ArgsPod] = pod

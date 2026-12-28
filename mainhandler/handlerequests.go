@@ -321,9 +321,10 @@ func (actionHandler *ActionHandler) runCommand(ctx context.Context) error {
 		}
 		if c.CommandName == utils.CommandScanContainerProfile {
 			targetNamespace, _ := c.Args[utils.ArgsNamespace].(string)
-			relatedKind, _ := c.Args[utils.ArgsKind].(string)
-			if filterNamespace := utils.ContainerProfileFilterNamespaceForTarget(actionHandler.wlid, targetNamespace, relatedKind, hasPod); filterNamespace != "" {
-				namespace = filterNamespace
+			if utils.IsHostContainerProfileArgs(actionHandler.wlid, c.Args, hasPod) {
+				namespace = utils.HostNamespace
+			} else if targetNamespace != "" {
+				namespace = targetNamespace
 			}
 			if podNS != "" && actionHandler.config.SkipNamespace(podNS) {
 				return nil

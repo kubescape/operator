@@ -182,13 +182,16 @@ func TestIsHostContainerProfile(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestContainerProfileFilterNamespaceForTarget(t *testing.T) {
+func TestIsHostContainerProfileArgs(t *testing.T) {
 	hostWLID := "wlid://cluster-unknown/namespace-host/host-worker-1"
-	assert.Equal(t, HostNamespace, ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "Node", false))
-	assert.Equal(t, HostNamespace, ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "", false))
-	assert.Equal(t, "kubescape", ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "CronJob", false))
-	assert.Equal(t, "kubescape", ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "Node", true))
-	assert.Equal(t, "kubescape", ContainerProfileFilterNamespaceForTarget(hostWLID, "kubescape", "", true))
+	assert.True(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: "Node"}, false))
+	assert.True(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: ""}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: "CronJob"}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: 123}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: "Node"}, true))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{}, true))
+	assert.False(t, IsHostContainerProfileArgs("wlid://cluster-c/namespace-payments/deployment-api", map[string]interface{}{ArgsKind: "Node"}, false))
 }
 
 func TestGetContainerProfileForRelevancyScan(t *testing.T) {
@@ -332,5 +335,9 @@ func TestGetContainerProfileScanCommand(t *testing.T) {
 	assert.Equal(t, apis.NotificationPolicyType(CommandScanContainerProfile), cmd.CommandName)
 	assert.Equal(t, "profile-1", cmd.Args[ArgsName])
 	assert.Equal(t, "payments", cmd.Args[ArgsNamespace])
+	assert.Equal(t, "", cmd.Args[ArgsKind])
 	assert.Same(t, pod, cmd.Args[ArgsPod])
+
+	profile.Labels = map[string]string{helpersv1.RelatedKindMetadataKey: "CronJob"}
+	assert.Equal(t, "CronJob", GetContainerProfileScanCommand(profile, pod).Args[ArgsKind])
 }
