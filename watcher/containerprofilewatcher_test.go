@@ -1013,11 +1013,30 @@ func TestPodForProfile_CronJob(t *testing.T) {
 			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
 		}
 		oldPod := newCronJobPod("nightly-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", map[string]string{"job-name": oldJob.Name})
+		profile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
 
 		wh := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob})
-		got, err := wh.podForProfile(cronJobProfile(cronJob.Name))
+		got, err := wh.podForProfile(profile)
 		require.NoError(t, err)
 		assert.Nil(t, got)
+
+		// Verify the fixture actually reached the Job ownership check (past the empty-hash guard).
+		var listedJobs bool
+		for _, action := range wh.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions() {
+			if action.GetVerb() == "list" && action.GetResource().Resource == "jobs" {
+				listedJobs = true
+			}
+		}
+		assert.True(t, listedJobs, "wrong-UID test must list Jobs instead of exiting at empty-hash guard")
+
+		// Matching-UID control: the same fixture resolves once the CronJob UID matches.
+		matchingCronJob := cronJob.DeepCopy()
+		matchingCronJob.UID = "old-cron-uid"
+		whMatch := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{matchingCronJob, oldJob})
+		got, err = whMatch.podForProfile(profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, oldPod.Name, got.Name)
 	})
 
 	t.Run("returns nil when CronJob has empty UID", func(t *testing.T) {
@@ -1030,11 +1049,32 @@ func TestPodForProfile_CronJob(t *testing.T) {
 			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
 		}
 		pod := newCronJobPod("nightly-job-pod", job.Name, job.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": job.Name})
+		profile := generatedCronJobProfile(t, cronJob.Name, pod, nil)
 
 		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
-		got, err := wh.podForProfile(cronJobProfile(cronJob.Name))
+		got, err := wh.podForProfile(profile)
 		require.NoError(t, err)
 		assert.Nil(t, got)
+
+		// Verify the empty-UID guard returned before listing Jobs.
+		var listedJobs bool
+		for _, action := range wh.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions() {
+			if action.GetVerb() == "list" && action.GetResource().Resource == "jobs" {
+				listedJobs = true
+			}
+		}
+		assert.False(t, listedJobs, "empty-UID test must return before listing Jobs")
+
+		// Matching-UID control: the same fixture resolves once CronJob and ownerRef share a UID.
+		matchingCronJob := cronJob.DeepCopy()
+		matchingCronJob.UID = "cron-uid"
+		matchingJob := job.DeepCopy()
+		matchingJob.OwnerReferences = []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: matchingCronJob.UID}}
+		whMatch := newHandler(t, []runtime.Object{pod}, []runtime.Object{matchingCronJob, matchingJob})
+		got, err = whMatch.podForProfile(profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, pod.Name, got.Name)
 	})
 
 	t.Run("returns nil when workload-namespace label differs from profile namespace", func(t *testing.T) {
