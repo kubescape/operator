@@ -390,6 +390,7 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 	malformedSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-malformed")
 	missingProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-missing-provider")
 	unsupportedProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-unsupported-provider")
+	whitespaceProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-ws-provider")
 	annotatedSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-annotated")
 
 	validCmds := apis.Commands{
@@ -477,6 +478,23 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 		ObjectMeta: metav1.ObjectMeta{Name: "reg-unsupported-provider", Namespace: "kubescape"},
 		Data:       map[string]string{armotypes.RegistryCommandBody: string(unsupportedProviderBody)},
 	}
+	whitespaceProviderBody, err := json.Marshal(apis.Commands{
+		Commands: []apis.Command{{
+			CommandName: apis.TypeScanRegistryV2,
+			Args: map[string]interface{}{
+				armotypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider": " aws ",
+					"guid":     "guid-ws",
+				},
+				armotypes.RegistrySecretNameArgKey: "reg-ws-provider",
+			},
+		}},
+	})
+	require.NoError(t, err)
+	cmWhitespaceProvider := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-ws-provider", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(whitespaceProviderBody)},
+	}
 	cmAnnotated := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "reg-annotated",
@@ -492,11 +510,13 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 		malformedSchedule,
 		missingProviderSchedule,
 		unsupportedProviderSchedule,
+		whitespaceProviderSchedule,
 		annotatedSchedule,
 		cmA,
 		cmMalformed,
 		cmMissingProvider,
 		cmUnsupportedProvider,
+		cmWhitespaceProvider,
 		cmAnnotated,
 	)
 
@@ -514,7 +534,7 @@ func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) 
 	assert.Equal(t, "guid-reg-a", parsedA.Commands[0].Args[identifiers.AttributeRegistryID])
 
 	// Pre-upgrade malformed schedule without annotation is left untouched.
-	for _, name := range []string{"reg-malformed", "reg-missing-provider", "reg-unsupported-provider"} {
+	for _, name := range []string{"reg-malformed", "reg-missing-provider", "reg-unsupported-provider", "reg-ws-provider"} {
 		got, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), name, metav1.GetOptions{})
 		require.NoError(t, err)
 		assert.Empty(t, got.Annotations[utils.RegistryGUIDAnnotation], name)

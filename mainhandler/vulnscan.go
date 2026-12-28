@@ -307,10 +307,12 @@ func safeUnmarshalRegistry(payload []byte) (apitypes.ContainerImageRegistry, err
 	if err := json.Unmarshal(payload, &providerHolder); err != nil {
 		return nil, err
 	}
-	provider := strings.TrimSpace(providerHolder.Provider)
-	if provider == "" {
+	provider := providerHolder.Provider
+	if strings.TrimSpace(provider) == "" {
 		return nil, errors.New("missing registry provider")
 	}
+	// Match the exact untrimmed value passed to armotypes.UnmarshalRegistry,
+	// which indexes RegistryTypeMap without trimming whitespace.
 	ctor, ok := apitypes.RegistryTypeMap[apitypes.RegistryProvider(provider)]
 	if !ok || ctor == nil {
 		return nil, fmt.Errorf("unsupported registry provider %q", provider)

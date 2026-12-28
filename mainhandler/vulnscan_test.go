@@ -903,6 +903,31 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			wantErrSubstring:   "unsupported registry provider",
 		},
 		{
+			name: "scheduled command with whitespace-padded provider in registryInfo sends Failed status via verified ConfigMap annotation",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider": " aws ",
+					"guid":     "reg-guid-ws-provider",
+				},
+				apitypes.RegistrySecretNameArgKey: "reg-ws-provider",
+				identifiers.AttributeRegistryID:   "reg-guid-ws-provider",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-ws-provider",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-ws-provider"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-ws-provider",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   "unsupported registry provider",
+		},
+		{
 			name:               "OperatorCommand without registryInfo patches OperatorCommand error only",
 			args:               map[string]interface{}{},
 			withParentCommand:  true,
