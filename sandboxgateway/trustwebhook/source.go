@@ -227,36 +227,44 @@ func (s *ClusterSource) namespace(ctx context.Context, name string) (*corev1.Nam
 	return ns, nil
 }
 
+// ensureAttempts bounds the retries after a create or update conflict with another writer.
+const ensureAttempts = 3
+
 // EnsureBundle implements Source. It reads and writes through the API server, never the cache.
 func (s *ClusterSource) EnsureBundle(ctx context.Context, namespace string, data []byte) ([]byte, bool, error) {
 	cms := s.client.CoreV1().ConfigMaps(namespace)
-	cm, err := cms.Get(ctx, s.bundleName, metav1.GetOptions{})
-	switch {
-	case k8serrors.IsNotFound(err):
-		cm, err = cms.Create(ctx, &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: s.bundleName, Namespace: namespace, Labels: map[string]string{ManagedLabel: "true"}},
-			Data:       map[string]string{s.bundleKey: string(data)},
-		}, metav1.CreateOptions{})
-		if k8serrors.IsAlreadyExists(err) {
-			cm, err = cms.Get(ctx, s.bundleName, metav1.GetOptions{})
+	var err error
+	for range ensureAttempts {
+		var cm *corev1.ConfigMap
+		cm, err = cms.Get(ctx, s.bundleName, metav1.GetOptions{})
+		switch {
+		case k8serrors.IsNotFound(err):
+			cm, err = cms.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: s.bundleName, Namespace: namespace, Labels: map[string]string{ManagedLabel: "true"}},
+				Data:       map[string]string{s.bundleKey: string(data)},
+			}, metav1.CreateOptions{})
+		case err != nil:
+		case cm.Labels[ManagedLabel] != "true":
+			// A pod's creation must not change a ConfigMap someone else owns.
+			return nil, false, fmt.Errorf("ConfigMap %s/%s has no %s label; the operator does not change it", namespace, s.bundleName, ManagedLabel)
+		case cm.Data[s.bundleKey] != string(data):
+			cm = cm.DeepCopy()
+			if cm.Data == nil {
+				cm.Data = map[string]string{}
+			}
+			cm.Data[s.bundleKey] = string(data)
+			cm, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
 		}
-	case err != nil:
-	case cm.Labels[ManagedLabel] != "true":
-		// A pod's creation must not change a ConfigMap someone else owns.
-		return nil, false, fmt.Errorf("ConfigMap %s/%s has no %s label; the operator does not change it", namespace, s.bundleName, ManagedLabel)
-	case cm.Data[s.bundleKey] != string(data):
-		cm = cm.DeepCopy()
-		if cm.Data == nil {
-			cm.Data = map[string]string{}
+		if k8serrors.IsAlreadyExists(err) || k8serrors.IsConflict(err) {
+			continue // another writer was first: read its object and check it again
 		}
-		cm.Data[s.bundleKey] = string(data)
-		cm, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+		if err != nil {
+			break
+		}
+		stored, found := cm.Data[s.bundleKey]
+		return []byte(stored), found, nil
 	}
-	if err != nil {
-		return nil, false, fmt.Errorf("writing ConfigMap %s/%s: %w", namespace, s.bundleName, err)
-	}
-	stored, found := cm.Data[s.bundleKey]
-	return []byte(stored), found, nil
+	return nil, false, fmt.Errorf("writing ConfigMap %s/%s: %w", namespace, s.bundleName, err)
 }
 
 // Bundle implements Source.

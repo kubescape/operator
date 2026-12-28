@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,11 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const operatorNamespace = "kubescape"
@@ -185,4 +188,48 @@ func TestSandboxLabelRefreshesOnlyManagedBundles(t *testing.T) {
 			assert.Equal(t, fingerprint, applyPatch(t, pod, resp.Patch).Annotations[PreparedAnnotation])
 		})
 	}
+}
+
+// After a create or update conflict the winner's object is checked again: an unmanaged one is refused, and a stale
+// managed one is updated.
+func TestEnsureBundleRechecksAfterAConflict(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	gr := schema.GroupResource{Resource: "configmaps"}
+
+	t.Run("another writer creates an unmanaged ConfigMap first", func(t *testing.T) {
+		t.Parallel()
+		s := labelSource(t)
+		client := s.client.(*fake.Clientset)
+		client.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			_ = client.Tracker().Add(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "sandbox-gateway-trust", Namespace: "sandboxed"}, Data: map[string]string{"ca.crt": "THEIRS"}})
+			return true, nil, k8serrors.NewAlreadyExists(gr, "sandbox-gateway-trust")
+		})
+		_, found, err := s.EnsureBundle(ctx, "sandboxed", []byte("OURS"))
+		require.Error(t, err)
+		assert.False(t, found)
+	})
+
+	t.Run("an update conflict is retried", func(t *testing.T) {
+		t.Parallel()
+		s := labelSource(t)
+		client := s.client.(*fake.Clientset)
+		_, err := client.CoreV1().ConfigMaps("sandboxed").Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-gateway-trust", Namespace: "sandboxed", Labels: map[string]string{ManagedLabel: "true"}},
+			Data:       map[string]string{"ca.crt": "OLD"},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		conflicts := 1
+		client.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if conflicts == 0 {
+				return false, nil, nil
+			}
+			conflicts--
+			return true, nil, k8serrors.NewConflict(gr, "sandbox-gateway-trust", errors.New("changed"))
+		})
+		stored, found, err := s.EnsureBundle(ctx, "sandboxed", []byte("NEW"))
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, "NEW", string(stored))
+	})
 }
