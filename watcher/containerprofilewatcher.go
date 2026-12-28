@@ -304,7 +304,7 @@ func (wh *WatchHandler) handleContainerProfileEvents(ctx context.Context, eventQ
 		var pod *corev1.Pod
 		// The host profile has no pod: its instance is the Node it was learned on.
 		if isHost {
-			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(hostNode) {
+			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(ctx, hostNode) {
 				missed()
 				continue
 			}
@@ -312,7 +312,7 @@ func (wh *WatchHandler) handleContainerProfileEvents(ctx context.Context, eventQ
 			// load the pod the workload runs as, once: the no-instance filter judges it and
 			// kubevuln takes the registry credentials from it
 			var err error
-			pod, err = wh.podForProfile(obj)
+			pod, err = wh.podForProfile(ctx, obj)
 			if err != nil {
 				if wh.cfg.SkipProfilesWithoutInstances() {
 					logger.L().Debug("skipping container profile without a pod", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
@@ -370,8 +370,8 @@ func (wh *WatchHandler) sendContainerProfileCommand(ctx context.Context, obj *sp
 }
 
 // nodeExists reports whether the Node a host profile was learned on is still present.
-func (wh *WatchHandler) nodeExists(node string) bool {
-	_, err := wh.k8sAPI.KubernetesClient.CoreV1().Nodes().Get(context.TODO(), node, metav1.GetOptions{})
+func (wh *WatchHandler) nodeExists(ctx context.Context, node string) bool {
+	_, err := wh.k8sAPI.KubernetesClient.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
 	if err != nil {
 		logger.L().Debug("nodeExists - failed to get node of host profile", helpers.String("node", node), helpers.Error(err))
 	}
@@ -389,7 +389,7 @@ func hostProfileNode(obj *spdxv1beta1.ContainerProfile) (string, bool) {
 	return utils.IsHostContainerProfile(obj)
 }
 
-func getPod(client kubernetes.Interface, obj *spdxv1beta1.ContainerProfile) (*corev1.Pod, error) {
+func getPod(ctx context.Context, client kubernetes.Interface, obj *spdxv1beta1.ContainerProfile) (*corev1.Pod, error) {
 	if kind, ok := obj.Labels[helpersv1.RelatedKindMetadataKey]; !ok || kind != "Pod" {
 		return nil, nil
 	}
@@ -399,28 +399,28 @@ func getPod(client kubernetes.Interface, obj *spdxv1beta1.ContainerProfile) (*co
 		return nil, fmt.Errorf("label %s is missing", helpersv1.RelatedNameMetadataKey)
 	}
 
-	pod, err := client.CoreV1().Pods(obj.Namespace).Get(context.TODO(), podName, metav1.GetOptions{})
+	pod, err := client.CoreV1().Pods(obj.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	return pod, err
 }
 
 // podForProfile returns the pod a profile's workload runs as: the named pod for a bare
 // Pod, otherwise a present pod the workload's selector and revision match, or nil when
 // there is none.
-func (wh *WatchHandler) podForProfile(obj *spdxv1beta1.ContainerProfile) (*corev1.Pod, error) {
+func (wh *WatchHandler) podForProfile(ctx context.Context, obj *spdxv1beta1.ContainerProfile) (*corev1.Pod, error) {
 	kind, ok := obj.Labels[helpersv1.RelatedKindMetadataKey]
 	switch {
 	case !ok:
 		return nil, nil // no workload to resolve
 	case kind == "Pod":
-		return getPod(wh.k8sAPI.KubernetesClient, obj)
+		return getPod(ctx, wh.k8sAPI.KubernetesClient, obj)
 	default:
-		return wh.matchingPod(obj), nil
+		return wh.matchingPod(ctx, obj), nil
 	}
 }
 
 // matchingPod resolves the workload named by the profile's labels through the dynamic
 // client and returns a present pod matching its selector, revision and ownership.
-func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.Pod {
+func (wh *WatchHandler) matchingPod(ctx context.Context, obj *spdxv1beta1.ContainerProfile) *corev1.Pod {
 	labels := obj.Labels
 	// construct the GroupVersionResource for the workload
 	gvr := schema.GroupVersionResource{
@@ -436,13 +436,13 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 		return nil
 	}
 	// get the unstructured workload object
-	workloadObj, err := wh.k8sAPI.DynamicClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	workloadObj, err := wh.k8sAPI.DynamicClient.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		logger.L().Debug("matchingPod - failed to get workload matching labels", helpers.String("gvr", gvr.String()), helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
 		return nil
 	}
 	if workloadKind == "CronJob" {
-		return wh.matchingCronJobPod(obj, workloadObj, name, namespace)
+		return wh.matchingCronJobPod(ctx, obj, workloadObj, name, namespace)
 	}
 	labelSelector, ok := podSelectorFromWorkload(workloadObj, gvr, namespace, name)
 	if !ok {
@@ -469,7 +469,7 @@ func (wh *WatchHandler) matchingPod(obj *spdxv1beta1.ContainerProfile) *corev1.P
 			revisionConstraint = strings.TrimPrefix(instanceID.Name, name+"-")
 		}
 	}
-	return wh.matchingPodForSelector(labelSelector, workloadKind, name, namespace, workloadObj.GetUID(), revisionLabel, revisionConstraint, nil)
+	return wh.matchingPodForSelector(ctx, labelSelector, workloadKind, name, namespace, workloadObj.GetUID(), revisionLabel, revisionConstraint, nil)
 }
 
 var jobsGVR = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
@@ -479,7 +479,7 @@ var jobsGVR = schema.GroupVersionResource{Group: "batch", Version: "v1", Resourc
 // matches the profile's hash (from node-agent's TemplateHashKey label or a CronJob
 // child-Job instance ID) is accepted. Legacy profiles without a usable template hash
 // fail closed so another revision's pod or pull secrets are never attached.
-func (wh *WatchHandler) matchingCronJobPod(obj *spdxv1beta1.ContainerProfile, cronJob *unstructured.Unstructured, name, namespace string) *corev1.Pod {
+func (wh *WatchHandler) matchingCronJobPod(ctx context.Context, obj *spdxv1beta1.ContainerProfile, cronJob *unstructured.Unstructured, name, namespace string) *corev1.Pod {
 	cronJobUID := cronJob.GetUID()
 	if cronJobUID == "" {
 		return nil
@@ -492,7 +492,7 @@ func (wh *WatchHandler) matchingCronJobPod(obj *spdxv1beta1.ContainerProfile, cr
 	matchPod := func(pod *corev1.Pod) bool {
 		return wh.cronJobPodMatchesTemplate(pod, expectedHash)
 	}
-	jobs, err := wh.k8sAPI.DynamicClient.Resource(jobsGVR).Namespace(namespace).List(context.TODO(), metav1.ListOptions{})
+	jobs, err := wh.k8sAPI.DynamicClient.Resource(jobsGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		logger.L().Debug("matchingPod - failed to list jobs for cronjob", helpers.String("namespace", namespace), helpers.String("name", name), helpers.Error(err))
 		return nil
@@ -506,7 +506,7 @@ func (wh *WatchHandler) matchingCronJobPod(obj *spdxv1beta1.ContainerProfile, cr
 		if !ok {
 			continue
 		}
-		if pod := wh.matchingPodForSelector(labelSelector, "CronJob", name, namespace, cronJobUID, "", "", matchPod); pod != nil {
+		if pod := wh.matchingPodForSelector(ctx, labelSelector, "CronJob", name, namespace, cronJobUID, "", "", matchPod); pod != nil {
 			return pod
 		}
 	}
@@ -555,9 +555,9 @@ func podSelectorFromWorkload(workloadObj *unstructured.Unstructured, gvr schema.
 	return labelSelector, true
 }
 
-func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector, workloadKind, name, namespace string, uid types.UID, revisionLabel, revisionConstraint string, matchPod func(*corev1.Pod) bool) *corev1.Pod {
+func (wh *WatchHandler) matchingPodForSelector(ctx context.Context, labelSelector k8slabels.Selector, workloadKind, name, namespace string, uid types.UID, revisionLabel, revisionConstraint string, matchPod func(*corev1.Pod) bool) *corev1.Pod {
 	// list pods matching the selector
-	podList, err := wh.k8sAPI.KubernetesClient.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{
+	podList, err := wh.k8sAPI.KubernetesClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: labelSelector.String(),
 	})
 	if err != nil {
@@ -575,7 +575,7 @@ func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector,
 		if matchPod != nil && !matchPod(pod) {
 			continue
 		}
-		if !wh.ownsPod(pod, workloadKind, name, namespace, uid) {
+		if !wh.ownsPod(ctx, pod, workloadKind, name, namespace, uid) {
 			continue
 		}
 		return pod
@@ -588,7 +588,7 @@ func (wh *WatchHandler) matchingPodForSelector(labelSelector k8slabels.Selector,
 // for a Deployment or a CronJob through the ReplicaSet or Job in between. The selector
 // alone is not enough, a Job with a manual selector or a stray pod with the same labels
 // would hand another workload's credentials to the scan.
-func (wh *WatchHandler) ownsPod(pod *corev1.Pod, kind, name, namespace string, uid types.UID) bool {
+func (wh *WatchHandler) ownsPod(ctx context.Context, pod *corev1.Pod, kind, name, namespace string, uid types.UID) bool {
 	if uid == "" {
 		return false
 	}
@@ -605,7 +605,7 @@ func (wh *WatchHandler) ownsPod(pod *corev1.Pod, kind, name, namespace string, u
 		default:
 			continue
 		}
-		middle, err := wh.k8sAPI.DynamicClient.Resource(via).Namespace(namespace).Get(context.TODO(), owner.Name, metav1.GetOptions{})
+		middle, err := wh.k8sAPI.DynamicClient.Resource(via).Namespace(namespace).Get(ctx, owner.Name, metav1.GetOptions{})
 		if err != nil || middle.GetUID() != owner.UID {
 			continue
 		}

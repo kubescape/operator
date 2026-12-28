@@ -27,8 +27,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -584,7 +586,7 @@ func TestContainerProfileRelistSkipsOrphanedInstances(t *testing.T) {
 	}{
 		{profiles[2], pod.Name}, {profiles[4], statefulPod.Name}, {profiles[14], daemonPod.Name}, {profiles[5], jobPod.Name}, {profiles[6], expressionPod.Name}, {profiles[9], directPod.Name},
 	} {
-		got, err := wh.podForProfile(tc.profile)
+		got, err := wh.podForProfile(context.Background(), tc.profile)
 		require.NoError(t, err, tc.profile.Name)
 		require.NotNil(t, got, "%s must resolve to its pod", tc.profile.Name)
 		assert.Equal(t, tc.pod, got.Name, tc.profile.Name)
@@ -659,7 +661,7 @@ func TestHandleContainerProfileEvents_WorkloadPodCarriesPullSecrets(t *testing.T
 
 // hasMatchingPod is what the handler's no-instance filter decides from podForProfile.
 func hasMatchingPod(wh *WatchHandler, obj *spdxv1beta1.ContainerProfile) bool {
-	pod, err := wh.podForProfile(obj)
+	pod, err := wh.podForProfile(context.Background(), obj)
 	return err == nil && podIsPresent(pod)
 }
 
@@ -687,13 +689,13 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 		}}}
 	}
 
-	got, err := wh.podForProfile(profileFor("batch", "Job", job.Name))
+	got, err := wh.podForProfile(context.Background(), profileFor("batch", "Job", job.Name))
 	require.NoError(t, err)
 	require.NotNil(t, got, "the Job's own pod must be found among the pods its selector overlaps")
 	assert.Equal(t, jobPod.Name, got.Name)
 	assert.Equal(t, []corev1.LocalObjectReference{{Name: "jobcred"}}, got.Spec.ImagePullSecrets)
 
-	got, err = wh.podForProfile(profileFor("apps", "Deployment", deployment.Name))
+	got, err = wh.podForProfile(context.Background(), profileFor("apps", "Deployment", deployment.Name))
 	require.NoError(t, err)
 	require.NotNil(t, got, "the Deployment's pod must be found through its ReplicaSet")
 	assert.Equal(t, webPod.Name, got.Name)
@@ -701,7 +703,7 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 
 	// with the Job's own pod gone, the pods its selector overlaps are no substitute
 	require.NoError(t, k8sClient.CoreV1().Pods(namespace).Delete(context.Background(), jobPod.Name, metav1.DeleteOptions{}))
-	got, err = wh.podForProfile(profileFor("batch", "Job", job.Name))
+	got, err = wh.podForProfile(context.Background(), profileFor("batch", "Job", job.Name))
 	require.NoError(t, err)
 	assert.Nil(t, got, "another workload's pod must not lend its credentials to the Job")
 }
@@ -1453,4 +1455,90 @@ func TestHandleContainerProfileEventsStopsOnContextCancelWhenSendBlocked(t *test
 			t.Fatal("handleContainerProfileEvents remained blocked on error send after context cancellation")
 		}
 	})
+}
+
+type blockingNodeLookupClient struct {
+	kubernetes.Interface
+	core typedcorev1.CoreV1Interface
+}
+
+func (c *blockingNodeLookupClient) CoreV1() typedcorev1.CoreV1Interface {
+	return c.core
+}
+
+type blockingCoreV1 struct {
+	typedcorev1.CoreV1Interface
+	nodes typedcorev1.NodeInterface
+}
+
+func (c *blockingCoreV1) Nodes() typedcorev1.NodeInterface {
+	return c.nodes
+}
+
+type blockingNodes struct {
+	typedcorev1.NodeInterface
+	started chan struct{}
+}
+
+func (n *blockingNodes) Get(ctx context.Context, _ string, _ metav1.GetOptions) (*corev1.Node, error) {
+	select {
+	case <-n.started:
+	default:
+		close(n.started)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestHandleContainerProfileEventsStopsOnContextCancelDuringInFlightLookup(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{
+		SkipProfilesWithoutInstances: true,
+	})
+	require.NoError(t, err)
+
+	baseClient := k8sfake.NewClientset()
+	lookupStarted := make(chan struct{})
+	client := &blockingNodeLookupClient{
+		Interface: baseClient,
+		core: &blockingCoreV1{
+			CoreV1Interface: baseClient.CoreV1(),
+			nodes: &blockingNodes{
+				NodeInterface: baseClient.CoreV1().Nodes(),
+				started:       lookupStarted,
+			},
+		},
+	}
+
+	wh := &WatchHandler{
+		cfg:    cfg,
+		k8sAPI: utils.NewK8sInterfaceFake(client),
+	}
+
+	events := make(chan watch.Event, 1)
+	events <- watch.Event{Type: watch.Added, Object: hostContainerProfile("worker-1")}
+	cmdCh := make(chan *apis.Command, 1)
+	errCh := make(chan error, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for in-flight node lookup")
+	}
+
+	cancel()
+	close(events)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleContainerProfileEvents remained blocked on in-flight lookup after context cancellation")
+	}
 }
