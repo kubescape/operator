@@ -223,6 +223,9 @@ func TestEnsureBundleRechecksAfterAConflict(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, "NEW", string(stored))
+		cm, err := client.CoreV1().ConfigMaps("sandboxed").Get(ctx, "sandbox-gateway-trust", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "NEW", cm.Data["ca.crt"], "the winner is refreshed on the API server")
 	})
 
 	t.Run("an update conflict is retried", func(t *testing.T) {
