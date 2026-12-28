@@ -14,6 +14,7 @@ import (
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
 	"github.com/kubescape/operator/config"
+	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
@@ -94,6 +95,19 @@ func newCleaner(t *testing.T, objects ...runtime.Object) (*deletedCleanerHandler
 	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{ClusterName: "test"}, &beUtils.Credentials{}, config.Config{Namespace: kubescapeNamespace})
 	require.NoError(t, err)
 	client := kssfake.NewSimpleClientset(objects...)
+	// storage lists objects with an empty spec unless asked for the full one
+	client.PrependReactor("list", "workloadconfigurationscans", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		list := action.(k8stesting.ListActionImpl)
+		obj, err := client.Tracker().List(list.GetResource(), list.GetKind(), list.GetNamespace())
+		if err != nil || list.ListOptions.ResourceVersion == softwarecomposition.ResourceVersionFullSpec {
+			return true, obj, err
+		}
+		scans := obj.(*v1beta1.WorkloadConfigurationScanList)
+		for i := range scans.Items {
+			scans.Items[i].Spec = v1beta1.WorkloadConfigurationScanSpec{}
+		}
+		return true, scans, nil
+	})
 	return &deletedCleanerHandler{clusterConfig: cfg, storageClient: client}, client
 }
 

@@ -9,6 +9,7 @@ import (
 	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	reporthandlingapis "github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/operator/mainhandler/remediators"
+	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -78,7 +79,7 @@ func (actionHandler *ActionHandler) resolveSelectorTargets(ctx context.Context, 
 	// across all of them, which stays the default for a cluster-wide selector.
 	// Without this the selector always resolved cluster-wide, so a caller asking
 	// for one namespace silently got every matching workload in the cluster.
-	summaries, err := actionHandler.ksStorageClient.SpdxV1beta1().WorkloadConfigurationScanSummaries(selector.Namespace).List(ctx, metav1.ListOptions{})
+	summaries, err := actionHandler.ksStorageClient.SpdxV1beta1().WorkloadConfigurationScanSummaries(selector.Namespace).List(ctx, metav1.ListOptions{ResourceVersion: softwarecomposition.ResourceVersionFullSpec})
 	if err != nil {
 		return nil, fmt.Errorf("operatorAction: failed to list configuration scan summaries: %w", err)
 	}

@@ -8,12 +8,15 @@ import (
 	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/mainhandler/remediators"
+	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	kssc "github.com/kubescape/storage/pkg/generated/clientset/versioned"
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // scanSummary builds a WorkloadConfigurationScanSummary for a workload, carrying
@@ -100,6 +103,29 @@ func TestResolveSelectorTargets_ByControl(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []remediators.Target{{Kind: "Deployment", Namespace: "payments", Name: "api"}}, targets,
 		"only the workload failing C-0016 must be selected")
+}
+
+// storage lists objects with an empty spec unless asked for the full one
+func TestResolveSelectorTargets_ListsFullSpec(t *testing.T) {
+	summary := scanSummary("payments", "Deployment", "api", map[string]spdxv1beta1.ScannedControlSummary{
+		"C-0016": failedControl("C-0016", "High"),
+	}, spdxv1beta1.WorkloadConfigurationScanSeveritiesSummary{High: 1})
+	storageClient := kssfake.NewSimpleClientset(summary)
+	storageClient.PrependReactor("list", "workloadconfigurationscansummaries", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.ListActionImpl).ListOptions.ResourceVersion == softwarecomposition.ResourceVersionFullSpec {
+			return false, nil, nil
+		}
+		return true, &spdxv1beta1.WorkloadConfigurationScanSummaryList{
+			Items: []spdxv1beta1.WorkloadConfigurationScanSummary{{ObjectMeta: summary.ObjectMeta}},
+		}, nil
+	})
+	ah := newResolver(storageClient, newTestConfig(config.Config{Namespace: "kubescape"}))
+
+	for _, selector := range []apis.OperatorActionSelector{{Control: "C-0016"}, {MinSeverity: "High"}} {
+		targets, err := ah.resolveSelectorTargets(context.Background(), &selector)
+		require.NoError(t, err)
+		assert.Equal(t, []remediators.Target{{Kind: "Deployment", Namespace: "payments", Name: "api"}}, targets)
+	}
 }
 
 func TestResolveSelectorTargets_ByMinSeverity(t *testing.T) {
