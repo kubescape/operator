@@ -1178,17 +1178,19 @@ func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
 		require.Len(t, commands, 2)
 	})
 
+	// The subtests below feed ResultChan directly: an unbuffered channel hands the events to
+	// the handler one by one, in order, with no cooldown queue to merge them.
 	t.Run("the last update inside the interval is scanned when it ends", func(t *testing.T) {
-		queue := NewCooldownQueueWithParams(10*time.Millisecond, 5*time.Millisecond)
-		defer queue.Stop()
-		commands := make(chan *apis.Command, 3)
-		go newHandler(t, 300*time.Millisecond).HandleContainerProfileEvents(queue, commands, make(chan error, 1))
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, time.Second).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
 
-		queue.Enqueue(added(profile("1", helpersv1.Partial)))
-		require.Eventually(t, func() bool { return len(commands) == 1 }, time.Second, 5*time.Millisecond)
-		queue.Enqueue(added(profile("2", helpersv1.Partial)))
-		require.Never(t, func() bool { return len(commands) > 1 }, 150*time.Millisecond, 5*time.Millisecond)
-		require.Eventually(t, func() bool { return len(commands) == 2 }, time.Second, 5*time.Millisecond)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- added(profile("3", helpersv1.Partial))
+		require.Never(t, func() bool { return len(commands) > 1 }, 300*time.Millisecond, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, 10*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("a profile recreated under the same name drops the old deferred scan", func(t *testing.T) {
@@ -1207,16 +1209,15 @@ func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
 	})
 
 	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
-		queue := NewCooldownQueueWithParams(10*time.Millisecond, 5*time.Millisecond)
-		defer queue.Stop()
-		commands := make(chan *apis.Command, 3)
-		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(queue, commands, make(chan error, 1))
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
 
-		queue.Enqueue(added(profile("1", helpersv1.Partial)))
-		require.Eventually(t, func() bool { return len(commands) == 1 }, time.Second, 5*time.Millisecond)
-		queue.Enqueue(added(profile("2", helpersv1.Partial)))
-		time.Sleep(50 * time.Millisecond)
-		queue.Enqueue(watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)})
-		require.Never(t, func() bool { return len(commands) > 1 }, 400*time.Millisecond, 5*time.Millisecond)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)}
+		require.Never(t, func() bool { return len(commands) > 1 }, 500*time.Millisecond, 10*time.Millisecond)
+		require.Len(t, commands, 1)
 	})
 }

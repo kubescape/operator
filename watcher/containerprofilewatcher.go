@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -220,6 +221,8 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			if wait := rescanInterval - time.Since(state.sentAt); wait > 0 {
 				state.pending = obj
 				if state.timer == nil {
+					// spread the deferred scans of profiles that were scanned together
+					wait += rand.N(rescanInterval/10 + 1)
 					state.timer = time.AfterFunc(wait, func() {
 						select {
 						case due <- state:

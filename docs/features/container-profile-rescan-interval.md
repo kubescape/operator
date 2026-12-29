@@ -21,7 +21,7 @@ learning state and the time of the last scan it sent.
 | First event for a profile | Scanned at once |
 | Same resourceVersion as the last scan (watch replay) | Skipped |
 | `kubescape.io/status` or `kubescape.io/completion` changed | Scanned at once |
-| Any other update inside the interval | Deferred: the latest such update is scanned when the interval ends |
+| Any other update inside the interval | Deferred: the latest such update is scanned when the interval ends, plus a random delay of up to 10% of the interval |
 | Update after the interval | Scanned at once |
 | Profile deleted | Its state and any deferred scan are dropped |
 | Profile recreated under the same name (new UID) | The old state and deferred scan are dropped; the new profile is scanned at once |
