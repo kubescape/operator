@@ -37,6 +37,8 @@ The webhook prepares a pod at creation in two cases:
   not synced yet (for example just after an operator restart) or the pod's
   namespace cannot be read, a labelled pod is left unprepared and its creator
   gets an admission warning. A pod without the label gets no warning then.
+  Operator v0.2.307 and older do not have this case: they prepare a pod only
+  through a policy with an `http` section.
 - An active `SandboxPolicy` (same namespace) or `ClusterSandboxPolicy` (by
   namespace selector) with an `http` section selects it: `spec.mode` is not
   `off`, the pod selector matches, and at least one of the pod's containers

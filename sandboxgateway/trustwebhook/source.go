@@ -24,7 +24,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-// Policy resources the webhook selects pods with.
+// Policy resources the webhook lists and watches to select pods.
 var (
 	SandboxPolicyResource        = schema.GroupVersionResource{Group: "kubescape.io", Version: "v1alpha1", Resource: "sandboxpolicies"}
 	ClusterSandboxPolicyResource = schema.GroupVersionResource{Group: "kubescape.io", Version: "v1alpha1", Resource: "clustersandboxpolicies"}
