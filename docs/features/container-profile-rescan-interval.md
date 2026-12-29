@@ -25,6 +25,9 @@ learning state and the time of the last scan it sent.
 | Update after the interval | Scanned at once |
 | Profile deleted | Its state and any deferred scan are dropped |
 
+A deferred scan wakes the handler on its own timer, not through the cooldown queue, so it
+cannot replace a pending watch event (such as a deletion) of the same profile.
+
 The watch carries metadata only, so the handler cannot tell which part of the profile
 changed; the learning state is the only content signal it has.
 

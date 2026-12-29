@@ -109,8 +109,10 @@ type profileScanState struct {
 	version string
 	phase   string
 	sentAt  time.Time
-	// deferred re-delivers an update that arrived inside the rescan interval
-	deferred *time.Timer
+	// pending is the latest update that arrived inside the rescan interval; timer wakes the
+	// handler for it when the interval ends
+	pending *spdxv1beta1.ContainerProfile
+	timer   *time.Timer
 }
 
 // profilePhase changes when the profile moves between learning states; such a change is
@@ -129,31 +131,51 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 
 	// This handler outlives individual watch connections.
 	lastSent := make(map[types.UID]*profileScanState)
+	// Deferred scans wake the handler here, not through the cooldown queue, where they
+	// would replace a pending watch event of the same profile.
+	due := make(chan *profileScanState)
+	done := make(chan struct{})
 	defer func() {
+		close(done)
 		for _, state := range lastSent {
-			if state.deferred != nil {
-				state.deferred.Stop()
+			if state.timer != nil {
+				state.timer.Stop()
 			}
 		}
 	}()
 
-	for e := range eventQueue.ResultChan {
-		obj, ok := e.Object.(*spdxv1beta1.ContainerProfile)
-		if !ok {
-			errorCh <- ErrUnsupportedObject
-			continue
-		}
-
-		switch e.Type {
-		case watch.Deleted:
-			if state := lastSent[obj.UID]; state != nil && state.deferred != nil {
-				state.deferred.Stop()
+	for {
+		var obj *spdxv1beta1.ContainerProfile
+		deferred := false
+		select {
+		case woken := <-due:
+			// a deletion or a newer scan since the timer was set makes the wakeup stale
+			if lastSent[woken.pending.UID] != woken {
+				continue
 			}
-			delete(lastSent, obj.UID)
-			continue
-		case watch.Added, watch.Modified:
-		default:
-			continue
+			obj, deferred = woken.pending, true
+		case e, open := <-eventQueue.ResultChan:
+			if !open {
+				return
+			}
+			var ok bool
+			obj, ok = e.Object.(*spdxv1beta1.ContainerProfile)
+			if !ok {
+				errorCh <- ErrUnsupportedObject
+				continue
+			}
+
+			switch e.Type {
+			case watch.Deleted:
+				if state := lastSent[obj.UID]; state != nil && state.timer != nil {
+					state.timer.Stop()
+				}
+				delete(lastSent, obj.UID)
+				continue
+			case watch.Added, watch.Modified:
+			default:
+				continue
+			}
 		}
 
 		versioned := obj.UID != "" && obj.ResourceVersion != ""
@@ -179,13 +201,17 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 		// full scan and report in kubevuln. Scan a profile whose learning state did not change
 		// at most once per interval; the last update inside it is scanned when it ends.
 		phase := profilePhase(obj)
-		if versioned && state != nil && state.phase == phase {
+		if !deferred && versioned && state != nil && state.phase == phase {
 			if wait := rescanInterval - time.Since(state.sentAt); wait > 0 {
-				if state.deferred != nil {
-					state.deferred.Stop()
+				state.pending = obj
+				if state.timer == nil {
+					state.timer = time.AfterFunc(wait, func() {
+						select {
+						case due <- state:
+						case <-done:
+						}
+					})
 				}
-				deferredEvent := e
-				state.deferred = time.AfterFunc(wait, func() { eventQueue.Enqueue(deferredEvent) })
 				continue
 			}
 		}
@@ -217,8 +243,8 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 
 		wh.sendContainerProfileCommand(obj, pod, producedCommands)
 		if versioned {
-			if state != nil && state.deferred != nil {
-				state.deferred.Stop()
+			if state != nil && state.timer != nil {
+				state.timer.Stop()
 			}
 			lastSent[obj.UID] = &profileScanState{version: obj.ResourceVersion, phase: phase, sentAt: time.Now()}
 		}
