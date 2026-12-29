@@ -179,9 +179,12 @@ type Config struct {
 	ExcludeJsonPaths              []string                       `mapstructure:"excludeJsonPaths"`
 	RulesUpdateConfig             rulesupdate.RulesUpdaterConfig `mapstructure:"rulesUpdateConfig"`
 	SkipProfilesWithoutInstances  bool                           `mapstructure:"skipProfilesWithoutInstances"`
-	NodeAgentAutoscaler           NodeAgentAutoscalerConfig      `mapstructure:"nodeAgentAutoscaler"`
-	SBOMExport                    SBOMExportConfig               `mapstructure:"sbomExport"`
-	SandboxGateway                SandboxGatewayConfig           `mapstructure:"sandboxGateway"`
+	// ContainerProfileRescanInterval is the minimum time between two relevancy scans of the same
+	// ContainerProfile while its status and completion are unchanged; 0 scans on every update
+	ContainerProfileRescanInterval time.Duration             `mapstructure:"containerProfileRescanInterval"`
+	NodeAgentAutoscaler            NodeAgentAutoscalerConfig `mapstructure:"nodeAgentAutoscaler"`
+	SBOMExport                     SBOMExportConfig          `mapstructure:"sbomExport"`
+	SandboxGateway                 SandboxGatewayConfig      `mapstructure:"sandboxGateway"`
 }
 
 // SandboxGatewayConfig configures the sandbox gateway, turned on by the
@@ -294,6 +297,7 @@ type IConfig interface {
 	RegistryScanningInsecure() bool
 	ExcludeJsonPaths() []string
 	SkipProfilesWithoutInstances() bool
+	ContainerProfileRescanInterval() time.Duration
 	RulesUpdateEnabled() bool
 	NodeAgentAutoscalerConfig() NodeAgentAutoscalerConfig
 	// DefaultFrameworks returns install-time posture frameworks from clusterData.
@@ -516,6 +520,10 @@ func (c *OperatorConfig) SkipProfilesWithoutInstances() bool {
 	return c.serviceConfig.SkipProfilesWithoutInstances
 }
 
+func (c *OperatorConfig) ContainerProfileRescanInterval() time.Duration {
+	return c.serviceConfig.ContainerProfileRescanInterval
+}
+
 func (c *OperatorConfig) RulesUpdateEnabled() bool {
 	return c.serviceConfig.RulesUpdateConfig.Enabled
 }
@@ -541,6 +549,7 @@ func LoadConfig(path string) (Config, error) {
 	viper.SetDefault("eventDeduplicationInterval", 2*time.Minute)
 	viper.SetDefault("podScanGuardTime", time.Hour)
 	viper.SetDefault("skipProfilesWithoutInstances", true)
+	viper.SetDefault("containerProfileRescanInterval", time.Hour)
 	viper.SetDefault("registryScanningSkipTlsVerify", false)
 	viper.SetDefault("registryScanningInsecure", false)
 	viper.SetDefault("rulesUpdateConfig.enabled", false)

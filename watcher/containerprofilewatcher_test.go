@@ -1121,6 +1121,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 	cfg, err := config.LoadConfig("../configuration")
 	require.NoError(t, err)
+	cfg.ContainerProfileRescanInterval = 0
 	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
 	require.NoError(t, err)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
@@ -1168,4 +1169,188 @@ func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 			require.Len(t, commands, tc.wantCommands)
 		})
 	}
+}
+
+func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	profile := func(version, completion string) *spdxv1beta1.ContainerProfile {
+		return &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-web", Namespace: pod.Namespace, UID: "original", ResourceVersion: version,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "instance",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.StatusMetadataKey:     helpersv1.Completed,
+				helpersv1.CompletionMetadataKey: completion,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
+		}}
+	}
+	newHandler := func(t *testing.T, interval time.Duration) *WatchHandler {
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = interval
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		return NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sfake.NewClientset(pod)), nil, nil)
+	}
+	added := func(obj *spdxv1beta1.ContainerProfile) watch.Event {
+		return watch.Event{Type: watch.Modified, Object: obj}
+	}
+
+	t.Run("updates inside the interval are one scan", func(t *testing.T) {
+		events := make(chan watch.Event, 3)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- added(profile("3", helpersv1.Partial))
+		close(events)
+		commands := make(chan *apis.Command, 3)
+		newHandler(t, time.Hour).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		require.Len(t, commands, 1)
+	})
+
+	t.Run("a learning state change is scanned at once", func(t *testing.T) {
+		events := make(chan watch.Event, 2)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Full))
+		close(events)
+		commands := make(chan *apis.Command, 2)
+		newHandler(t, time.Hour).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		require.Len(t, commands, 2)
+	})
+
+	// The subtests below feed ResultChan directly: an unbuffered channel hands the events to
+	// the handler one by one, in order, with no cooldown queue to merge them.
+	t.Run("the last update inside the interval is scanned when it ends", func(t *testing.T) {
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, time.Second).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- added(profile("3", helpersv1.Partial))
+		require.Never(t, func() bool { return len(commands) > 1 }, 300*time.Millisecond, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, 10*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a profile recreated under the same name drops the old deferred scan", func(t *testing.T) {
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		recreated := profile("1", helpersv1.Partial)
+		recreated.UID = "replacement"
+		events <- added(recreated)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, time.Second, 5*time.Millisecond)
+		require.Never(t, func() bool { return len(commands) > 2 }, 400*time.Millisecond, 5*time.Millisecond)
+	})
+
+	t.Run("a deferred scan is retried until its pod can be found", func(t *testing.T) {
+		defer func(delay time.Duration) { deferredScanRetryDelay = delay }(deferredScanRetryDelay)
+		deferredScanRetryDelay = 50 * time.Millisecond
+
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = 200 * time.Millisecond
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		client := k8sfake.NewClientset(pod)
+		wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(client), nil, nil)
+
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, client.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{}))
+		events <- added(profile("2", helpersv1.Partial))
+		// the interval and at least one failed attempt pass with no pod
+		require.Never(t, func() bool { return len(commands) > 1 }, 400*time.Millisecond, 10*time.Millisecond)
+		_, err = client.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod.DeepCopy(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, 10*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a deleted profile drops its pending retry", func(t *testing.T) {
+		defer func(delay time.Duration) { deferredScanRetryDelay = delay }(deferredScanRetryDelay)
+		deferredScanRetryDelay = 300 * time.Millisecond
+
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = 100 * time.Millisecond
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		client := k8sfake.NewClientset(pod)
+		wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(client), nil, nil)
+
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, client.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{}))
+		events <- added(profile("2", helpersv1.Partial))
+		// the deferred scan comes due with no pod (at most 110ms) and waits 300ms for its retry
+		time.Sleep(200 * time.Millisecond)
+		events <- watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)}
+		_, err = client.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod.DeepCopy(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Never(t, func() bool { return len(commands) > 1 }, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)}
+		require.Never(t, func() bool { return len(commands) > 1 }, 500*time.Millisecond, 10*time.Millisecond)
+		require.Len(t, commands, 1)
+	})
+}
+
+// With the default configuration, three updates of one profile in a row are one scan now;
+// the latest update is scanned later, when the rescan interval ends.
+func TestHandleContainerProfileEvents_DefaultIntervalCoalescesUpdates(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sfake.NewClientset(pod)), nil, nil)
+
+	events := make(chan watch.Event, 3)
+	for _, version := range []string{"1", "2", "3"} {
+		events <- watch.Event{Type: watch.Modified, Object: &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-web", Namespace: pod.Namespace, UID: "original", ResourceVersion: version,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "instance",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.StatusMetadataKey:     helpersv1.Completed,
+				helpersv1.CompletionMetadataKey: helpersv1.Partial,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
+		}}}
+	}
+	close(events)
+	commands := make(chan *apis.Command, 3)
+	wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+	t.Logf("3 updates of one profile produced %d scan command(s)", len(commands))
+	require.Len(t, commands, 1)
 }

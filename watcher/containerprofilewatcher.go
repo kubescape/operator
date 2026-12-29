@@ -3,6 +3,7 @@ package watcher
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -104,30 +105,116 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 
 }
 
+// profileScanState is what the handler remembers about the last scan it sent for a profile.
+type profileScanState struct {
+	version string
+	phase   string
+	sentAt  time.Time
+	// pending is the latest update that arrived inside the rescan interval; timer wakes the
+	// handler for it when the interval ends
+	pending *spdxv1beta1.ContainerProfile
+	timer   *time.Timer
+	// retries counts the attempts of a deferred scan whose pod or node lookup failed
+	retries int
+}
+
+// A deferred scan whose instance lookup fails is retried, doubling the delay each time.
+var (
+	deferredScanRetryDelay = time.Minute
+	deferredScanMaxRetries = 5
+)
+
+// profilePhase changes when the profile moves between learning states; such a change is
+// scanned at once, whatever the rescan interval.
+func profilePhase(obj *spdxv1beta1.ContainerProfile) string {
+	return obj.Annotations[helpersv1.StatusMetadataKey] + "/" + obj.Annotations[helpersv1.CompletionMetadataKey]
+}
+
 func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	defer close(errorCh)
 
+	var rescanInterval time.Duration
+	if wh.cfg != nil {
+		rescanInterval = wh.cfg.ContainerProfileRescanInterval()
+	}
+
 	// This handler outlives individual watch connections.
-	lastSentVersion := make(map[types.UID]string)
-
-	for e := range eventQueue.ResultChan {
-		obj, ok := e.Object.(*spdxv1beta1.ContainerProfile)
-		if !ok {
-			errorCh <- ErrUnsupportedObject
-			continue
+	lastSent := make(map[types.UID]*profileScanState)
+	// The cooldown queue merges events by name, so a profile recreated under its old name
+	// can arrive without the deletion of its predecessor.
+	owner := make(map[types.NamespacedName]types.UID)
+	forget := func(uid types.UID) {
+		if state := lastSent[uid]; state != nil && state.timer != nil {
+			state.timer.Stop()
 		}
+		delete(lastSent, uid)
+	}
+	// Deferred scans wake the handler here, not through the cooldown queue, where they
+	// would replace a pending watch event of the same profile.
+	due := make(chan *profileScanState)
+	done := make(chan struct{})
+	defer func() {
+		close(done)
+		for _, state := range lastSent {
+			if state.timer != nil {
+				state.timer.Stop()
+			}
+		}
+	}()
 
-		switch e.Type {
-		case watch.Deleted:
-			delete(lastSentVersion, obj.UID)
-			continue
-		case watch.Added, watch.Modified:
-		default:
-			continue
+	retryDelay, maxRetries := deferredScanRetryDelay, deferredScanMaxRetries
+	arm := func(state *profileScanState, wait time.Duration) {
+		state.timer = time.AfterFunc(wait, func() {
+			select {
+			case due <- state:
+			case <-done:
+			}
+		})
+	}
+
+	for {
+		var obj *spdxv1beta1.ContainerProfile
+		deferred := false
+		select {
+		case woken := <-due:
+			// a deletion or a newer scan since the timer was set makes the wakeup stale
+			if lastSent[woken.pending.UID] != woken {
+				continue
+			}
+			woken.timer = nil
+			obj, deferred = woken.pending, true
+		case e, open := <-eventQueue.ResultChan:
+			if !open {
+				return
+			}
+			var ok bool
+			obj, ok = e.Object.(*spdxv1beta1.ContainerProfile)
+			if !ok {
+				errorCh <- ErrUnsupportedObject
+				continue
+			}
+
+			name := types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}
+			switch e.Type {
+			case watch.Deleted:
+				forget(obj.UID)
+				if owner[name] == obj.UID {
+					delete(owner, name)
+				}
+				continue
+			case watch.Added, watch.Modified:
+				if previous, known := owner[name]; known && previous != obj.UID {
+					forget(previous)
+				}
+				owner[name] = obj.UID
+			default:
+				continue
+			}
 		}
 
 		versioned := obj.UID != "" && obj.ResourceVersion != ""
-		if versioned && lastSentVersion[obj.UID] == obj.ResourceVersion {
+		state := lastSent[obj.UID]
+		if versioned && state != nil && state.version == obj.ResourceVersion {
 			continue
 		}
 
@@ -144,10 +231,43 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			continue
 		}
 
+		// node-agent rewrites a live profile every few minutes per pod, and every write is a
+		// full scan and report in kubevuln. Scan a profile whose learning state did not change
+		// at most once per interval; the last update inside it is scanned when it ends.
+		phase := profilePhase(obj)
+		if !deferred && versioned && state != nil && state.phase == phase {
+			if wait := rescanInterval - time.Since(state.sentAt); wait > 0 {
+				state.pending = obj
+				if state.timer == nil {
+					// spread the deferred scans of profiles that were scanned together
+					arm(state, wait+rand.N(rescanInterval/10+1))
+				}
+				continue
+			}
+		}
+
+		// Nothing else would scan a deferred update whose instance lookup fails, so it is
+		// retried; an update that fails on arrival only replaces the one awaiting a retry.
+		missed := func() {
+			switch {
+			case state == nil:
+			case !deferred:
+				if state.timer != nil {
+					state.pending = obj
+				}
+			case state.retries < maxRetries:
+				arm(state, retryDelay<<state.retries)
+				state.retries++
+			default:
+				logger.L().Debug("dropping deferred container profile scan, its instance was not found after retries", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Int("retries", state.retries))
+			}
+		}
+
 		var pod *corev1.Pod
 		// The host profile has no pod: its instance is the Node it was learned on.
 		if isHost {
 			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(hostNode) {
+				missed()
 				continue
 			}
 		} else {
@@ -158,20 +278,26 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			if err != nil {
 				if wh.cfg.SkipProfilesWithoutInstances() {
 					logger.L().Debug("skipping container profile without a pod", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
+					missed()
 					continue
 				}
 				logger.L().Error("failed loading pod spec", helpers.String("wlid", obj.Annotations[helpersv1.WlidMetadataKey]), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
+				missed()
 				continue
 			}
 			// eventually skip processing if there is no matching pod
 			if wh.cfg.SkipProfilesWithoutInstances() && !podIsPresent(pod) {
+				missed()
 				continue
 			}
 		}
 
 		wh.sendContainerProfileCommand(obj, pod, producedCommands)
 		if versioned {
-			lastSentVersion[obj.UID] = obj.ResourceVersion
+			if state != nil && state.timer != nil {
+				state.timer.Stop()
+			}
+			lastSent[obj.UID] = &profileScanState{version: obj.ResourceVersion, phase: phase, sentAt: time.Now()}
 		}
 	}
 }

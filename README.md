@@ -316,6 +316,7 @@ The Operator reads configuration from `/etc/config/`. When running locally, set 
 | `triggerSecurityFramework` | `false` | Trigger security framework on startup |
 | `eventDeduplicationInterval` | `2m` | Interval to deduplicate continuous scan events |
 | `podScanGuardTime` | `1h` | Minimum pod age before scanning (for orphan pods) |
+| `containerProfileRescanInterval` | `1h` | Minimum time between relevancy scans of the same ContainerProfile while its status and completion are unchanged (`0` scans on every update) |
 | `registryScanningSkipTlsVerify` | `false` | Skip TLS verification for registry scanning |
 | `registryScanningInsecure` | `false` | Allow insecure registry connections |
 | `includeNamespaces` | `""` | Comma-separated string or array of exact namespaces to include |
