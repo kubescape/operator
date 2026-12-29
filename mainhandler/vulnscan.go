@@ -249,9 +249,10 @@ func (actionHandler *ActionHandler) loadRegistrySecret(ctx context.Context, imag
 
 // verifiedStandaloneRegistryGUID resolves a scheduled scan's registry identity
 // from the operator-managed request ConfigMap annotation identified by
-// registrySecretName. Caller-supplied AttributeRegistryID values are never
-// trusted on their own: when present they must match the ConfigMap annotation
-// exactly, or the fallback is rejected.
+// registrySecretName. Both a non-blank standalone AttributeRegistryID and a
+// matching ConfigMap annotation are required so neither a caller-supplied ID
+// nor an unbound legacy request after a mixed-version rewrite can attribute a
+// failure to the wrong or stale registry.
 func (actionHandler *ActionHandler) verifiedStandaloneRegistryGUID(ctx context.Context) (string, bool) {
 	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil ||
 		actionHandler.k8sAPI == nil || actionHandler.k8sAPI.KubernetesClient == nil {
@@ -261,19 +262,22 @@ func (actionHandler *ActionHandler) verifiedStandaloneRegistryGUID(ctx context.C
 	if !ok || strings.TrimSpace(secretName) == "" {
 		return "", false
 	}
+	rawArg, present := actionHandler.sessionObj.Command.Args[identifiers.AttributeRegistryID]
+	if !present {
+		return "", false
+	}
+	argGUID, ok := rawArg.(string)
+	argGUID = strings.TrimSpace(argGUID)
+	if !ok || argGUID == "" {
+		return "", false
+	}
 	cm, err := actionHandler.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(actionHandler.config.Namespace()).Get(ctx, secretName, metav1.GetOptions{})
 	if err != nil {
 		return "", false
 	}
 	trustedGUID := strings.TrimSpace(cm.Annotations[utils.RegistryGUIDAnnotation])
-	if trustedGUID == "" {
+	if trustedGUID == "" || argGUID != trustedGUID {
 		return "", false
-	}
-	if rawArg, present := actionHandler.sessionObj.Command.Args[identifiers.AttributeRegistryID]; present {
-		argGUID, ok := rawArg.(string)
-		if !ok || strings.TrimSpace(argGUID) != trustedGUID {
-			return "", false
-		}
 	}
 	return trustedGUID, true
 }

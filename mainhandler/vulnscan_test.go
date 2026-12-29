@@ -770,24 +770,22 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			wantErrSubstring:   apitypes.RegistryInfoArgKey,
 		},
 		{
-			name: "scheduled command without registryInfo uses verified ConfigMap annotation when standalone registryID is absent",
+			name: "scheduled command without registryInfo rejects unbound legacy request lacking standalone registryID",
 			args: map[string]interface{}{
-				apitypes.RegistrySecretNameArgKey: "reg-upgraded",
+				apitypes.RegistrySecretNameArgKey: "reg-old-writer-update",
 			},
 			configMaps: []runtime.Object{
 				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:        "reg-upgraded",
+						Name:        "reg-old-writer-update",
 						Namespace:   "kubescape",
-						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-upgraded"},
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-stale-a"},
 					},
 				},
 			},
 			withParentCommand:  false,
-			wantRegistryStatus: true,
-			wantRegistryGUID:   "reg-guid-upgraded",
+			wantRegistryStatus: false,
 			wantOperatorPatch:  false,
-			wantErrSubstring:   apitypes.RegistryInfoArgKey,
 		},
 		{
 			name: "scheduled command without registryInfo rejects wrong-but-nonblank registryID",
