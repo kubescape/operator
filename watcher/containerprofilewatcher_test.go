@@ -821,7 +821,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		wh := newHandler(t, []runtime.Object{newPod, oldPod, strayPod, otherPod}, []runtime.Object{cronJob, newJob, oldJob, otherJob})
 		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
 
-		got, err := wh.podForProfile(newProfile)
+		got, err := wh.podForProfile(context.Background(), newProfile)
 		require.NoError(t, err)
 		require.NotNil(t, got, "new CronJob profile must resolve to the matching revision pod")
 		assert.Equal(t, newPod.Name, got.Name)
@@ -869,7 +869,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		delete(profile.Labels, helpersv1.TemplateHashKey)
 
 		wh := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, newPod.Name, got.Name)
@@ -899,7 +899,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		// Only the new revision's pod remains; the old revision's profile must not match it.
 		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
 		oldProfile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
-		got, err := whOnlyNew.podForProfile(oldProfile)
+		got, err := whOnlyNew.podForProfile(context.Background(), oldProfile)
 		require.NoError(t, err)
 		assert.Nil(t, got, "old revision profile must not match a pod from the new revision")
 		assert.False(t, hasMatchingPod(whOnlyNew, oldProfile))
@@ -907,7 +907,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		// Only the old revision's pod remains; the new revision's profile must not reuse oldcred.
 		whOnlyOld := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob, newJob})
 		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
-		got, err = whOnlyOld.podForProfile(newProfile)
+		got, err = whOnlyOld.podForProfile(context.Background(), newProfile)
 		require.NoError(t, err)
 		assert.Nil(t, got, "new revision profile must not match a pod from the old revision")
 		assert.False(t, hasMatchingPod(whOnlyOld, newProfile))
@@ -942,7 +942,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		livePod := newCronJobPod("z-live-pod", liveJob.Name, liveJob.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": liveJob.Name})
 
 		wh := newHandler(t, []runtime.Object{livePod, terminatingPod}, []runtime.Object{cronJob, liveJob, terminatingJob, noSelectorJob})
-		got, err := wh.podForProfile(generatedCronJobProfile(t, cronJob.Name, livePod, nil))
+		got, err := wh.podForProfile(context.Background(), generatedCronJobProfile(t, cronJob.Name, livePod, nil))
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, livePod.Name, got.Name)
@@ -964,7 +964,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 
 		profile := generatedCronJobProfile(t, cronJob.Name, profilePod, []string{excludePath})
 		whWithExclude := newHandler(t, []runtime.Object{livePod}, []runtime.Object{cronJob, job}, excludePath)
-		got, err := whWithExclude.podForProfile(profile)
+		got, err := whWithExclude.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, livePod.Name, got.Name)
@@ -993,7 +993,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		// Two retained revisions with different pull secrets: must not pick an unverified pod.
 		whBoth := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
 		legacy := cronJobProfile(cronJob.Name)
-		got, err := whBoth.podForProfile(legacy)
+		got, err := whBoth.podForProfile(context.Background(), legacy)
 		require.NoError(t, err)
 		assert.Nil(t, got, "legacy profile without template hash must not attach an unverified pod")
 		assert.False(t, hasMatchingPod(whBoth, legacy))
@@ -1003,7 +1003,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 
 		// Only one revision's pod remaining (matching revision missing): must still return nil.
 		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
-		got, err = whOnlyNew.podForProfile(legacy)
+		got, err = whOnlyNew.podForProfile(context.Background(), legacy)
 		require.NoError(t, err)
 		assert.Nil(t, got, "legacy profile must not match a retained pod from another revision")
 		assert.False(t, hasMatchingPod(whOnlyNew, legacy))
@@ -1022,7 +1022,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		profile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
 
 		wh := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		assert.Nil(t, got)
 
@@ -1039,7 +1039,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		matchingCronJob := cronJob.DeepCopy()
 		matchingCronJob.UID = "old-cron-uid"
 		whMatch := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{matchingCronJob, oldJob})
-		got, err = whMatch.podForProfile(profile)
+		got, err = whMatch.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, oldPod.Name, got.Name)
@@ -1058,7 +1058,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		profile := generatedCronJobProfile(t, cronJob.Name, pod, nil)
 
 		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		assert.Nil(t, got)
 
@@ -1077,7 +1077,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		matchingJob := job.DeepCopy()
 		matchingJob.OwnerReferences = []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: matchingCronJob.UID}}
 		whMatch := newHandler(t, []runtime.Object{pod}, []runtime.Object{matchingCronJob, matchingJob})
-		got, err = whMatch.podForProfile(profile)
+		got, err = whMatch.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, pod.Name, got.Name)
@@ -1112,7 +1112,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		profile.Labels[helpersv1.RelatedNamespaceMetadataKey] = targetNS
 
 		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		assert.Nil(t, got, "CronJob profile must not resolve pods from a different namespace")
 		assert.False(t, hasMatchingPod(wh, profile))
