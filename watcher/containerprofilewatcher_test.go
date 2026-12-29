@@ -1411,8 +1411,7 @@ func TestHandleContainerProfileEventsStopsOnContextCancelWhenSendBlocked(t *test
 	require.NoError(t, err)
 
 	t.Run("blocked command send", func(t *testing.T) {
-		events := make(chan watch.Event, 1)
-		events <- watch.Event{Type: watch.Added, Object: profile}
+		events := make(chan watch.Event)
 		cmdCh := make(chan *apis.Command) // unbuffered, no receiver
 		errCh := make(chan error)
 
@@ -1423,7 +1422,10 @@ func TestHandleContainerProfileEventsStopsOnContextCancelWhenSendBlocked(t *test
 			wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
 		}()
 
-		time.Sleep(20 * time.Millisecond)
+		// Hand off synchronously via the unbuffered events channel so cancel() cannot
+		// fire before the handler reads the event and enters the send path.
+		events <- watch.Event{Type: watch.Added, Object: profile}
+		time.Sleep(10 * time.Millisecond)
 		cancel()
 
 		select {
@@ -1434,8 +1436,7 @@ func TestHandleContainerProfileEventsStopsOnContextCancelWhenSendBlocked(t *test
 	})
 
 	t.Run("blocked error send", func(t *testing.T) {
-		events := make(chan watch.Event, 1)
-		events <- watch.Event{Type: watch.Added, Object: &corev1.Pod{}}
+		events := make(chan watch.Event)
 		cmdCh := make(chan *apis.Command)
 		errCh := make(chan error) // unbuffered, no receiver
 
@@ -1446,7 +1447,10 @@ func TestHandleContainerProfileEventsStopsOnContextCancelWhenSendBlocked(t *test
 			wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
 		}()
 
-		time.Sleep(20 * time.Millisecond)
+		// Hand off synchronously via the unbuffered events channel so cancel() cannot
+		// fire before the handler reads the event and enters the error send path.
+		events <- watch.Event{Type: watch.Added, Object: &corev1.Pod{}}
+		time.Sleep(10 * time.Millisecond)
 		cancel()
 
 		select {
