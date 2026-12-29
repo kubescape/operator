@@ -280,7 +280,9 @@ func (wh *WatchHandler) profileIsGone(obj *spdxv1beta1.ContainerProfile) bool {
 	if wh.storageClient == nil {
 		return false
 	}
-	current, err := wh.storageClient.SpdxV1beta1().ContainerProfiles(obj.Namespace).Get(context.Background(), obj.Name, metav1.GetOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	current, err := wh.storageClient.SpdxV1beta1().ContainerProfiles(obj.Namespace).Get(ctx, obj.Name, metav1.GetOptions{})
 	if err != nil {
 		return apierrors.IsNotFound(err)
 	}
