@@ -11,6 +11,7 @@ import (
 	"github.com/kubescape/operator/mainhandler/remediators"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -97,6 +98,11 @@ func (actionHandler *ActionHandler) resolveSelectorTargets(ctx context.Context, 
 	for i := range stored.Items {
 		name := stored.Items[i].Namespace + "/" + stored.Items[i].Name
 		if _, ok := read[name]; !ok {
+			// deleted since the first list
+			_, err := actionHandler.ksStorageClient.SpdxV1beta1().WorkloadConfigurationScanSummaries(stored.Items[i].Namespace).Get(ctx, stored.Items[i].Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
 			return nil, fmt.Errorf("operatorAction: configuration scan summary %s could not be read", name)
 		}
 	}
