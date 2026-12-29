@@ -24,6 +24,7 @@ learning state and the time of the last scan it sent.
 | Any other update inside the interval | Deferred: the latest such update is scanned when the interval ends |
 | Update after the interval | Scanned at once |
 | Profile deleted | Its state and any deferred scan are dropped |
+| Profile recreated under the same name (new UID) | The old state and deferred scan are dropped; the new profile is scanned at once |
 
 A deferred scan wakes the handler on its own timer, not through the cooldown queue, so it
 cannot replace a pending watch event (such as a deletion) of the same profile.

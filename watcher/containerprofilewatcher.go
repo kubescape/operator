@@ -131,6 +131,15 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 
 	// This handler outlives individual watch connections.
 	lastSent := make(map[types.UID]*profileScanState)
+	// The cooldown queue merges events by name, so a profile recreated under its old name
+	// can arrive without the deletion of its predecessor.
+	owner := make(map[types.NamespacedName]types.UID)
+	forget := func(uid types.UID) {
+		if state := lastSent[uid]; state != nil && state.timer != nil {
+			state.timer.Stop()
+		}
+		delete(lastSent, uid)
+	}
 	// Deferred scans wake the handler here, not through the cooldown queue, where they
 	// would replace a pending watch event of the same profile.
 	due := make(chan *profileScanState)
@@ -153,6 +162,7 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			if lastSent[woken.pending.UID] != woken {
 				continue
 			}
+			woken.timer = nil
 			obj, deferred = woken.pending, true
 		case e, open := <-eventQueue.ResultChan:
 			if !open {
@@ -165,14 +175,19 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 				continue
 			}
 
+			name := types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}
 			switch e.Type {
 			case watch.Deleted:
-				if state := lastSent[obj.UID]; state != nil && state.timer != nil {
-					state.timer.Stop()
+				forget(obj.UID)
+				if owner[name] == obj.UID {
+					delete(owner, name)
 				}
-				delete(lastSent, obj.UID)
 				continue
 			case watch.Added, watch.Modified:
+				if previous, known := owner[name]; known && previous != obj.UID {
+					forget(previous)
+				}
+				owner[name] = obj.UID
 			default:
 				continue
 			}

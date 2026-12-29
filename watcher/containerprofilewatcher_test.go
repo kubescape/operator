@@ -1191,6 +1191,21 @@ func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
 		require.Eventually(t, func() bool { return len(commands) == 2 }, time.Second, 5*time.Millisecond)
 	})
 
+	t.Run("a profile recreated under the same name drops the old deferred scan", func(t *testing.T) {
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		recreated := profile("1", helpersv1.Partial)
+		recreated.UID = "replacement"
+		events <- added(recreated)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, time.Second, 5*time.Millisecond)
+		require.Never(t, func() bool { return len(commands) > 2 }, 400*time.Millisecond, 5*time.Millisecond)
+	})
+
 	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
 		queue := NewCooldownQueueWithParams(10*time.Millisecond, 5*time.Millisecond)
 		defer queue.Stop()
