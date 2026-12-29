@@ -258,6 +258,8 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			case state.retries < maxRetries:
 				arm(state, retryDelay<<state.retries)
 				state.retries++
+			default:
+				logger.L().Debug("dropping deferred container profile scan, its instance was not found after retries", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Int("retries", state.retries))
 			}
 		}
 

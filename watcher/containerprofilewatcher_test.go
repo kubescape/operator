@@ -1236,6 +1236,35 @@ func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
 		require.Eventually(t, func() bool { return len(commands) == 2 }, 10*time.Second, 10*time.Millisecond)
 	})
 
+	t.Run("a deleted profile drops its pending retry", func(t *testing.T) {
+		defer func(delay time.Duration) { deferredScanRetryDelay = delay }(deferredScanRetryDelay)
+		deferredScanRetryDelay = 300 * time.Millisecond
+
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = 100 * time.Millisecond
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		client := k8sfake.NewClientset(pod)
+		wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(client), nil, nil)
+
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, client.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{}))
+		events <- added(profile("2", helpersv1.Partial))
+		// the deferred scan comes due with no pod (at most 110ms) and waits 300ms for its retry
+		time.Sleep(200 * time.Millisecond)
+		events <- watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)}
+		_, err = client.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod.DeepCopy(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Never(t, func() bool { return len(commands) > 1 }, time.Second, 10*time.Millisecond)
+	})
+
 	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
 		events := make(chan watch.Event)
 		commands := make(chan *apis.Command, 4)
