@@ -114,7 +114,15 @@ type profileScanState struct {
 	// handler for it when the interval ends
 	pending *spdxv1beta1.ContainerProfile
 	timer   *time.Timer
+	// retries counts the attempts of a deferred scan whose pod or node lookup failed
+	retries int
 }
+
+// A deferred scan whose instance lookup fails is retried, doubling the delay each time.
+var (
+	deferredScanRetryDelay = time.Minute
+	deferredScanMaxRetries = 5
+)
 
 // profilePhase changes when the profile moves between learning states; such a change is
 // scanned at once, whatever the rescan interval.
@@ -153,6 +161,16 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			}
 		}
 	}()
+
+	retryDelay, maxRetries := deferredScanRetryDelay, deferredScanMaxRetries
+	arm := func(state *profileScanState, wait time.Duration) {
+		state.timer = time.AfterFunc(wait, func() {
+			select {
+			case due <- state:
+			case <-done:
+			}
+		})
+	}
 
 	for {
 		var obj *spdxv1beta1.ContainerProfile
@@ -222,15 +240,24 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 				state.pending = obj
 				if state.timer == nil {
 					// spread the deferred scans of profiles that were scanned together
-					wait += rand.N(rescanInterval/10 + 1)
-					state.timer = time.AfterFunc(wait, func() {
-						select {
-						case due <- state:
-						case <-done:
-						}
-					})
+					arm(state, wait+rand.N(rescanInterval/10+1))
 				}
 				continue
+			}
+		}
+
+		// Nothing else would scan a deferred update whose instance lookup fails, so it is
+		// retried; an update that fails on arrival only replaces the one awaiting a retry.
+		missed := func() {
+			switch {
+			case state == nil:
+			case !deferred:
+				if state.timer != nil {
+					state.pending = obj
+				}
+			case state.retries < maxRetries:
+				arm(state, retryDelay<<state.retries)
+				state.retries++
 			}
 		}
 
@@ -238,6 +265,7 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 		// The host profile has no pod: its instance is the Node it was learned on.
 		if isHost {
 			if wh.cfg.SkipProfilesWithoutInstances() && !wh.nodeExists(hostNode) {
+				missed()
 				continue
 			}
 		} else {
@@ -248,13 +276,16 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			if err != nil {
 				if wh.cfg.SkipProfilesWithoutInstances() {
 					logger.L().Debug("skipping container profile without a pod", helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
+					missed()
 					continue
 				}
 				logger.L().Error("failed loading pod spec", helpers.String("wlid", obj.Annotations[helpersv1.WlidMetadataKey]), helpers.String("name", obj.Name), helpers.String("namespace", obj.Namespace), helpers.Error(err))
+				missed()
 				continue
 			}
 			// eventually skip processing if there is no matching pod
 			if wh.cfg.SkipProfilesWithoutInstances() && !podIsPresent(pod) {
+				missed()
 				continue
 			}
 		}

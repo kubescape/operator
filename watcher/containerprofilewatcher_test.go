@@ -1208,6 +1208,34 @@ func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
 		require.Never(t, func() bool { return len(commands) > 2 }, 400*time.Millisecond, 5*time.Millisecond)
 	})
 
+	t.Run("a deferred scan is retried until its pod can be found", func(t *testing.T) {
+		defer func(delay time.Duration) { deferredScanRetryDelay = delay }(deferredScanRetryDelay)
+		deferredScanRetryDelay = 50 * time.Millisecond
+
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = 200 * time.Millisecond
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		client := k8sfake.NewClientset(pod)
+		wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(client), nil, nil)
+
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, client.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{}))
+		events <- added(profile("2", helpersv1.Partial))
+		// the interval and at least one failed attempt pass with no pod
+		require.Never(t, func() bool { return len(commands) > 1 }, 400*time.Millisecond, 10*time.Millisecond)
+		_, err = client.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod.DeepCopy(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, 10*time.Second, 10*time.Millisecond)
+	})
+
 	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
 		events := make(chan watch.Event)
 		commands := make(chan *apis.Command, 4)
@@ -1220,4 +1248,37 @@ func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
 		require.Never(t, func() bool { return len(commands) > 1 }, 500*time.Millisecond, 10*time.Millisecond)
 		require.Len(t, commands, 1)
 	})
+}
+
+// With the default configuration, three updates of one profile in a row are one scan now;
+// the latest update is scanned later, when the rescan interval ends.
+func TestHandleContainerProfileEvents_DefaultIntervalCoalescesUpdates(t *testing.T) {
+	cfg, err := config.LoadConfig("../configuration")
+	require.NoError(t, err)
+	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+	require.NoError(t, err)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sfake.NewClientset(pod)), nil, nil)
+
+	events := make(chan watch.Event, 3)
+	for _, version := range []string{"1", "2", "3"} {
+		events <- watch.Event{Type: watch.Modified, Object: &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-web", Namespace: pod.Namespace, UID: "original", ResourceVersion: version,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "instance",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.StatusMetadataKey:     helpersv1.Completed,
+				helpersv1.CompletionMetadataKey: helpersv1.Partial,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
+		}}}
+	}
+	close(events)
+	commands := make(chan *apis.Command, 3)
+	wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+	t.Logf("3 updates of one profile produced %d scan command(s)", len(commands))
+	require.Len(t, commands, 1)
 }

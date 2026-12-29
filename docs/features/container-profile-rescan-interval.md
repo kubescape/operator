@@ -23,6 +23,7 @@ learning state and the time of the last scan it sent.
 | `kubescape.io/status` or `kubescape.io/completion` changed | Scanned at once |
 | Any other update inside the interval | Deferred: the latest such update is scanned when the interval ends, plus a random delay of up to 10% of the interval |
 | Update after the interval | Scanned at once |
+| Deferred scan comes due but its pod or node cannot be found | Retried after 1m, doubling each time, up to 5 times; a deletion, a recreation or a later scan of the profile cancels the retries |
 | Profile deleted | Its state and any deferred scan are dropped |
 | Profile recreated under the same name (new UID) | The old state and deferred scan are dropped; the new profile is scanned at once |
 
