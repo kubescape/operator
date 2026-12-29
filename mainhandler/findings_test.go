@@ -150,22 +150,23 @@ func TestResolveSelectorTargets_FailsOnUnreadableSummary(t *testing.T) {
 	assert.Empty(t, targets)
 }
 
-func TestResolveSelectorTargets_SkipsSummaryDeletedBetweenLists(t *testing.T) {
+// storage deletes a truncated summary when a full spec list reads it
+func TestResolveSelectorTargets_FailsOnTruncatedSummary(t *testing.T) {
 	controls := map[string]spdxv1beta1.ScannedControlSummary{"C-0016": failedControl("C-0016", "High")}
 	severities := spdxv1beta1.WorkloadConfigurationScanSeveritiesSummary{High: 1}
-	deleted := scanSummary("payments", "Deployment", "web", controls, severities)
-	storageClient := kssfake.NewSimpleClientset(scanSummary("payments", "Deployment", "api", controls, severities), deleted)
+	truncated := scanSummary("payments", "Deployment", "web", controls, severities)
+	storageClient := kssfake.NewSimpleClientset(scanSummary("payments", "Deployment", "api", controls, severities), truncated)
 	storageClient.PrependReactor("list", "workloadconfigurationscansummaries", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if action.(k8stesting.ListActionImpl).ListOptions.ResourceVersion != softwarecomposition.ResourceVersionFullSpec {
 			return false, nil, nil
 		}
-		return false, nil, storageClient.Tracker().Delete(action.GetResource(), deleted.Namespace, deleted.Name)
+		return false, nil, storageClient.Tracker().Delete(action.GetResource(), truncated.Namespace, truncated.Name)
 	})
 	ah := newResolver(storageClient, newTestConfig(config.Config{Namespace: "kubescape"}))
 
 	targets, err := ah.resolveSelectorTargets(context.Background(), &apis.OperatorActionSelector{Control: "C-0016"})
-	require.NoError(t, err)
-	assert.Contains(t, targets, remediators.Target{Kind: "Deployment", Namespace: "payments", Name: "api"})
+	require.ErrorContains(t, err, "payments/"+truncated.Name)
+	assert.Empty(t, targets)
 }
 
 func TestResolveSelectorTargets_ByMinSeverity(t *testing.T) {
