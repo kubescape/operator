@@ -304,7 +304,11 @@ func (h *deletedCleanerHandler) deleteScanArtifacts(ctx context.Context, uObject
 
 	if selector, ok := rbacRecordSelector(uObject); ok {
 		opts := metav1.ListOptions{LabelSelector: selector.String()}
-		scanOpts := metav1.ListOptions{LabelSelector: selector.String(), ResourceVersion: softwarecomposition.ResourceVersionFullSpec}
+		scanOpts := opts
+		// bindings only need metadata, and a full spec list leaves out scans storage can't read
+		if kind := uObject.GetKind(); kind != "RoleBinding" && kind != "ClusterRoleBinding" {
+			scanOpts.ResourceVersion = softwarecomposition.ResourceVersionFullSpec
+		}
 		relatedByName := map[string][]v1beta1.WorkloadScanRelatedObject{}
 		if scans, err := storageClient.SpdxV1beta1().WorkloadConfigurationScans(kubescapeNamespace).List(ctx, scanOpts); err != nil {
 			attempt("list of RBAC workload configurations", err)

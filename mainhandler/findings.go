@@ -79,9 +79,26 @@ func (actionHandler *ActionHandler) resolveSelectorTargets(ctx context.Context, 
 	// across all of them, which stays the default for a cluster-wide selector.
 	// Without this the selector always resolved cluster-wide, so a caller asking
 	// for one namespace silently got every matching workload in the cluster.
-	summaries, err := actionHandler.ksStorageClient.SpdxV1beta1().WorkloadConfigurationScanSummaries(selector.Namespace).List(ctx, metav1.ListOptions{ResourceVersion: softwarecomposition.ResourceVersionFullSpec})
+	client := actionHandler.ksStorageClient.SpdxV1beta1().WorkloadConfigurationScanSummaries(selector.Namespace)
+	stored, err := client.List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("operatorAction: failed to list configuration scan summaries: %w", err)
+	}
+	summaries, err := client.List(ctx, metav1.ListOptions{ResourceVersion: softwarecomposition.ResourceVersionFullSpec})
+	if err != nil {
+		return nil, fmt.Errorf("operatorAction: failed to list configuration scan summaries: %w", err)
+	}
+
+	// a full spec list leaves out summaries storage can't read, without an error
+	read := make(map[string]struct{}, len(summaries.Items))
+	for i := range summaries.Items {
+		read[summaries.Items[i].Namespace+"/"+summaries.Items[i].Name] = struct{}{}
+	}
+	for i := range stored.Items {
+		name := stored.Items[i].Namespace + "/" + stored.Items[i].Name
+		if _, ok := read[name]; !ok {
+			return nil, fmt.Errorf("operatorAction: configuration scan summary %s could not be read", name)
+		}
 	}
 
 	var targets []remediators.Target

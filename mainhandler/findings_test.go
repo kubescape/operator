@@ -128,6 +128,28 @@ func TestResolveSelectorTargets_ListsFullSpec(t *testing.T) {
 	}
 }
 
+// storage leaves a summary it cannot read out of a full spec list without an error
+func TestResolveSelectorTargets_FailsOnUnreadableSummary(t *testing.T) {
+	controls := map[string]spdxv1beta1.ScannedControlSummary{"C-0016": failedControl("C-0016", "High")}
+	severities := spdxv1beta1.WorkloadConfigurationScanSeveritiesSummary{High: 1}
+	readable := scanSummary("payments", "Deployment", "api", controls, severities)
+	unreadable := scanSummary("payments", "Deployment", "web", controls, severities)
+	storageClient := kssfake.NewSimpleClientset(readable, unreadable)
+	storageClient.PrependReactor("list", "workloadconfigurationscansummaries", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.ListActionImpl).ListOptions.ResourceVersion != softwarecomposition.ResourceVersionFullSpec {
+			return false, nil, nil
+		}
+		return true, &spdxv1beta1.WorkloadConfigurationScanSummaryList{
+			Items: []spdxv1beta1.WorkloadConfigurationScanSummary{*readable},
+		}, nil
+	})
+	ah := newResolver(storageClient, newTestConfig(config.Config{Namespace: "kubescape"}))
+
+	targets, err := ah.resolveSelectorTargets(context.Background(), &apis.OperatorActionSelector{Control: "C-0016"})
+	require.ErrorContains(t, err, "payments/"+unreadable.Name)
+	assert.Empty(t, targets)
+}
+
 func TestResolveSelectorTargets_ByMinSeverity(t *testing.T) {
 	storageClient := kssfake.NewSimpleClientset(
 		scanSummary("payments", "Deployment", "critical-api", nil,

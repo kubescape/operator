@@ -231,6 +231,28 @@ func TestDeletedCleanerFindsAnRBACScanWithoutItsSummary(t *testing.T) {
 	assert.Empty(t, remainingScans(t, client))
 }
 
+// storage leaves a scan it cannot read out of a full spec list without an error
+func TestDeletedCleanerRemovesAnUnreadableScanWithItsBinding(t *testing.T) {
+	h, client := newCleaner(t, tripletRecords(t, sa("app"), role("reader"), binding("app-reader"))...)
+	client.PrependReactor("list", "workloadconfigurationscans", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.ListActionImpl).ListOptions.ResourceVersion != softwarecomposition.ResourceVersionFullSpec {
+			return false, nil, nil
+		}
+		return true, &v1beta1.WorkloadConfigurationScanList{}, nil
+	})
+	for _, deleted := range []*unstructured.Unstructured{
+		deletedObject("rbac.authorization.k8s.io/v1", "Role", "team", "reader"),
+		deletedObject("v1", "ServiceAccount", "team", "app"),
+	} {
+		require.NoError(t, h.deleteScanArtifacts(context.Background(), deleted, client))
+		assert.Len(t, remainingScans(t, client), 1, deleted.GetKind())
+		assert.Len(t, remainingSummaries(t, client), 1, deleted.GetKind())
+	}
+	require.NoError(t, h.deleteScanArtifacts(context.Background(), deletedObject("rbac.authorization.k8s.io/v1", "RoleBinding", "team", "app-reader"), client))
+	assert.Empty(t, remainingScans(t, client))
+	assert.Empty(t, remainingSummaries(t, client))
+}
+
 // A scan whose delete failed stays discoverable: the next cleanup of the same object finds
 // it by its labels even though its summary is gone.
 func TestDeletedCleanerRemovesAnRBACScanOnTheNextRunAfterAFailedDelete(t *testing.T) {
