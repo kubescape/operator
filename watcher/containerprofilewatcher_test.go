@@ -1208,31 +1208,6 @@ func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
 		require.Never(t, func() bool { return len(commands) > 2 }, 400*time.Millisecond, 5*time.Millisecond)
 	})
 
-	t.Run("a deferred scan is dropped when storage no longer holds the profile", func(t *testing.T) {
-		for _, tc := range []struct {
-			name         string
-			stored       []runtime.Object
-			wantCommands int
-		}{
-			{"deleted, its event still in cooldown", nil, 1},
-			{"still stored", []runtime.Object{profile("2", helpersv1.Partial)}, 2},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				wh := newHandler(t, 200*time.Millisecond)
-				wh.storageClient = kssfake.NewSimpleClientset(tc.stored...)
-				events := make(chan watch.Event)
-				commands := make(chan *apis.Command, 4)
-				go wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
-				defer close(events)
-
-				events <- added(profile("1", helpersv1.Partial))
-				events <- added(profile("2", helpersv1.Partial))
-				require.Eventually(t, func() bool { return len(commands) == tc.wantCommands }, 5*time.Second, 10*time.Millisecond)
-				require.Never(t, func() bool { return len(commands) > tc.wantCommands }, 500*time.Millisecond, 10*time.Millisecond)
-			})
-		}
-	})
-
 	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
 		events := make(chan watch.Event)
 		commands := make(chan *apis.Command, 4)

@@ -3,7 +3,6 @@ package watcher
 import (
 	"context"
 	"fmt"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"math/rand/v2"
 	"strings"
 	"time"
@@ -166,11 +165,6 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			}
 			woken.timer = nil
 			obj, deferred = woken.pending, true
-			// its deletion may still be waiting in the cooldown queue
-			if wh.profileIsGone(obj) {
-				forget(obj.UID)
-				continue
-			}
 		case e, open := <-eventQueue.ResultChan:
 			if !open {
 				return
@@ -273,20 +267,6 @@ func (wh *WatchHandler) HandleContainerProfileEvents(eventQueue *CooldownQueue, 
 			lastSent[obj.UID] = &profileScanState{version: obj.ResourceVersion, phase: phase, sentAt: time.Now()}
 		}
 	}
-}
-
-// profileIsGone reports whether storage no longer holds this very profile.
-func (wh *WatchHandler) profileIsGone(obj *spdxv1beta1.ContainerProfile) bool {
-	if wh.storageClient == nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	current, err := wh.storageClient.SpdxV1beta1().ContainerProfiles(obj.Namespace).Get(ctx, obj.Name, metav1.GetOptions{})
-	if err != nil {
-		return apierrors.IsNotFound(err)
-	}
-	return current.UID != obj.UID
 }
 
 // sendContainerProfileCommand asks kubevuln to scan the profile, passing the pod when there is one.
