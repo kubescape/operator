@@ -27,8 +27,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestHandleContainerProfileEvents(t *testing.T) {
@@ -583,7 +586,7 @@ func TestContainerProfileRelistSkipsOrphanedInstances(t *testing.T) {
 	}{
 		{profiles[2], pod.Name}, {profiles[4], statefulPod.Name}, {profiles[14], daemonPod.Name}, {profiles[5], jobPod.Name}, {profiles[6], expressionPod.Name}, {profiles[9], directPod.Name},
 	} {
-		got, err := wh.podForProfile(tc.profile)
+		got, err := wh.podForProfile(context.Background(), tc.profile)
 		require.NoError(t, err, tc.profile.Name)
 		require.NotNil(t, got, "%s must resolve to its pod", tc.profile.Name)
 		assert.Equal(t, tc.pod, got.Name, tc.profile.Name)
@@ -658,7 +661,7 @@ func TestHandleContainerProfileEvents_WorkloadPodCarriesPullSecrets(t *testing.T
 
 // hasMatchingPod is what the handler's no-instance filter decides from podForProfile.
 func hasMatchingPod(wh *WatchHandler, obj *spdxv1beta1.ContainerProfile) bool {
-	pod, err := wh.podForProfile(obj)
+	pod, err := wh.podForProfile(context.Background(), obj)
 	return err == nil && podIsPresent(pod)
 }
 
@@ -686,13 +689,13 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 		}}}
 	}
 
-	got, err := wh.podForProfile(profileFor("batch", "Job", job.Name))
+	got, err := wh.podForProfile(context.Background(), profileFor("batch", "Job", job.Name))
 	require.NoError(t, err)
 	require.NotNil(t, got, "the Job's own pod must be found among the pods its selector overlaps")
 	assert.Equal(t, jobPod.Name, got.Name)
 	assert.Equal(t, []corev1.LocalObjectReference{{Name: "jobcred"}}, got.Spec.ImagePullSecrets)
 
-	got, err = wh.podForProfile(profileFor("apps", "Deployment", deployment.Name))
+	got, err = wh.podForProfile(context.Background(), profileFor("apps", "Deployment", deployment.Name))
 	require.NoError(t, err)
 	require.NotNil(t, got, "the Deployment's pod must be found through its ReplicaSet")
 	assert.Equal(t, webPod.Name, got.Name)
@@ -700,7 +703,7 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 
 	// with the Job's own pod gone, the pods its selector overlaps are no substitute
 	require.NoError(t, k8sClient.CoreV1().Pods(namespace).Delete(context.Background(), jobPod.Name, metav1.DeleteOptions{}))
-	got, err = wh.podForProfile(profileFor("batch", "Job", job.Name))
+	got, err = wh.podForProfile(context.Background(), profileFor("batch", "Job", job.Name))
 	require.NoError(t, err)
 	assert.Nil(t, got, "another workload's pod must not lend its credentials to the Job")
 }
@@ -818,7 +821,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		wh := newHandler(t, []runtime.Object{newPod, oldPod, strayPod, otherPod}, []runtime.Object{cronJob, newJob, oldJob, otherJob})
 		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
 
-		got, err := wh.podForProfile(newProfile)
+		got, err := wh.podForProfile(context.Background(), newProfile)
 		require.NoError(t, err)
 		require.NotNil(t, got, "new CronJob profile must resolve to the matching revision pod")
 		assert.Equal(t, newPod.Name, got.Name)
@@ -866,7 +869,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		delete(profile.Labels, helpersv1.TemplateHashKey)
 
 		wh := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, newPod.Name, got.Name)
@@ -896,7 +899,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		// Only the new revision's pod remains; the old revision's profile must not match it.
 		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
 		oldProfile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
-		got, err := whOnlyNew.podForProfile(oldProfile)
+		got, err := whOnlyNew.podForProfile(context.Background(), oldProfile)
 		require.NoError(t, err)
 		assert.Nil(t, got, "old revision profile must not match a pod from the new revision")
 		assert.False(t, hasMatchingPod(whOnlyNew, oldProfile))
@@ -904,7 +907,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		// Only the old revision's pod remains; the new revision's profile must not reuse oldcred.
 		whOnlyOld := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob, newJob})
 		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
-		got, err = whOnlyOld.podForProfile(newProfile)
+		got, err = whOnlyOld.podForProfile(context.Background(), newProfile)
 		require.NoError(t, err)
 		assert.Nil(t, got, "new revision profile must not match a pod from the old revision")
 		assert.False(t, hasMatchingPod(whOnlyOld, newProfile))
@@ -939,7 +942,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		livePod := newCronJobPod("z-live-pod", liveJob.Name, liveJob.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": liveJob.Name})
 
 		wh := newHandler(t, []runtime.Object{livePod, terminatingPod}, []runtime.Object{cronJob, liveJob, terminatingJob, noSelectorJob})
-		got, err := wh.podForProfile(generatedCronJobProfile(t, cronJob.Name, livePod, nil))
+		got, err := wh.podForProfile(context.Background(), generatedCronJobProfile(t, cronJob.Name, livePod, nil))
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, livePod.Name, got.Name)
@@ -961,7 +964,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 
 		profile := generatedCronJobProfile(t, cronJob.Name, profilePod, []string{excludePath})
 		whWithExclude := newHandler(t, []runtime.Object{livePod}, []runtime.Object{cronJob, job}, excludePath)
-		got, err := whWithExclude.podForProfile(profile)
+		got, err := whWithExclude.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, livePod.Name, got.Name)
@@ -990,7 +993,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		// Two retained revisions with different pull secrets: must not pick an unverified pod.
 		whBoth := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
 		legacy := cronJobProfile(cronJob.Name)
-		got, err := whBoth.podForProfile(legacy)
+		got, err := whBoth.podForProfile(context.Background(), legacy)
 		require.NoError(t, err)
 		assert.Nil(t, got, "legacy profile without template hash must not attach an unverified pod")
 		assert.False(t, hasMatchingPod(whBoth, legacy))
@@ -1000,7 +1003,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 
 		// Only one revision's pod remaining (matching revision missing): must still return nil.
 		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
-		got, err = whOnlyNew.podForProfile(legacy)
+		got, err = whOnlyNew.podForProfile(context.Background(), legacy)
 		require.NoError(t, err)
 		assert.Nil(t, got, "legacy profile must not match a retained pod from another revision")
 		assert.False(t, hasMatchingPod(whOnlyNew, legacy))
@@ -1019,7 +1022,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		profile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
 
 		wh := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		assert.Nil(t, got)
 
@@ -1036,7 +1039,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		matchingCronJob := cronJob.DeepCopy()
 		matchingCronJob.UID = "old-cron-uid"
 		whMatch := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{matchingCronJob, oldJob})
-		got, err = whMatch.podForProfile(profile)
+		got, err = whMatch.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, oldPod.Name, got.Name)
@@ -1055,7 +1058,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		profile := generatedCronJobProfile(t, cronJob.Name, pod, nil)
 
 		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		assert.Nil(t, got)
 
@@ -1074,7 +1077,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		matchingJob := job.DeepCopy()
 		matchingJob.OwnerReferences = []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: matchingCronJob.UID}}
 		whMatch := newHandler(t, []runtime.Object{pod}, []runtime.Object{matchingCronJob, matchingJob})
-		got, err = whMatch.podForProfile(profile)
+		got, err = whMatch.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, pod.Name, got.Name)
@@ -1109,7 +1112,7 @@ func TestPodForProfile_CronJob(t *testing.T) {
 		profile.Labels[helpersv1.RelatedNamespaceMetadataKey] = targetNS
 
 		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
-		got, err := wh.podForProfile(profile)
+		got, err := wh.podForProfile(context.Background(), profile)
 		require.NoError(t, err)
 		assert.Nil(t, got, "CronJob profile must not resolve pods from a different namespace")
 		assert.False(t, hasMatchingPod(wh, profile))
@@ -1353,4 +1356,193 @@ func TestHandleContainerProfileEvents_DefaultIntervalCoalescesUpdates(t *testing
 	wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
 	t.Logf("3 updates of one profile produced %d scan command(s)", len(commands))
 	require.Len(t, commands, 1)
+}
+
+func TestContainerProfileWatchStopsOnContextCancel(t *testing.T) {
+	storageClient := kssfake.NewSimpleClientset()
+	fakeWatcher := watch.NewFake()
+	watchStarted := make(chan struct{})
+	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		close(watchStarted)
+		return true, fakeWatcher, nil
+	})
+
+	wh := &WatchHandler{
+		storageClient: storageClient,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.ContainerProfileWatch(ctx, nil)
+	}()
+
+	select {
+	case <-watchStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for ContainerProfile watch to start")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ContainerProfileWatch did not exit after context cancellation")
+	}
+
+	assert.True(t, fakeWatcher.IsStopped(), "expected container profile watcher to be stopped on context cancellation")
+}
+
+func TestHandleContainerProfileEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{})
+	require.NoError(t, err)
+	wh := &WatchHandler{
+		cfg:    cfg,
+		k8sAPI: utils.NewK8sInterfaceFake(k8sfake.NewClientset()),
+	}
+
+	profile := hostContainerProfile("worker-1")
+	_, err = wh.k8sAPI.KubernetesClient.CoreV1().Nodes().Create(context.Background(), &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Run("blocked command send", func(t *testing.T) {
+		events := make(chan watch.Event)
+		cmdCh := make(chan *apis.Command) // unbuffered, no receiver
+		errCh := make(chan error)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		}()
+
+		// Hand off synchronously via the unbuffered events channel so cancel() cannot
+		// fire before the handler reads the event and enters the send path.
+		events <- watch.Event{Type: watch.Added, Object: profile}
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleContainerProfileEvents remained blocked on command send after context cancellation")
+		}
+	})
+
+	t.Run("blocked error send", func(t *testing.T) {
+		events := make(chan watch.Event)
+		cmdCh := make(chan *apis.Command)
+		errCh := make(chan error) // unbuffered, no receiver
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		}()
+
+		// Hand off synchronously via the unbuffered events channel so cancel() cannot
+		// fire before the handler reads the event and enters the error send path.
+		events <- watch.Event{Type: watch.Added, Object: &corev1.Pod{}}
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleContainerProfileEvents remained blocked on error send after context cancellation")
+		}
+	})
+}
+
+type blockingNodeLookupClient struct {
+	kubernetes.Interface
+	core typedcorev1.CoreV1Interface
+}
+
+func (c *blockingNodeLookupClient) CoreV1() typedcorev1.CoreV1Interface {
+	return c.core
+}
+
+type blockingCoreV1 struct {
+	typedcorev1.CoreV1Interface
+	nodes typedcorev1.NodeInterface
+}
+
+func (c *blockingCoreV1) Nodes() typedcorev1.NodeInterface {
+	return c.nodes
+}
+
+type blockingNodes struct {
+	typedcorev1.NodeInterface
+	started chan struct{}
+}
+
+func (n *blockingNodes) Get(ctx context.Context, _ string, _ metav1.GetOptions) (*corev1.Node, error) {
+	select {
+	case <-n.started:
+	default:
+		close(n.started)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestHandleContainerProfileEventsStopsOnContextCancelDuringInFlightLookup(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{
+		SkipProfilesWithoutInstances: true,
+	})
+	require.NoError(t, err)
+
+	baseClient := k8sfake.NewClientset()
+	lookupStarted := make(chan struct{})
+	client := &blockingNodeLookupClient{
+		Interface: baseClient,
+		core: &blockingCoreV1{
+			CoreV1Interface: baseClient.CoreV1(),
+			nodes: &blockingNodes{
+				NodeInterface: baseClient.CoreV1().Nodes(),
+				started:       lookupStarted,
+			},
+		},
+	}
+
+	wh := &WatchHandler{
+		cfg:    cfg,
+		k8sAPI: utils.NewK8sInterfaceFake(client),
+	}
+
+	events := make(chan watch.Event, 1)
+	events <- watch.Event{Type: watch.Added, Object: hostContainerProfile("worker-1")}
+	cmdCh := make(chan *apis.Command, 1)
+	errCh := make(chan error, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for in-flight node lookup")
+	}
+
+	cancel()
+	close(events)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleContainerProfileEvents remained blocked on in-flight lookup after context cancellation")
+	}
 }
