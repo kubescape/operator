@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -428,48 +429,64 @@ func TestDiscoveryService_ListServicesError_DoesNotDeleteCRDs(t *testing.T) {
 // interval the way main does and runs the real loop: without a guard, a
 // missing or non-positive interval re-lists services in a tight loop.
 func TestDiscoveryServiceHandler_NonPositiveIntervalDoesNotSpin(t *testing.T) {
-	for name, serviceScanConfig := range map[string]string{
-		"missing":  `{"enabled":true}`,
-		"zero":     `{"enabled":true,"interval":"0s"}`,
-		"negative": `{"enabled":true,"interval":"-5s"}`,
+	for _, tc := range []struct {
+		name     string
+		config   string
+		interval time.Duration
+	}{
+		{name: "missing", config: `{"enabled":true}`},
+		{name: "zero", config: `{"enabled":true,"interval":"0s"}`},
+		{name: "negative", config: `{"enabled":true,"interval":"-5s"}`},
+		{name: "direct zero"},
+		{name: "direct negative", interval: -5 * time.Second},
 	} {
-		t.Run(name, func(t *testing.T) {
-			viper.Reset()
-			defer viper.Reset()
-			dir := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{"serviceScanConfig":`+serviceScanConfig+`}`), 0600))
-			components, err := config.LoadCapabilitiesConfig(dir)
-			require.NoError(t, err)
-			require.True(t, components.ServiceScanConfig.Enabled)
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				interval := tc.interval
+				if tc.config != "" {
+					viper.Reset()
+					defer viper.Reset()
+					dir := t.TempDir()
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{"serviceScanConfig":`+tc.config+`}`), 0600))
+					components, err := config.LoadCapabilitiesConfig(dir)
+					require.NoError(t, err)
+					require.True(t, components.ServiceScanConfig.Enabled)
+					interval = components.ServiceScanConfig.Interval
+				}
 
-			var lists atomic.Int64
-			regClient := kubernetesFake.NewSimpleClientset()
-			regClient.PrependReactor("list", "services", func(clienttesting.Action) (bool, runtime.Object, error) {
-				lists.Add(1)
-				return false, nil, nil
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var lists atomic.Int64
+				regClient := kubernetesFake.NewSimpleClientset()
+				regClient.PrependReactor("list", "services", func(clienttesting.Action) (bool, runtime.Object, error) {
+					if lists.Add(1) > 1 {
+						// Allow the test clock to advance even if discovery starts spinning.
+						<-ctx.Done()
+					}
+					return false, nil, nil
+				})
+				dynamicClient := dynamicFake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+					ServiceScanSchema: "ServiceScanList",
+				})
+				kubeClient := &k8sinterface.KubernetesApi{KubernetesClient: regClient, DynamicClient: dynamicClient}
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					DiscoveryServiceHandler(ctx, kubeClient, interval)
+				}()
+
+				require.Eventually(t, func() bool { return lists.Load() >= 1 }, time.Second, 5*time.Millisecond)
+				time.Sleep(200 * time.Millisecond)
+				assert.Equal(t, int64(1), lists.Load(), "service discovery should run once and then wait, not re-list immediately")
+
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("DiscoveryServiceHandler did not return after the context was cancelled")
+				}
 			})
-			dynamicClient := dynamicFake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-				ServiceScanSchema: "ServiceScanList",
-			})
-			kubeClient := &k8sinterface.KubernetesApi{KubernetesClient: regClient, DynamicClient: dynamicClient}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				DiscoveryServiceHandler(ctx, kubeClient, components.ServiceScanConfig.Interval)
-			}()
-
-			require.Eventually(t, func() bool { return lists.Load() >= 1 }, time.Second, 5*time.Millisecond)
-			time.Sleep(200 * time.Millisecond)
-			assert.Equal(t, int64(1), lists.Load(), "service discovery should run once and then wait, not re-list immediately")
-
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("DiscoveryServiceHandler did not return after the context was cancelled")
-			}
 		})
 	}
 }
