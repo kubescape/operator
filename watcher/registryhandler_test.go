@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -31,6 +32,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 )
 
 func deleteRegistryCommand(t *testing.T, name string) v1alpha1.OperatorCommand {
@@ -139,6 +142,9 @@ func TestUpdateRegistryWithoutScanFrequencyRemovesTheSchedule(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			objects := append(registryObjects("registry-a", withSchedule), registryObjects("registry-b", true)...)
+			if withSchedule {
+				objects[3].(*batchv1.CronJob).UID = "previous"
+			}
 			h, client := newRegistryHandler(t, objects...)
 			dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 			dynamicClient.PrependReactor("patch", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -150,8 +156,173 @@ func TestUpdateRegistryWithoutScanFrequencyRemovesTheSchedule(t *testing.T) {
 
 			require.NoError(t, h.upsertRegistry(context.Background(), cmd, false))
 
+			for _, action := range client.Actions() {
+				if del, ok := action.(k8stesting.DeleteActionImpl); ok && del.GetResource().Resource == "cronjobs" {
+					require.True(t, withSchedule)
+					require.NotNil(t, del.DeleteOptions.Preconditions)
+					require.NotNil(t, del.DeleteOptions.Preconditions.UID)
+					assert.Equal(t, "previous", string(*del.DeleteOptions.Preconditions.UID))
+					assert.Equal(t, ptr.To(metav1.DeletePropagationBackground), del.DeleteOptions.PropagationPolicy)
+				}
+			}
 			assert.Equal(t, map[string]bool{"secret": true, "configmap": true, "job": true, "cronjob": false}, remaining(t, client, "registry-a"))
 			assert.True(t, remaining(t, client, "registry-b")["cronjob"], "another registry's schedule stays")
+		})
+	}
+}
+
+// Dynamic fake clients record Apply as a patch but do not implement server-side
+// apply. Inspect the requests and use the typed fake for the live schedule.
+func TestRegistryUpdateRecovery(t *testing.T) {
+	const name = "registry-a"
+	const schedule = "15 3 * * *"
+	cmd := func(version, frequency string) v1alpha1.OperatorCommand {
+		registry := armotypes.HarborImageRegistry{InstanceURL: "https://harbor.example", Username: "scanner", Password: version}
+		registry.Provider = armotypes.Harbor
+		registry.ResourceName = name
+		registry.ScanFrequency = frequency
+		registry.Repositories = []string{version}
+		body, err := json.Marshal(registry)
+		require.NoError(t, err)
+		return v1alpha1.OperatorCommand{Spec: v1alpha1.OperatorCommandSpec{Body: body, CommandType: string(command.OperatorCommandTypeUpdateRegistry)}}
+	}
+
+	for _, tc := range []struct {
+		fail       string
+		frequency  string
+		wantWrites []string
+	}{
+		{"template", schedule, nil},
+		{"terminating", schedule, nil},
+		{"suspend", "", nil},
+		{"secrets", "", []string{"secrets"}},
+		{"configmaps", "", []string{"secrets", "configmaps"}},
+		{"cronjobs", "0 1 * * *", []string{"secrets", "configmaps", "cronjobs"}},
+		{"delete", "", []string{"secrets", "configmaps"}},
+		{"jobs", "0 1 * * *", []string{"secrets", "configmaps", "jobs"}},
+	} {
+		t.Run(tc.fail, func(t *testing.T) {
+			var template corev1.ConfigMap
+			require.NoError(t, yaml.Unmarshal(registryTemplateConfiMap, &template))
+			objects := registryObjects(name, true)
+			if tc.fail == "terminating" {
+				objects[3].(*batchv1.CronJob).DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			h, client := newRegistryHandler(t, append(objects, &template)...)
+			dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			h.k8sAPI.DynamicClient = dyn
+			failure := errors.New("injected write failure")
+			fail := tc.fail
+			dyn.PrependReactor("patch", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetResource().Resource == fail {
+					return true, nil, failure
+				}
+				return true, nil, nil
+			})
+			client.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if fail == "template" {
+					return true, nil, failure
+				}
+				return false, nil, nil
+			})
+			client.PrependReactor("*", "cronjobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if (action.GetVerb() == "patch" && fail == "suspend") || (action.GetVerb() == "delete" && fail == "delete") {
+					return true, nil, failure
+				}
+				return false, nil, nil
+			})
+			ctx := context.Background()
+			err := h.upsertRegistry(ctx, cmd("first", tc.frequency), tc.fail == "jobs")
+			if tc.fail == "terminating" {
+				require.ErrorContains(t, err, "still being deleted")
+				require.Empty(t, dyn.Actions())
+				return
+			}
+			require.ErrorIs(t, err, failure)
+			var writes []string
+			for _, action := range dyn.Actions() {
+				writes = append(writes, action.GetResource().Resource)
+			}
+			assert.Equal(t, tc.wantWrites, writes)
+			old, err := client.BatchV1().CronJobs("kubescape").Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err, "a failed input must not delete the schedule")
+			assert.Equal(t, tc.fail != "suspend" && tc.fail != "template", ptr.Deref(old.Spec.Suspend, false), "the old schedule must stay paused after a partial write")
+
+			// A new update can supersede a failed removal. No delayed retry
+			// should apply the old inputs or delete the replacement schedule.
+			fail = ""
+			dyn.ClearActions()
+			require.NoError(t, h.upsertRegistry(ctx, cmd("latest", schedule), false))
+			actions := dyn.Actions()
+			require.Len(t, actions, 3)
+			for i, resource := range []string{"secrets", "configmaps", "cronjobs"} {
+				require.Equal(t, resource, actions[i].GetResource().Resource)
+				patch := actions[i].(k8stesting.PatchAction).GetPatch()
+				if resource == "cronjobs" {
+					var job batchv1.CronJob
+					require.NoError(t, json.Unmarshal(patch, &job))
+					require.Equal(t, schedule, job.Spec.Schedule)
+					require.NotNil(t, job.Spec.Suspend)
+					require.False(t, *job.Spec.Suspend)
+				} else {
+					require.Contains(t, string(patch), "latest")
+					require.NotContains(t, string(patch), "first")
+				}
+			}
+		})
+	}
+}
+
+// A command can be listed again after a restart if its final status write
+// failed. Its old settings must not disturb a newer successful update.
+func TestRegistryUpdateReplay(t *testing.T) {
+	for _, rejectStart := range []bool{true, false} {
+		name := "completion write rejected"
+		if rejectStart {
+			name = "start write rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, client := newRegistryHandler(t, registryObjects("registry-a", true)...)
+			cmd := deleteRegistryCommand(t, "registry-a")
+			cmd.Spec.CommandType = string(command.OperatorCommandTypeUpdateRegistry)
+			cmd.Name, cmd.Namespace, cmd.ResourceVersion = "update", "kubescape", "1"
+			dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			h.k8sAPI.DynamicClient = dyn
+			var statuses []v1alpha1.OperatorCommandStatus
+			dyn.PrependReactor("patch", "operatorcommands", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				require.Equal(t, "status", action.GetSubresource())
+				var patch v1alpha1.OperatorCommand
+				require.NoError(t, json.Unmarshal(action.(k8stesting.PatchAction).GetPatch(), &patch))
+				statuses = append(statuses, patch.Status)
+				require.Equal(t, cmd.ResourceVersion, patch.ResourceVersion)
+				if rejectStart || patch.Status.Completed {
+					return true, nil, errors.New("status write rejected")
+				}
+				cmd.Status, cmd.ResourceVersion = patch.Status, "2"
+				updated := &unstructured.Unstructured{}
+				updated.SetResourceVersion(cmd.ResourceVersion)
+				return true, updated, nil
+			})
+			h.handleCommand(cmd)
+			require.NotEmpty(t, statuses)
+			require.True(t, statuses[0].Started)
+			require.False(t, statuses[0].Completed)
+			if rejectStart {
+				require.Empty(t, client.Actions())
+				require.Len(t, dyn.Actions(), 1)
+				return
+			}
+			require.Len(t, statuses, 2)
+			require.True(t, statuses[1].Completed)
+			require.NotEmpty(t, client.Actions())
+
+			// Replay exactly what was persisted, with an active schedule.
+			restarted, fresh := newRegistryHandler(t, registryObjects("registry-a", true)...)
+			restarted.k8sAPI.DynamicClient = dyn
+			dyn.ClearActions()
+			restarted.handleCommand(cmd)
+			require.Empty(t, fresh.Actions())
+			require.Empty(t, dyn.Actions())
 		})
 	}
 }
