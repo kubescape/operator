@@ -176,6 +176,17 @@ func (wh *WatchHandler) SBOMWatch(ctx context.Context, workerPool *ants.PoolWith
 
 // HandleSBOMEvents passes SBOMSyft events to the SBOM observer, if any, and,
 // unless image scans are disabled, turns them into vulnerability scan commands.
+//
+// If the workload ID is already known, the handler can scan from the event
+// alone. Callers that need retries while waiting for the workload ID must
+// supply the stored SBOM's namespace, name, UID and resource version. Each
+// retry reads the SBOM from storage. If the read returns NotFound or the UID
+// or resource version differs, the handler silently drops the retry without
+// replaying the payload.
+//
+// The handler sends Forbidden and Unauthorized errors to errorCh immediately.
+// For other read errors, it retries with backoff up to sbomRetryMaxAttempts
+// times, then sends the last error to errorCh if the read still fails.
 func (wh *WatchHandler) HandleSBOMEvents(eventQueue *CooldownQueue, producedCommands chan<- *apis.Command, errorCh chan<- error) {
 	wh.handleSBOMEvents(context.Background(), eventQueue, producedCommands, errorCh)
 }
