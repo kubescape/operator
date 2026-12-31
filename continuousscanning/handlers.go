@@ -19,6 +19,7 @@ import (
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/utils"
+	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	kssc "github.com/kubescape/storage/pkg/generated/clientset/versioned"
 	"github.com/panjf2000/ants/v2"
@@ -303,8 +304,13 @@ func (h *deletedCleanerHandler) deleteScanArtifacts(ctx context.Context, uObject
 
 	if selector, ok := rbacRecordSelector(uObject); ok {
 		opts := metav1.ListOptions{LabelSelector: selector.String()}
+		scanOpts := opts
+		// bindings only need metadata, and a full spec list leaves out scans storage can't read
+		if kind := uObject.GetKind(); kind != "RoleBinding" && kind != "ClusterRoleBinding" {
+			scanOpts.ResourceVersion = softwarecomposition.ResourceVersionFullSpec
+		}
 		relatedByName := map[string][]v1beta1.WorkloadScanRelatedObject{}
-		if scans, err := storageClient.SpdxV1beta1().WorkloadConfigurationScans(kubescapeNamespace).List(ctx, opts); err != nil {
+		if scans, err := storageClient.SpdxV1beta1().WorkloadConfigurationScans(kubescapeNamespace).List(ctx, scanOpts); err != nil {
 			attempt("list of RBAC workload configurations", err)
 		} else {
 			for i := range scans.Items {

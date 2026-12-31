@@ -14,6 +14,7 @@ import (
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
 	"github.com/kubescape/operator/config"
+	"github.com/kubescape/storage/pkg/apis/softwarecomposition"
 	"github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	kssfake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
@@ -94,6 +95,19 @@ func newCleaner(t *testing.T, objects ...runtime.Object) (*deletedCleanerHandler
 	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{ClusterName: "test"}, &beUtils.Credentials{}, config.Config{Namespace: kubescapeNamespace})
 	require.NoError(t, err)
 	client := kssfake.NewSimpleClientset(objects...)
+	// storage lists objects with an empty spec unless asked for the full one
+	client.PrependReactor("list", "workloadconfigurationscans", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		list := action.(k8stesting.ListActionImpl)
+		obj, err := client.Tracker().List(list.GetResource(), list.GetKind(), list.GetNamespace())
+		if err != nil || list.ListOptions.ResourceVersion == softwarecomposition.ResourceVersionFullSpec {
+			return true, obj, err
+		}
+		scans := obj.(*v1beta1.WorkloadConfigurationScanList)
+		for i := range scans.Items {
+			scans.Items[i].Spec = v1beta1.WorkloadConfigurationScanSpec{}
+		}
+		return true, scans, nil
+	})
 	return &deletedCleanerHandler{clusterConfig: cfg, storageClient: client}, client
 }
 
@@ -215,6 +229,28 @@ func TestDeletedCleanerFindsAnRBACScanWithoutItsSummary(t *testing.T) {
 	h, client := newCleaner(t, scanOnly...)
 	require.NoError(t, h.deleteScanArtifacts(context.Background(), deletedObject("rbac.authorization.k8s.io/v1", "RoleBinding", "team", "app-reader"), client))
 	assert.Empty(t, remainingScans(t, client))
+}
+
+// storage leaves a scan it cannot read out of a full spec list without an error
+func TestDeletedCleanerRemovesAnUnreadableScanWithItsBinding(t *testing.T) {
+	h, client := newCleaner(t, tripletRecords(t, sa("app"), role("reader"), binding("app-reader"))...)
+	client.PrependReactor("list", "workloadconfigurationscans", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.ListActionImpl).ListOptions.ResourceVersion != softwarecomposition.ResourceVersionFullSpec {
+			return false, nil, nil
+		}
+		return true, &v1beta1.WorkloadConfigurationScanList{}, nil
+	})
+	for _, deleted := range []*unstructured.Unstructured{
+		deletedObject("rbac.authorization.k8s.io/v1", "Role", "team", "reader"),
+		deletedObject("v1", "ServiceAccount", "team", "app"),
+	} {
+		require.NoError(t, h.deleteScanArtifacts(context.Background(), deleted, client))
+		assert.Len(t, remainingScans(t, client), 1, deleted.GetKind())
+		assert.Len(t, remainingSummaries(t, client), 1, deleted.GetKind())
+	}
+	require.NoError(t, h.deleteScanArtifacts(context.Background(), deletedObject("rbac.authorization.k8s.io/v1", "RoleBinding", "team", "app-reader"), client))
+	assert.Empty(t, remainingScans(t, client))
+	assert.Empty(t, remainingSummaries(t, client))
 }
 
 // A scan whose delete failed stays discoverable: the next cleanup of the same object finds
