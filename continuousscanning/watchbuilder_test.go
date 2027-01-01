@@ -330,31 +330,44 @@ func TestSelfHealingWatchBackoffOnError(t *testing.T) {
 }
 
 func TestSelfHealingWatchEarlyCancelNoDeadlock(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
-	w.makeWatchFunc = func(_ context.Context, _ dynamic.Interface, _ schema.GroupVersionResource, _ string, _ metav1.ListOptions) (watch.Interface, error) {
-		return nil, errors.New("crd not registered")
-	}
+		w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+		attempted := make(chan struct{}, 1)
+		w.makeWatchFunc = func(_ context.Context, _ dynamic.Interface, _ schema.GroupVersionResource, _ string, _ metav1.ListOptions) (watch.Interface, error) {
+			select {
+			case attempted <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("crd not registered")
+		}
 
-	pool := &WatchPool{pool: []*SelfHealingWatch{w}}
-	out := make(chan watch.Event)
+		pool := &WatchPool{pool: []*SelfHealingWatch{w}}
+		out := make(chan watch.Event)
 
-	done := make(chan struct{})
-	go func() {
-		pool.Run(ctx, out)
-		close(done)
-	}()
+		done := make(chan struct{})
+		go func() {
+			pool.Run(ctx, out)
+			close(done)
+		}()
 
-	time.Sleep(20 * time.Millisecond)
-	cancel()
+		// Wait until watch registration has failed and discovery is waiting to retry.
+		synctest.Wait()
+		select {
+		case <-attempted:
+		default:
+			t.Fatal("watch registration was not attempted")
+		}
+		cancel()
 
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("WatchPool.Run deadlocked on early context cancellation")
-	}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("WatchPool.Run deadlocked on early context cancellation")
+		}
+	})
 }
 
 func TestSelfHealingWatchStopOnCancel(t *testing.T) {
