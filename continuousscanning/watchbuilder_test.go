@@ -383,33 +383,36 @@ func TestSelfHealingWatchStopOnCancel(t *testing.T) {
 	})
 
 	t.Run("unblocks send to full out channel when context is canceled", func(t *testing.T) {
-		tw := &trackingWatch{FakeWatcher: watch.NewFakeWithChanSize(1, false)}
-		obj := &unstructured.Unstructured{}
-		obj.SetName("pod-1")
-		tw.Add(obj)
+		synctest.Test(t, func(t *testing.T) {
+			tw := &trackingWatch{FakeWatcher: watch.NewFakeWithChanSize(1, false)}
+			obj := &unstructured.Unstructured{}
+			obj.SetName("pod-1")
+			tw.Add(obj)
 
-		w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
-		w.currWatch = tw
+			w := NewSelfHealingWatch(nil, schema.GroupVersionResource{}, "", metav1.ListOptions{})
+			w.currWatch = tw
 
-		ctx, cancel := context.WithCancel(context.Background())
-		// Unbuffered channel with no reader blocks the send until ctx is canceled.
-		out := make(chan watch.Event)
+			ctx, cancel := context.WithCancel(context.Background())
+			// Unbuffered channel with no reader blocks the send until ctx is canceled.
+			out := make(chan watch.Event)
 
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- w.RunUntilWatchCloses(ctx, out)
-		}()
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- w.RunUntilWatchCloses(ctx, out)
+			}()
 
-		time.Sleep(20 * time.Millisecond)
-		cancel()
+			synctest.Wait()
+			assert.Empty(t, tw.ResultChan(), "the watch event must be consumed before cancellation")
+			cancel()
 
-		select {
-		case err := <-errCh:
-			assert.ErrorIs(t, err, context.Canceled)
-		case <-time.After(time.Second):
-			t.Fatal("RunUntilWatchCloses blocked on full out channel after context cancellation")
-		}
-		assert.True(t, tw.stopped.Load(), "expected currWatch.Stop() to be called")
+			select {
+			case err := <-errCh:
+				assert.ErrorIs(t, err, context.Canceled)
+			case <-time.After(time.Second):
+				t.Fatal("RunUntilWatchCloses blocked on full out channel after context cancellation")
+			}
+			assert.True(t, tw.stopped.Load(), "expected currWatch.Stop() to be called")
+		})
 	})
 }
 
