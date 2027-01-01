@@ -142,6 +142,12 @@ func (actionHandler *ActionHandler) scanRegistriesV2AndUpdateStatus(ctx context.
 	scanTime := time.Now()
 	imageRegistry, err := actionHandler.loadRegistryFromSessionObj()
 	if err != nil {
+		// Scheduled registry scans have no parent OperatorCommand to patch. Only
+		// emit a Failed status when the registry identity is verified against
+		// the schedule's operator-managed request ConfigMap annotation.
+		if guid, ok := actionHandler.verifiedStandaloneRegistryGUID(ctx); ok {
+			actionHandler.exporter.SendRegistryStatus(ctx, guid, apitypes.Failed, err.Error(), scanTime)
+		}
 		return fmt.Errorf("failed to load registry from sessionObj: %w", err)
 	}
 
@@ -242,6 +248,41 @@ func (actionHandler *ActionHandler) loadRegistrySecret(ctx context.Context, imag
 	return nil
 }
 
+// verifiedStandaloneRegistryGUID resolves a scheduled scan's registry identity
+// from the operator-managed request ConfigMap annotation identified by
+// registrySecretName. Both a non-blank standalone AttributeRegistryID and a
+// matching ConfigMap annotation are required so neither a caller-supplied ID
+// nor an unbound legacy request after a mixed-version rewrite can attribute a
+// failure to the wrong or stale registry.
+func (actionHandler *ActionHandler) verifiedStandaloneRegistryGUID(ctx context.Context) (string, bool) {
+	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil ||
+		actionHandler.k8sAPI == nil || actionHandler.k8sAPI.KubernetesClient == nil {
+		return "", false
+	}
+	secretName, ok := actionHandler.sessionObj.Command.Args[apitypes.RegistrySecretNameArgKey].(string)
+	if !ok || strings.TrimSpace(secretName) == "" {
+		return "", false
+	}
+	rawArg, present := actionHandler.sessionObj.Command.Args[identifiers.AttributeRegistryID]
+	if !present {
+		return "", false
+	}
+	argGUID, ok := rawArg.(string)
+	argGUID = strings.TrimSpace(argGUID)
+	if !ok || argGUID == "" {
+		return "", false
+	}
+	cm, err := actionHandler.k8sAPI.KubernetesClient.CoreV1().ConfigMaps(actionHandler.config.Namespace()).Get(ctx, secretName, metav1.GetOptions{})
+	if err != nil {
+		return "", false
+	}
+	trustedGUID := strings.TrimSpace(cm.Annotations[utils.RegistryGUIDAnnotation])
+	if trustedGUID == "" || argGUID != trustedGUID {
+		return "", false
+	}
+	return trustedGUID, true
+}
+
 func (actionHandler *ActionHandler) loadRegistryFromSessionObj() (apitypes.ContainerImageRegistry, error) {
 	if actionHandler.sessionObj == nil || actionHandler.sessionObj.Command == nil {
 		return nil, errors.New("scanRegistriesV2: missing command in sessionObj")
@@ -254,11 +295,34 @@ func (actionHandler *ActionHandler) loadRegistryFromSessionObj() (apitypes.Conta
 	if err != nil {
 		return nil, fmt.Errorf("scanRegistriesV2 failed to marshal command arg: %w", err)
 	}
-	imageRegistry, err := apitypes.UnmarshalRegistry(regInfoBytes)
+	imageRegistry, err := safeUnmarshalRegistry(regInfoBytes)
 	if err != nil {
 		return nil, fmt.Errorf("scanRegistriesV2 failed to unmarshal command: %w", err)
 	}
 	return imageRegistry, nil
+}
+
+// safeUnmarshalRegistry validates the registry provider before delegating to
+// armotypes.UnmarshalRegistry, which panics if the provider is missing,
+// unsupported, or maps to a nil constructor in RegistryTypeMap.
+func safeUnmarshalRegistry(payload []byte) (apitypes.ContainerImageRegistry, error) {
+	var providerHolder struct {
+		Provider string `json:"provider"`
+	}
+	if err := json.Unmarshal(payload, &providerHolder); err != nil {
+		return nil, err
+	}
+	provider := providerHolder.Provider
+	if strings.TrimSpace(provider) == "" {
+		return nil, errors.New("missing registry provider")
+	}
+	// Match the exact untrimmed value passed to armotypes.UnmarshalRegistry,
+	// which indexes RegistryTypeMap without trimming whitespace.
+	ctor, ok := apitypes.RegistryTypeMap[apitypes.RegistryProvider(provider)]
+	if !ok || ctor == nil {
+		return nil, fmt.Errorf("unsupported registry provider %q", provider)
+	}
+	return apitypes.UnmarshalRegistry(payload)
 }
 
 func (actionHandler *ActionHandler) getRegistryImageScanCommands(client interfaces.RegistryClient, imageRegistry apitypes.ContainerImageRegistry, images map[string]string) ([]*apis.RegistryScanCommand, error) {

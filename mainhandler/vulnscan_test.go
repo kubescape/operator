@@ -20,6 +20,7 @@ import (
 
 	"github.com/armosec/armoapi-go/apis"
 	apitypes "github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/kubescape/backend/pkg/command/types/v1alpha1"
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -618,7 +619,42 @@ func TestScanRegistriesV2AndUpdateStatus_InvalidArgs(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	t.Run("missing registryInfo returns error without sending registry status", func(t *testing.T) {
+	t.Run("missing registryInfo with verified ConfigMap annotation sends Failed registry status", func(t *testing.T) {
+		exp := &recordingExporter{}
+		kubeClient := k8sfake.NewSimpleClientset(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "reg-standalone",
+				Namespace:   "kubescape",
+				Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-standalone"},
+			},
+		})
+		h := &ActionHandler{
+			config:   cfg,
+			exporter: exp,
+			k8sAPI:   &k8sinterface.KubernetesApi{KubernetesClient: kubeClient},
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					CommandName: apis.TypeScanRegistryV2,
+					Args: map[string]interface{}{
+						apitypes.RegistrySecretNameArgKey: "reg-standalone",
+						identifiers.AttributeRegistryID:   "reg-guid-standalone",
+					},
+				},
+			},
+		}
+
+		var scanErr error
+		require.NotPanics(t, func() {
+			scanErr = h.scanRegistriesV2AndUpdateStatus(context.Background())
+		})
+		require.Error(t, scanErr)
+		require.Len(t, exp.statuses, 1)
+		assert.Equal(t, "reg-guid-standalone", exp.statuses[0].guid)
+		assert.Equal(t, apitypes.Failed, exp.statuses[0].status)
+		assert.Contains(t, exp.statuses[0].statusMessage, apitypes.RegistryInfoArgKey)
+	})
+
+	t.Run("missing registryInfo with unverified bare registry ID sends no registry status", func(t *testing.T) {
 		exp := &recordingExporter{}
 		h := &ActionHandler{
 			config:   cfg,
@@ -626,7 +662,32 @@ func TestScanRegistriesV2AndUpdateStatus_InvalidArgs(t *testing.T) {
 			sessionObj: &utils.SessionObj{
 				Command: &apis.Command{
 					CommandName: apis.TypeScanRegistryV2,
-					Args:        map[string]interface{}{},
+					Args: map[string]interface{}{
+						identifiers.AttributeRegistryID: "reg-guid-unverified",
+					},
+				},
+			},
+		}
+
+		var scanErr error
+		require.NotPanics(t, func() {
+			scanErr = h.scanRegistriesV2AndUpdateStatus(context.Background())
+		})
+		require.Error(t, scanErr)
+		assert.Empty(t, exp.statuses)
+	})
+
+	t.Run("missing registryInfo with invalid trusted registry ID sends no registry status", func(t *testing.T) {
+		exp := &recordingExporter{}
+		h := &ActionHandler{
+			config:   cfg,
+			exporter: exp,
+			sessionObj: &utils.SessionObj{
+				Command: &apis.Command{
+					CommandName: apis.TypeScanRegistryV2,
+					Args: map[string]interface{}{
+						identifiers.AttributeRegistryID: "  ",
+					},
 				},
 			},
 		}
@@ -682,17 +743,189 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 	tests := []struct {
 		name               string
 		args               map[string]interface{}
+		configMaps         []runtime.Object
 		withParentCommand  bool
 		wantRegistryStatus bool
+		wantRegistryGUID   string
 		wantOperatorPatch  bool
 		wantErrSubstring   string
 	}{
 		{
-			name:               "scheduled command without registryInfo reports neither registry status nor OperatorCommand status",
-			args:               map[string]interface{}{},
+			name: "scheduled command without registryInfo with matching ConfigMap annotation and registryID sends Failed status",
+			args: map[string]interface{}{
+				apitypes.RegistrySecretNameArgKey: "reg-a",
+				identifiers.AttributeRegistryID:   "reg-guid-scheduled",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-a",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-scheduled"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-scheduled",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   apitypes.RegistryInfoArgKey,
+		},
+		{
+			name: "scheduled command without registryInfo rejects unbound legacy request lacking standalone registryID",
+			args: map[string]interface{}{
+				apitypes.RegistrySecretNameArgKey: "reg-old-writer-update",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-old-writer-update",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-stale-a"},
+					},
+				},
+			},
 			withParentCommand:  false,
 			wantRegistryStatus: false,
 			wantOperatorPatch:  false,
+		},
+		{
+			name: "scheduled command without registryInfo rejects wrong-but-nonblank registryID",
+			args: map[string]interface{}{
+				apitypes.RegistrySecretNameArgKey: "reg-a",
+				identifiers.AttributeRegistryID:   "wrong-registry-guid",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-a",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-scheduled"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: false,
+			wantOperatorPatch:  false,
+		},
+		{
+			name: "scheduled command without registryInfo rejects caller-supplied registryID without ConfigMap",
+			args: map[string]interface{}{
+				apitypes.RegistrySecretNameArgKey: "missing-cm",
+				identifiers.AttributeRegistryID:   "reg-guid-caller",
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: false,
+			wantOperatorPatch:  false,
+		},
+		{
+			name: "scheduled command without registryInfo rejects ConfigMap missing verified GUID annotation",
+			args: map[string]interface{}{
+				apitypes.RegistrySecretNameArgKey: "unannotated-cm",
+				identifiers.AttributeRegistryID:   "reg-guid-caller",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "unannotated-cm",
+						Namespace: "kubescape",
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: false,
+			wantOperatorPatch:  false,
+		},
+		{
+			name: "scheduled command without registryInfo and invalid trusted registry ID reports no failure status",
+			args: map[string]interface{}{
+				apitypes.RegistrySecretNameArgKey: "reg-a",
+				identifiers.AttributeRegistryID:   42,
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-a",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-scheduled"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: false,
+			wantOperatorPatch:  false,
+		},
+		{
+			name: "scheduled command with missing provider in registryInfo sends Failed status via verified ConfigMap annotation",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey:       map[string]interface{}{},
+				apitypes.RegistrySecretNameArgKey: "reg-missing-provider",
+				identifiers.AttributeRegistryID:   "reg-guid-missing-provider",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-missing-provider",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-missing-provider"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-missing-provider",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   "missing registry provider",
+		},
+		{
+			name: "scheduled command with unsupported provider in registryInfo sends Failed status via verified ConfigMap annotation",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider": "bogus",
+					"guid":     "reg-guid-bad-provider",
+				},
+				apitypes.RegistrySecretNameArgKey: "reg-bad-provider",
+				identifiers.AttributeRegistryID:   "reg-guid-bad-provider",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-bad-provider",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-bad-provider"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-bad-provider",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   "unsupported registry provider",
+		},
+		{
+			name: "scheduled command with whitespace-padded provider in registryInfo sends Failed status via verified ConfigMap annotation",
+			args: map[string]interface{}{
+				apitypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider": " aws ",
+					"guid":     "reg-guid-ws-provider",
+				},
+				apitypes.RegistrySecretNameArgKey: "reg-ws-provider",
+				identifiers.AttributeRegistryID:   "reg-guid-ws-provider",
+			},
+			configMaps: []runtime.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "reg-ws-provider",
+						Namespace:   "kubescape",
+						Annotations: map[string]string{utils.RegistryGUIDAnnotation: "reg-guid-ws-provider"},
+					},
+				},
+			},
+			withParentCommand:  false,
+			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-ws-provider",
+			wantOperatorPatch:  false,
+			wantErrSubstring:   "unsupported registry provider",
 		},
 		{
 			name:               "OperatorCommand without registryInfo patches OperatorCommand error only",
@@ -709,6 +942,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			},
 			withParentCommand:  false,
 			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-456",
 			wantOperatorPatch:  false,
 			wantErrSubstring:   apitypes.RegistrySecretNameArgKey,
 		},
@@ -719,6 +953,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			},
 			withParentCommand:  true,
 			wantRegistryStatus: true,
+			wantRegistryGUID:   "reg-guid-789",
 			wantOperatorPatch:  true,
 			wantErrSubstring:   apitypes.RegistrySecretNameArgKey,
 		},
@@ -728,6 +963,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			exp := &recordingExporter{}
 			dynamic := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			kubeClient := k8sfake.NewSimpleClientset(tt.configMaps...)
 			var patches []v1alpha1.OperatorCommandStatus
 			dynamic.PrependReactor("patch", v1alpha1.SchemaGroupVersionResource.Resource, func(action ktesting.Action) (bool, runtime.Object, error) {
 				var body struct {
@@ -757,7 +993,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 			h := &MainHandler{
 				config:   cfg,
 				exporter: exp,
-				k8sAPI:   &k8sinterface.KubernetesApi{DynamicClient: dynamic},
+				k8sAPI:   &k8sinterface.KubernetesApi{DynamicClient: dynamic, KubernetesClient: kubeClient},
 			}
 			job := utils.Job{}
 			job.SetContext(context.Background())
@@ -769,6 +1005,7 @@ func TestHandleRequest_ScanRegistryV2_InvalidArgs(t *testing.T) {
 
 			if tt.wantRegistryStatus {
 				require.Len(t, exp.statuses, 1)
+				assert.Equal(t, tt.wantRegistryGUID, exp.statuses[0].guid)
 				assert.Equal(t, apitypes.Failed, exp.statuses[0].status)
 				assert.Contains(t, exp.statuses[0].statusMessage, tt.wantErrSubstring)
 			} else {

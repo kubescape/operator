@@ -2,13 +2,17 @@ package mainhandler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"testing"
 
+	"github.com/armosec/armoapi-go/apis"
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/operator/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -379,4 +383,211 @@ func TestMigrateScheduleCronJobsLeavesSchedulesWithTheTemplatePodMetadataAlone(t
 	require.NoError(t, MigrateScheduleCronJobs(context.Background(), api, "kubescape"))
 
 	assert.Empty(t, updatedNames(client))
+}
+
+func TestMigrateScheduleCronJobsBackfillsRegistryRequestConfigMap(t *testing.T) {
+	regSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-a")
+	malformedSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-malformed")
+	missingProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-missing-provider")
+	unsupportedProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-unsupported-provider")
+	whitespaceProviderSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-ws-provider")
+	staleAnnotationSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-stale-annotation")
+	annotatedSchedule := schedule(t, opsToolTemplate, "registry-scan", "reg-annotated")
+
+	validCmds := apis.Commands{
+		Commands: []apis.Command{
+			{
+				CommandName: apis.TypeScanRegistryV2,
+				Args: map[string]interface{}{
+					armotypes.RegistryInfoArgKey: map[string]interface{}{
+						"provider":     armotypes.AWS,
+						"guid":         "guid-reg-a",
+						"resourceName": "reg-a",
+					},
+					armotypes.RegistrySecretNameArgKey: "reg-a",
+				},
+			},
+		},
+	}
+	validBody, err := json.Marshal(validCmds)
+	require.NoError(t, err)
+
+	malformedCmds := apis.Commands{
+		Commands: []apis.Command{
+			{
+				CommandName: apis.TypeScanRegistryV2,
+				Args: map[string]interface{}{
+					armotypes.RegistryInfoArgKey:       "not-a-map",
+					armotypes.RegistrySecretNameArgKey: "reg-malformed",
+				},
+			},
+		},
+	}
+	malformedBody, err := json.Marshal(malformedCmds)
+	require.NoError(t, err)
+
+	annotatedCmds := apis.Commands{
+		Commands: []apis.Command{
+			{
+				CommandName: apis.TypeScanRegistryV2,
+				Args: map[string]interface{}{
+					armotypes.RegistryInfoArgKey:       "corrupted",
+					armotypes.RegistrySecretNameArgKey: "reg-annotated",
+				},
+			},
+		},
+	}
+	annotatedBody, err := json.Marshal(annotatedCmds)
+	require.NoError(t, err)
+
+	cmA := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-a", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(validBody)},
+	}
+	cmMalformed := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-malformed", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(malformedBody)},
+	}
+	missingProviderBody, err := json.Marshal(apis.Commands{
+		Commands: []apis.Command{{
+			CommandName: apis.TypeScanRegistryV2,
+			Args: map[string]interface{}{
+				armotypes.RegistryInfoArgKey:       map[string]interface{}{},
+				armotypes.RegistrySecretNameArgKey: "reg-missing-provider",
+			},
+		}},
+	})
+	require.NoError(t, err)
+	cmMissingProvider := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-missing-provider", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(missingProviderBody)},
+	}
+	unsupportedProviderBody, err := json.Marshal(apis.Commands{
+		Commands: []apis.Command{{
+			CommandName: apis.TypeScanRegistryV2,
+			Args: map[string]interface{}{
+				armotypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider": "bogus",
+					"guid":     "guid-bogus",
+				},
+				armotypes.RegistrySecretNameArgKey: "reg-unsupported-provider",
+			},
+		}},
+	})
+	require.NoError(t, err)
+	cmUnsupportedProvider := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-unsupported-provider", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(unsupportedProviderBody)},
+	}
+	whitespaceProviderBody, err := json.Marshal(apis.Commands{
+		Commands: []apis.Command{{
+			CommandName: apis.TypeScanRegistryV2,
+			Args: map[string]interface{}{
+				armotypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider": " aws ",
+					"guid":     "guid-ws",
+				},
+				armotypes.RegistrySecretNameArgKey: "reg-ws-provider",
+			},
+		}},
+	})
+	require.NoError(t, err)
+	cmWhitespaceProvider := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "reg-ws-provider", Namespace: "kubescape"},
+		Data:       map[string]string{armotypes.RegistryCommandBody: string(whitespaceProviderBody)},
+	}
+	staleAnnotationBody, err := json.Marshal(apis.Commands{
+		Commands: []apis.Command{{
+			CommandName: apis.TypeScanRegistryV2,
+			Args: map[string]interface{}{
+				armotypes.RegistryInfoArgKey: map[string]interface{}{
+					"provider":     armotypes.AWS,
+					"guid":         "guid-new-owner",
+					"resourceName": "reg-stale-annotation",
+				},
+				armotypes.RegistrySecretNameArgKey: "reg-stale-annotation",
+			},
+		}},
+	})
+	require.NoError(t, err)
+	cmStaleAnnotation := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "reg-stale-annotation",
+			Namespace:   "kubescape",
+			Annotations: map[string]string{utils.RegistryGUIDAnnotation: "guid-old-owner"},
+		},
+		Data: map[string]string{armotypes.RegistryCommandBody: string(staleAnnotationBody)},
+	}
+	cmAnnotated := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "reg-annotated",
+			Namespace:   "kubescape",
+			Annotations: map[string]string{utils.RegistryGUIDAnnotation: "guid-reg-annotated"},
+		},
+		Data: map[string]string{armotypes.RegistryCommandBody: string(annotatedBody)},
+	}
+
+	api, client := newMigrationAPI(
+		parseTemplate(t, opsToolTemplate, "registry-scan"),
+		regSchedule,
+		malformedSchedule,
+		missingProviderSchedule,
+		unsupportedProviderSchedule,
+		whitespaceProviderSchedule,
+		staleAnnotationSchedule,
+		annotatedSchedule,
+		cmA,
+		cmMalformed,
+		cmMissingProvider,
+		cmUnsupportedProvider,
+		cmWhitespaceProvider,
+		cmStaleAnnotation,
+		cmAnnotated,
+	)
+
+	require.NotPanics(t, func() {
+		require.NoError(t, MigrateScheduleCronJobs(context.Background(), api, "kubescape"))
+	})
+
+	// Pre-upgrade valid schedule gets both annotation and standalone registryID.
+	gotA, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-a", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "guid-reg-a", gotA.Annotations[utils.RegistryGUIDAnnotation])
+	var parsedA apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(gotA.Data[armotypes.RegistryCommandBody]), &parsedA))
+	require.Len(t, parsedA.Commands, 1)
+	assert.Equal(t, "guid-reg-a", parsedA.Commands[0].Args[identifiers.AttributeRegistryID])
+
+	// Pre-upgrade malformed schedule without annotation is left untouched.
+	for _, name := range []string{"reg-malformed", "reg-missing-provider", "reg-unsupported-provider", "reg-ws-provider"} {
+		got, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, got.Annotations[utils.RegistryGUIDAnnotation], name)
+	}
+
+	// Stale annotation left by an older watcher's in-place body rewrite is
+	// reconciled to match the valid registryInfo-v1 GUID.
+	gotStale, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-stale-annotation", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "guid-new-owner", gotStale.Annotations[utils.RegistryGUIDAnnotation])
+	var parsedStale apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(gotStale.Data[armotypes.RegistryCommandBody]), &parsedStale))
+	require.Len(t, parsedStale.Commands, 1)
+	assert.Equal(t, "guid-new-owner", parsedStale.Commands[0].Args[identifiers.AttributeRegistryID])
+
+	// Already-annotated schedule keeps its verified GUID even when registryInfo is corrupted.
+	gotAnnotated, err := client.CoreV1().ConfigMaps("kubescape").Get(context.Background(), "reg-annotated", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "guid-reg-annotated", gotAnnotated.Annotations[utils.RegistryGUIDAnnotation])
+	var parsedAnnotated apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(gotAnnotated.Data[armotypes.RegistryCommandBody]), &parsedAnnotated))
+	require.Len(t, parsedAnnotated.Commands, 1)
+	assert.Equal(t, "guid-reg-annotated", parsedAnnotated.Commands[0].Args[identifiers.AttributeRegistryID])
+
+	// Re-running migration is a no-op for ConfigMaps.
+	client.ClearActions()
+	require.NoError(t, MigrateScheduleCronJobs(context.Background(), api, "kubescape"))
+	for _, action := range client.Actions() {
+		assert.NotEqual(t, "update", action.GetVerb(), "unexpected update on second migration pass: %s", action.GetResource().Resource)
+	}
 }

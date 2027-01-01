@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/armosec/registryx/common"
 
 	"github.com/armosec/armoapi-go/apis"
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/armosec/registryx/interfaces"
 	"github.com/armosec/registryx/registryclients"
 	"github.com/kubescape/backend/pkg/command"
@@ -19,6 +21,7 @@ import (
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
 	"github.com/kubescape/operator/registrylisting"
+	"github.com/kubescape/operator/utils"
 	"golang.org/x/sync/errgroup"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -439,6 +442,9 @@ func (ch *RegistryCommandsHandler) generateConfigMapObject(registry armotypes.Co
 	configMap.APIVersion = armotypes.K8sApiVersionV1
 	configMap.Namespace = ch.config.Namespace()
 	configMap.Labels = map[string]string{"app": registry.GetBase().ResourceName}
+	if guid := strings.TrimSpace(registry.GetBase().GUID); guid != "" {
+		configMap.Annotations = map[string]string{utils.RegistryGUIDAnnotation: guid}
+	}
 	cmd, err := getCommandForConfigMap(registry, registry.GetBase().ResourceName)
 	if err != nil {
 		return nil, err
@@ -454,6 +460,9 @@ func getCommandForConfigMap(imageRegistry armotypes.ContainerImageRegistry, reso
 	scanRegistryCommand.Args = map[string]interface{}{}
 	scanRegistryCommand.Args[armotypes.RegistryInfoArgKey] = *imageRegistry.GetBase()
 	scanRegistryCommand.Args[armotypes.RegistrySecretNameArgKey] = resourceName
+	// Keep a trustworthy registry identity outside the scan payload so the
+	// operator can report failures even when registryInfo is missing/malformed.
+	scanRegistryCommand.Args[identifiers.AttributeRegistryID] = imageRegistry.GetBase().GUID
 
 	scanRegistryCommands := apis.Commands{}
 	scanRegistryCommands.Commands = append(scanRegistryCommands.Commands, scanRegistryCommand)

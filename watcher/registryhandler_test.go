@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/armosec/armoapi-go/apis"
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/armosec/registryx/interfaces"
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	"github.com/kubescape/backend/pkg/command"
@@ -18,6 +20,7 @@ import (
 	beUtils "github.com/kubescape/backend/pkg/utils"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
+	"github.com/kubescape/operator/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -127,6 +130,30 @@ func TestDeleteRegistryReportsTheFirstFailureAfterTryingEverything(t *testing.T)
 
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, map[string]bool{"secret": true, "configmap": false, "job": false, "cronjob": false}, remaining(t, client, "registry-a"), "the rest is still removed")
+}
+
+func TestGetCommandForConfigMap_IncludesStandaloneRegistryID(t *testing.T) {
+	registry := armotypes.AWSImageRegistry{
+		BaseContainerImageRegistry: armotypes.BaseContainerImageRegistry{
+			Provider:     armotypes.AWS,
+			GUID:         "reg-guid-configmap",
+			ResourceName: "registry-a",
+		},
+		RegistryURI: "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+	}
+
+	body, err := getCommandForConfigMap(&registry, registry.GetBase().ResourceName)
+	require.NoError(t, err)
+
+	var commands apis.Commands
+	require.NoError(t, json.Unmarshal([]byte(body), &commands))
+	require.Len(t, commands.Commands, 1)
+	assert.Equal(t, "reg-guid-configmap", commands.Commands[0].Args[identifiers.AttributeRegistryID])
+
+	h, _ := newRegistryHandler(t)
+	cm, err := h.generateConfigMapObject(&registry)
+	require.NoError(t, err)
+	assert.Equal(t, "reg-guid-configmap", cm.Annotations[utils.RegistryGUIDAnnotation])
 }
 
 // An update carries the whole registry, so one without a scan frequency has no schedule

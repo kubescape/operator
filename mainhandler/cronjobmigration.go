@@ -2,13 +2,19 @@ package mainhandler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
+	"github.com/armosec/armoapi-go/apis"
+	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/operator/utils"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -90,7 +96,102 @@ func MigrateScheduleCronJobs(ctx context.Context, k8sAPI *k8sinterface.Kubernete
 		}
 		logger.L().Ctx(ctx).Info("migrated the schedule to the current template", helpers.String("name", cronJob.Name), helpers.String("template", templateName))
 	}
+	for i := range cronJobs.Items {
+		cronJob := &cronJobs.Items[i]
+		if scheduleTemplates[cronJob.Spec.JobTemplate.Spec.Template.Labels[scheduleTierLabel]] != registryCronjobTemplate || !createdFromTemplate(cronJob) {
+			continue
+		}
+		if err := reconcileRegistryRequestConfigMap(ctx, k8sAPI, namespace, cronJob.Name); err != nil {
+			logger.L().Ctx(ctx).Error("failed to reconcile registry request ConfigMap", helpers.String("name", cronJob.Name), helpers.Error(err))
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
 	return firstErr
+}
+
+// reconcileRegistryRequestConfigMap ensures an existing registry schedule's request
+// ConfigMap carries a verified registry GUID annotation and standalone registryID arg,
+// without overwriting an already-established annotation if registryInfo-v1 is corrupted.
+func reconcileRegistryRequestConfigMap(ctx context.Context, k8sAPI *k8sinterface.KubernetesApi, namespace, name string) error {
+	cm, err := k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get request ConfigMap %q: %w", name, err)
+	}
+	rawBody, ok := cm.Data[armotypes.RegistryCommandBody]
+	if !ok || strings.TrimSpace(rawBody) == "" {
+		return nil
+	}
+
+	var commands apis.Commands
+	if err := json.Unmarshal([]byte(rawBody), &commands); err != nil {
+		return nil
+	}
+
+	cmdIdx := slices.IndexFunc(commands.Commands, func(cmd apis.Command) bool {
+		return cmd.CommandName == apis.TypeScanRegistryV2
+	})
+	if cmdIdx < 0 {
+		return nil
+	}
+	cmd := &commands.Commands[cmdIdx]
+	if cmd.Args == nil {
+		return nil
+	}
+
+	existingAnnotation := strings.TrimSpace(cm.Annotations[utils.RegistryGUIDAnnotation])
+	payloadGUID := ""
+	if regInfo, ok := cmd.Args[armotypes.RegistryInfoArgKey].(map[string]interface{}); ok && regInfo != nil {
+		if regInfoBytes, err := json.Marshal(regInfo); err == nil {
+			if imageRegistry, err := safeUnmarshalRegistry(regInfoBytes); err == nil && imageRegistry != nil && imageRegistry.GetBase() != nil {
+				payloadGUID = strings.TrimSpace(imageRegistry.GetBase().GUID)
+			}
+		}
+	}
+
+	// If registryInfo-v1 parses cleanly with a non-empty GUID, prefer it over a
+	// stale annotation left behind by an older watcher's in-place body update.
+	// When registryInfo-v1 is missing/malformed, keep the existing annotation so
+	// a corrupted payload cannot erase an already-verified identity.
+	guid := payloadGUID
+	if guid == "" {
+		guid = existingAnnotation
+	}
+	if guid == "" {
+		return nil
+	}
+
+	changed := false
+	if existingAnnotation != guid {
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[utils.RegistryGUIDAnnotation] = guid
+		changed = true
+	}
+
+	if existingArg, ok := cmd.Args[identifiers.AttributeRegistryID].(string); !ok || strings.TrimSpace(existingArg) != guid {
+		cmd.Args[identifiers.AttributeRegistryID] = guid
+		updatedBody, err := json.Marshal(commands)
+		if err != nil {
+			return fmt.Errorf("failed to marshal updated request ConfigMap %q: %w", name, err)
+		}
+		cm.Data[armotypes.RegistryCommandBody] = string(updatedBody)
+		changed = true
+	}
+
+	if !changed {
+		return nil
+	}
+	if _, err := k8sAPI.KubernetesClient.CoreV1().ConfigMaps(namespace).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("failed to update request ConfigMap %q: %w", name, err)
+	}
+	logger.L().Ctx(ctx).Info("reconciled registry identity on request ConfigMap", helpers.String("name", name))
+	return nil
 }
 
 // createdFromTemplate reports whether the operator created the CronJob from a template. The

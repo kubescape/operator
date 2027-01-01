@@ -14,6 +14,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+// RegistryGUIDAnnotation stores the operator-verified registry GUID on the
+// request ConfigMap created for a scheduled registry scan.
+const RegistryGUIDAnnotation = "kubescape.io/registry-guid"
+
 // Commands list of commands received from websocket
 type SessionObj struct {
 	CustomerGUID string
