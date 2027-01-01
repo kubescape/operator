@@ -188,13 +188,10 @@ func TestRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	go func() {
 		errChan <- admissionController.Run(ctx)
 	}()
-
-	// Allow more time for the server to start
-	time.Sleep(5 * time.Second)
 
 	// Make a health check request
 	client := &http.Client{
@@ -202,9 +199,26 @@ func TestRun(t *testing.T) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
-	resp, err := client.Get("https://localhost:8443/health")
-	if err != nil {
-		t.Fatalf("failed to get health check: %v", err)
+	defer client.CloseIdleConnections()
+	startup, stopStartup := context.WithTimeout(ctx, 5*time.Second)
+	defer stopStartup()
+	req, err := http.NewRequestWithContext(startup, http.MethodGet, "https://localhost:8443/health", nil)
+	require.NoError(t, err)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	var resp *http.Response
+	for {
+		resp, err = client.Do(req)
+		if err == nil {
+			break
+		}
+		select {
+		case err := <-errChan:
+			t.Fatalf("server exited before becoming ready: %v", err)
+		case <-startup.Done():
+			t.Fatalf("failed to get health check: %v", err)
+		case <-ticker.C:
+		}
 	}
 	defer resp.Body.Close()
 
@@ -231,8 +245,6 @@ func TestRun(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("server did not shut down in time")
-	default:
-		return
 	}
 }
 
