@@ -12,6 +12,7 @@ import (
 	"github.com/armosec/armoapi-go/apis"
 	utilsmetadata "github.com/armosec/utils-k8s-go/armometadata"
 	beUtils "github.com/kubescape/backend/pkg/utils"
+	instanceidhandlerv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1"
 	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/operator/config"
@@ -26,10 +27,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -135,6 +139,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 			Args: map[string]interface{}{
 				utils.ArgsName:      "replicaset-nginx-6ccd565b7d",
 				utils.ArgsNamespace: "systest-ns-rarz",
+				utils.ArgsKind:      "",
 			},
 		},
 		{
@@ -143,6 +148,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 			Args: map[string]interface{}{
 				utils.ArgsName:      "replicaset-nginx-7584b6f84c",
 				utils.ArgsNamespace: "systest-ns-rarz",
+				utils.ArgsKind:      "",
 			},
 		},
 		{
@@ -151,6 +157,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 			Args: map[string]interface{}{
 				utils.ArgsName:      "workflow-foo2-2747274700",
 				utils.ArgsNamespace: "systest-ns-rarz",
+				utils.ArgsKind:      "Pod",
 				utils.ArgsPod: &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "foo2-2747274700",
@@ -288,7 +295,7 @@ func TestHandleContainerProfileEvents(t *testing.T) {
 
 			wh := NewWatchHandler(operatorConfig, k8sAPI, storageClient, nil)
 
-			go wh.HandleContainerProfileEvents(context.Background(), eventQueue, cmdCh, errorCh)
+			go wh.HandleContainerProfileEvents(eventQueue, cmdCh, errorCh)
 
 			go func() {
 				for _, e := range tc.inputEvents {
@@ -591,7 +598,7 @@ func TestContainerProfileRelistSkipsOrphanedInstances(t *testing.T) {
 	queue := &CooldownQueue{ResultChan: events}
 	commands := make(chan *apis.Command)
 	errors := make(chan error)
-	go wh.HandleContainerProfileEvents(context.Background(), queue, commands, errors)
+	go wh.HandleContainerProfileEvents(queue, commands, errors)
 	for _, profile := range profiles {
 		events <- watch.Event{Type: watch.Added, Object: profile}
 	}
@@ -638,7 +645,7 @@ func TestHandleContainerProfileEvents_WorkloadPodCarriesPullSecrets(t *testing.T
 	eventQueue := NewCooldownQueueWithParams(100*time.Millisecond, 50*time.Millisecond)
 	cmdCh := make(chan *apis.Command, 1)
 	errorCh := make(chan error, 1)
-	go wh.HandleContainerProfileEvents(context.Background(), eventQueue, cmdCh, errorCh)
+	go wh.HandleContainerProfileEvents(eventQueue, cmdCh, errorCh)
 	eventQueue.Enqueue(watch.Event{Type: watch.Added, Object: profile})
 
 	select {
@@ -704,9 +711,423 @@ func TestPodForProfile_OnlyReturnsAPodTheWorkloadOwns(t *testing.T) {
 	assert.Nil(t, got, "another workload's pod must not lend its credentials to the Job")
 }
 
+func TestPodForProfile_CronJob(t *testing.T) {
+	const namespace = "batch-ns"
+	cronJobProfile := func(name string) *spdxv1beta1.ContainerProfile {
+		return &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name:      "cronjob-" + name,
+			Namespace: namespace,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "apiVersion-batch/v1/namespace-" + namespace + "/kind-CronJob/name-" + name + "/containerName-app",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-" + namespace + "/cronjob-" + name,
+			},
+			Labels: map[string]string{
+				helpersv1.ApiGroupMetadataKey:         "batch",
+				helpersv1.ApiVersionMetadataKey:       "v1",
+				helpersv1.RelatedKindMetadataKey:      "CronJob",
+				helpersv1.RelatedNameMetadataKey:      name,
+				helpersv1.RelatedNamespaceMetadataKey: namespace,
+			},
+		}}
+	}
+	generatedCronJobProfile := func(t *testing.T, cronJobName string, pod *corev1.Pod, excludeJsonPaths []string) *spdxv1beta1.ContainerProfile {
+		t.Helper()
+		ids, err := instanceidhandlerv1.GenerateInstanceIDFromRuntimeObj(pod, excludeJsonPaths)
+		require.NoError(t, err)
+		require.NotEmpty(t, ids)
+		require.NotEmpty(t, ids[0].GetTemplateHash(), "fixture pod must produce a CronJob template hash")
+		labels := ids[0].GetLabels()
+		labels[helpersv1.ApiGroupMetadataKey] = "batch"
+		labels[helpersv1.ApiVersionMetadataKey] = "v1"
+		labels[helpersv1.RelatedKindMetadataKey] = "CronJob"
+		labels[helpersv1.RelatedNameMetadataKey] = cronJobName
+		labels[helpersv1.RelatedNamespaceMetadataKey] = namespace
+		return &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name:      "cronjob-" + cronJobName + "-" + ids[0].GetTemplateHash(),
+			Namespace: namespace,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: ids[0].GetStringFormatted(),
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-" + namespace + "/cronjob-" + cronJobName,
+			},
+			Labels: labels,
+		}}
+	}
+	newCronJobPod := func(name, jobName string, jobUID types.UID, image, pullSecret string, labels map[string]string, env ...corev1.EnvVar) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            name,
+				Namespace:       namespace,
+				Labels:          labels,
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: jobName, UID: jobUID}},
+			},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: pullSecret}},
+				Containers:       []corev1.Container{{Name: "app", Image: image, Env: env}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}
+	}
+	newHandler := func(t *testing.T, k8sObjs []runtime.Object, dynObjs []runtime.Object, excludeJsonPaths ...string) *WatchHandler {
+		t.Helper()
+		sch := runtime.NewScheme()
+		require.NoError(t, scheme.AddToScheme(sch))
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		require.True(t, cfg.SkipProfilesWithoutInstances)
+		cfg.ExcludeJsonPaths = excludeJsonPaths
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		k8sAPI := &k8sinterface.KubernetesApi{
+			KubernetesClient: k8sfake.NewClientset(k8sObjs...),
+			DynamicClient:    dynamicfake.NewSimpleDynamicClient(sch, dynObjs...),
+		}
+		return NewWatchHandler(operatorConfig, k8sAPI, nil, nil)
+	}
+
+	// Names are chosen so rejected candidates sort before accepted candidates
+	// under client-go's fake tracker ordering (namespace, name).
+	t.Run("matches realistic profile revision across two retained Jobs with different pull secrets", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		otherJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "a-other-28677845", Namespace: namespace, UID: "other-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: "stale-cron-uid"}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		otherPod := newCronJobPod("a-other-pod", otherJob.Name, otherJob.UID, "registry.example/app:v2", "othercred", sharedLabels)
+		strayPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "b-stray-pod", Namespace: namespace, Labels: sharedLabels},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: "straycred"}},
+				Containers:       []corev1.Container{{Name: "app", Image: "registry.example/app:v2"}},
+			},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		wh := newHandler(t, []runtime.Object{newPod, oldPod, strayPod, otherPod}, []runtime.Object{cronJob, newJob, oldJob, otherJob})
+		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
+
+		got, err := wh.podForProfile(context.Background(), newProfile)
+		require.NoError(t, err)
+		require.NotNil(t, got, "new CronJob profile must resolve to the matching revision pod")
+		assert.Equal(t, newPod.Name, got.Name)
+		assert.Equal(t, []corev1.LocalObjectReference{{Name: "newcred"}}, got.Spec.ImagePullSecrets)
+		assert.True(t, hasMatchingPod(wh, newProfile))
+
+		// Verify HandleContainerProfileEvents emits a scan command carrying the matching pod
+		// when skipProfilesWithoutInstances is enabled.
+		events := make(chan watch.Event, 1)
+		events <- watch.Event{Type: watch.Added, Object: newProfile}
+		close(events)
+		cmdCh := make(chan *apis.Command, 1)
+		errCh := make(chan error, 1)
+		wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		require.Empty(t, errCh)
+		require.Len(t, cmdCh, 1)
+		cmd := <-cmdCh
+		cmdPod, _ := cmd.Args[utils.ArgsPod].(*corev1.Pod)
+		require.NotNil(t, cmdPod)
+		assert.Equal(t, newPod.Name, cmdPod.Name)
+		assert.Equal(t, []corev1.LocalObjectReference{{Name: "newcred"}}, cmdPod.Spec.ImagePullSecrets)
+	})
+
+	t.Run("recovers template hash from instance-id annotation when template hash label is missing", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		profile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
+		delete(profile.Labels, helpersv1.TemplateHashKey)
+
+		wh := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
+		got, err := wh.podForProfile(context.Background(), profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, newPod.Name, got.Name)
+		assert.Equal(t, []corev1.LocalObjectReference{{Name: "newcred"}}, got.Spec.ImagePullSecrets)
+	})
+
+	t.Run("returns nil when the matching revision has no remaining pod", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		// Only the new revision's pod remains; the old revision's profile must not match it.
+		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
+		oldProfile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
+		got, err := whOnlyNew.podForProfile(context.Background(), oldProfile)
+		require.NoError(t, err)
+		assert.Nil(t, got, "old revision profile must not match a pod from the new revision")
+		assert.False(t, hasMatchingPod(whOnlyNew, oldProfile))
+
+		// Only the old revision's pod remains; the new revision's profile must not reuse oldcred.
+		whOnlyOld := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob, newJob})
+		newProfile := generatedCronJobProfile(t, cronJob.Name, newPod, nil)
+		got, err = whOnlyOld.podForProfile(context.Background(), newProfile)
+		require.NoError(t, err)
+		assert.Nil(t, got, "new revision profile must not match a pod from the old revision")
+		assert.False(t, hasMatchingPod(whOnlyOld, newProfile))
+	})
+
+	t.Run("skips owned Jobs without a selector or present pod before checking later Jobs", func(t *testing.T) {
+		now := metav1.Now()
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		// nightly-28677844 < nightly-28677845 < nightly-28677846 in client-go's sorted list order.
+		noSelectorJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677844", Namespace: namespace, UID: "job-1-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+		}
+		terminatingJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677845", Namespace: namespace, UID: "job-2-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677845"}}},
+		}
+		liveJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "job-3-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
+		}
+		terminatingPod := newCronJobPod("a-terminating-pod", terminatingJob.Name, terminatingJob.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": terminatingJob.Name})
+		terminatingPod.DeletionTimestamp = &now
+		livePod := newCronJobPod("z-live-pod", liveJob.Name, liveJob.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": liveJob.Name})
+
+		wh := newHandler(t, []runtime.Object{livePod, terminatingPod}, []runtime.Object{cronJob, liveJob, terminatingJob, noSelectorJob})
+		got, err := wh.podForProfile(context.Background(), generatedCronJobProfile(t, cronJob.Name, livePod, nil))
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, livePod.Name, got.Name)
+	})
+
+	t.Run("respects excludeJsonPaths when matching CronJob pod template hashes", func(t *testing.T) {
+		const excludePath = `.containers[*].env[?(@.name=="RUN_ID")]`
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		labels := map[string]string{"job-name": "nightly-28677846"}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+		}
+		profilePod := newCronJobPod("profile-pod", job.Name, job.UID, "registry.example/app:v1", "cred", labels, corev1.EnvVar{Name: "RUN_ID", Value: "1"})
+		livePod := newCronJobPod("live-pod", job.Name, job.UID, "registry.example/app:v1", "cred", labels, corev1.EnvVar{Name: "RUN_ID", Value: "2"})
+
+		profile := generatedCronJobProfile(t, cronJob.Name, profilePod, []string{excludePath})
+		whWithExclude := newHandler(t, []runtime.Object{livePod}, []runtime.Object{cronJob, job}, excludePath)
+		got, err := whWithExclude.podForProfile(context.Background(), profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, livePod.Name, got.Name)
+	})
+
+	t.Run("legacy profile without template hash fails closed across retained revisions", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "cron-uid"}}
+		sharedLabels := map[string]string{"app": "shared"}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		newJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677847", Namespace: namespace, UID: "new-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sharedLabels}},
+		}
+		oldPod := newCronJobPod("c-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", sharedLabels)
+		newPod := newCronJobPod("z-new-pod", newJob.Name, newJob.UID, "registry.example/app:v2", "newcred", sharedLabels)
+
+		// Two retained revisions with different pull secrets: must not pick an unverified pod.
+		whBoth := newHandler(t, []runtime.Object{newPod, oldPod}, []runtime.Object{cronJob, newJob, oldJob})
+		legacy := cronJobProfile(cronJob.Name)
+		got, err := whBoth.podForProfile(context.Background(), legacy)
+		require.NoError(t, err)
+		assert.Nil(t, got, "legacy profile without template hash must not attach an unverified pod")
+		assert.False(t, hasMatchingPod(whBoth, legacy))
+		for _, action := range whBoth.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions() {
+			assert.NotEqual(t, "list", action.GetVerb(), "legacy profile must fail closed before listing Jobs")
+		}
+
+		// Only one revision's pod remaining (matching revision missing): must still return nil.
+		whOnlyNew := newHandler(t, []runtime.Object{newPod}, []runtime.Object{cronJob, oldJob, newJob})
+		got, err = whOnlyNew.podForProfile(context.Background(), legacy)
+		require.NoError(t, err)
+		assert.Nil(t, got, "legacy profile must not match a retained pod from another revision")
+		assert.False(t, hasMatchingPod(whOnlyNew, legacy))
+	})
+
+	t.Run("returns nil when only a Job owned by a different CronJob UID exists", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace, UID: "new-cron-uid"}}
+		oldJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "old-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: "old-cron-uid"}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
+		}
+		oldPod := newCronJobPod("nightly-old-pod", oldJob.Name, oldJob.UID, "registry.example/app:v1", "oldcred", map[string]string{"job-name": oldJob.Name})
+		profile := generatedCronJobProfile(t, cronJob.Name, oldPod, nil)
+
+		wh := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{cronJob, oldJob})
+		got, err := wh.podForProfile(context.Background(), profile)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+
+		// Verify the fixture actually reached the Job ownership check (past the empty-hash guard).
+		var listedJobs bool
+		for _, action := range wh.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions() {
+			if action.GetVerb() == "list" && action.GetResource().Resource == "jobs" {
+				listedJobs = true
+			}
+		}
+		assert.True(t, listedJobs, "wrong-UID test must list Jobs instead of exiting at empty-hash guard")
+
+		// Matching-UID control: the same fixture resolves once the CronJob UID matches.
+		matchingCronJob := cronJob.DeepCopy()
+		matchingCronJob.UID = "old-cron-uid"
+		whMatch := newHandler(t, []runtime.Object{oldPod}, []runtime.Object{matchingCronJob, oldJob})
+		got, err = whMatch.podForProfile(context.Background(), profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, oldPod.Name, got.Name)
+	})
+
+	t.Run("returns nil when CronJob has empty UID", func(t *testing.T) {
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: namespace}}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: namespace, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job-name": "nightly-28677846"}}},
+		}
+		pod := newCronJobPod("nightly-job-pod", job.Name, job.UID, "registry.example/app:v1", "cred", map[string]string{"job-name": job.Name})
+		profile := generatedCronJobProfile(t, cronJob.Name, pod, nil)
+
+		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
+		got, err := wh.podForProfile(context.Background(), profile)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+
+		// Verify the empty-UID guard returned before listing Jobs.
+		var listedJobs bool
+		for _, action := range wh.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions() {
+			if action.GetVerb() == "list" && action.GetResource().Resource == "jobs" {
+				listedJobs = true
+			}
+		}
+		assert.False(t, listedJobs, "empty-UID test must return before listing Jobs")
+
+		// Matching-UID control: the same fixture resolves once CronJob and ownerRef share a UID.
+		matchingCronJob := cronJob.DeepCopy()
+		matchingCronJob.UID = "cron-uid"
+		matchingJob := job.DeepCopy()
+		matchingJob.OwnerReferences = []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: matchingCronJob.UID}}
+		whMatch := newHandler(t, []runtime.Object{pod}, []runtime.Object{matchingCronJob, matchingJob})
+		got, err = whMatch.podForProfile(context.Background(), profile)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, pod.Name, got.Name)
+	})
+
+	t.Run("returns nil when workload-namespace label differs from profile namespace", func(t *testing.T) {
+		const targetNS = "other-ns"
+		cronJob := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: targetNS, UID: "cron-uid"}}
+		labels := map[string]string{"job-name": "nightly-28677846"}
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846", Namespace: targetNS, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: cronJob.Name, UID: cronJob.UID}},
+			},
+			Spec: batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "nightly-28677846-pod", Namespace: targetNS, Labels: labels,
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID}},
+			},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: "other-ns-secret"}},
+				Containers:       []corev1.Container{{Name: "app", Image: "registry.example/app:v1"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}
+
+		// Profile lives in batch-ns but points its workload-namespace label at other-ns.
+		profile := generatedCronJobProfile(t, cronJob.Name, pod, nil)
+		profile.Namespace = namespace
+		profile.Labels[helpersv1.RelatedNamespaceMetadataKey] = targetNS
+
+		wh := newHandler(t, []runtime.Object{pod}, []runtime.Object{cronJob, job})
+		got, err := wh.podForProfile(context.Background(), profile)
+		require.NoError(t, err)
+		assert.Nil(t, got, "CronJob profile must not resolve pods from a different namespace")
+		assert.False(t, hasMatchingPod(wh, profile))
+		assert.Empty(t, wh.k8sAPI.DynamicClient.(*dynamicfake.FakeDynamicClient).Actions(), "must reject before querying the foreign namespace")
+		assert.Empty(t, wh.k8sAPI.KubernetesClient.(*k8sfake.Clientset).Actions(), "must reject before listing pods in the foreign namespace")
+	})
+}
+
 func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 	cfg, err := config.LoadConfig("../configuration")
 	require.NoError(t, err)
+	cfg.ContainerProfileRescanInterval = 0
 	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
 	require.NoError(t, err)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
@@ -749,46 +1170,211 @@ func TestHandleContainerProfileEvents_ReconnectReplay(t *testing.T) {
 			close(events)
 			commands := make(chan *apis.Command, 2)
 			errCh := make(chan error, 2)
-			wh.HandleContainerProfileEvents(context.Background(), &CooldownQueue{ResultChan: events}, commands, errCh)
+			wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, errCh)
 			require.Empty(t, errCh)
 			require.Len(t, commands, tc.wantCommands)
 		})
 	}
 }
 
-type trackingContainerProfileWatcher struct {
-	*watch.FakeWatcher
-	stopped atomic.Bool
+func TestHandleContainerProfileEvents_RescanInterval(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	profile := func(version, completion string) *spdxv1beta1.ContainerProfile {
+		return &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-web", Namespace: pod.Namespace, UID: "original", ResourceVersion: version,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "instance",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.StatusMetadataKey:     helpersv1.Completed,
+				helpersv1.CompletionMetadataKey: completion,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
+		}}
+	}
+	newHandler := func(t *testing.T, interval time.Duration) *WatchHandler {
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = interval
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		return NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sfake.NewClientset(pod)), nil, nil)
+	}
+	added := func(obj *spdxv1beta1.ContainerProfile) watch.Event {
+		return watch.Event{Type: watch.Modified, Object: obj}
+	}
+
+	t.Run("updates inside the interval are one scan", func(t *testing.T) {
+		events := make(chan watch.Event, 3)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- added(profile("3", helpersv1.Partial))
+		close(events)
+		commands := make(chan *apis.Command, 3)
+		newHandler(t, time.Hour).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		require.Len(t, commands, 1)
+	})
+
+	t.Run("a learning state change is scanned at once", func(t *testing.T) {
+		events := make(chan watch.Event, 2)
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Full))
+		close(events)
+		commands := make(chan *apis.Command, 2)
+		newHandler(t, time.Hour).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		require.Len(t, commands, 2)
+	})
+
+	// The subtests below feed ResultChan directly: an unbuffered channel hands the events to
+	// the handler one by one, in order, with no cooldown queue to merge them.
+	t.Run("the last update inside the interval is scanned when it ends", func(t *testing.T) {
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, time.Second).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- added(profile("3", helpersv1.Partial))
+		require.Never(t, func() bool { return len(commands) > 1 }, 300*time.Millisecond, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, 10*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a profile recreated under the same name drops the old deferred scan", func(t *testing.T) {
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		recreated := profile("1", helpersv1.Partial)
+		recreated.UID = "replacement"
+		events <- added(recreated)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, time.Second, 5*time.Millisecond)
+		require.Never(t, func() bool { return len(commands) > 2 }, 400*time.Millisecond, 5*time.Millisecond)
+	})
+
+	t.Run("a deferred scan is retried until its pod can be found", func(t *testing.T) {
+		defer func(delay time.Duration) { deferredScanRetryDelay = delay }(deferredScanRetryDelay)
+		deferredScanRetryDelay = 50 * time.Millisecond
+
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = 200 * time.Millisecond
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		client := k8sfake.NewClientset(pod)
+		wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(client), nil, nil)
+
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, client.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{}))
+		events <- added(profile("2", helpersv1.Partial))
+		// the interval and at least one failed attempt pass with no pod
+		require.Never(t, func() bool { return len(commands) > 1 }, 400*time.Millisecond, 10*time.Millisecond)
+		_, err = client.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod.DeepCopy(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return len(commands) == 2 }, 10*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a deleted profile drops its pending retry", func(t *testing.T) {
+		defer func(delay time.Duration) { deferredScanRetryDelay = delay }(deferredScanRetryDelay)
+		deferredScanRetryDelay = 300 * time.Millisecond
+
+		cfg, err := config.LoadConfig("../configuration")
+		require.NoError(t, err)
+		cfg.ContainerProfileRescanInterval = 100 * time.Millisecond
+		operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
+		require.NoError(t, err)
+		client := k8sfake.NewClientset(pod)
+		wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(client), nil, nil)
+
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		require.Eventually(t, func() bool { return len(commands) == 1 }, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, client.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{}))
+		events <- added(profile("2", helpersv1.Partial))
+		// the deferred scan comes due with no pod (at most 110ms) and waits 300ms for its retry
+		time.Sleep(200 * time.Millisecond)
+		events <- watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)}
+		_, err = client.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod.DeepCopy(), metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Never(t, func() bool { return len(commands) > 1 }, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a deleted profile drops its deferred scan", func(t *testing.T) {
+		events := make(chan watch.Event)
+		commands := make(chan *apis.Command, 4)
+		go newHandler(t, 200*time.Millisecond).HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+		defer close(events)
+
+		events <- added(profile("1", helpersv1.Partial))
+		events <- added(profile("2", helpersv1.Partial))
+		events <- watch.Event{Type: watch.Deleted, Object: profile("2", helpersv1.Partial)}
+		require.Never(t, func() bool { return len(commands) > 1 }, 500*time.Millisecond, 10*time.Millisecond)
+		require.Len(t, commands, 1)
+	})
 }
 
-func (w *trackingContainerProfileWatcher) Stop() {
-	w.stopped.Store(true)
-	w.FakeWatcher.Stop()
-}
-
-func TestContainerProfileWatch_ContextCancellation(t *testing.T) {
+// With the default configuration, three updates of one profile in a row are one scan now;
+// the latest update is scanned later, when the rescan interval ends.
+func TestHandleContainerProfileEvents_DefaultIntervalCoalescesUpdates(t *testing.T) {
 	cfg, err := config.LoadConfig("../configuration")
 	require.NoError(t, err)
 	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
 	require.NoError(t, err)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
+	wh := NewWatchHandler(operatorConfig, utils.NewK8sInterfaceFake(k8sfake.NewClientset(pod)), nil, nil)
 
-	k8sAPI := &k8sinterface.KubernetesApi{
-		KubernetesClient: k8sfake.NewClientset(),
-		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	events := make(chan watch.Event, 3)
+	for _, version := range []string{"1", "2", "3"} {
+		events <- watch.Event{Type: watch.Modified, Object: &spdxv1beta1.ContainerProfile{ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-web", Namespace: pod.Namespace, UID: "original", ResourceVersion: version,
+			Annotations: map[string]string{
+				helpersv1.InstanceIDMetadataKey: "instance",
+				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
+				helpersv1.StatusMetadataKey:     helpersv1.Completed,
+				helpersv1.CompletionMetadataKey: helpersv1.Partial,
+			},
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey: "Pod",
+				helpersv1.RelatedNameMetadataKey: pod.Name,
+			},
+		}}}
 	}
-	storageClient := kssfake.NewClientset()
+	close(events)
+	commands := make(chan *apis.Command, 3)
+	wh.HandleContainerProfileEvents(&CooldownQueue{ResultChan: events}, commands, make(chan error, 1))
+	t.Logf("3 updates of one profile produced %d scan command(s)", len(commands))
+	require.Len(t, commands, 1)
+}
 
-	watcher := &trackingContainerProfileWatcher{FakeWatcher: watch.NewFake()}
+func TestContainerProfileWatchStopsOnContextCancel(t *testing.T) {
+	storageClient := kssfake.NewSimpleClientset()
+	fakeWatcher := watch.NewFake()
 	watchStarted := make(chan struct{})
 	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		close(watchStarted)
-		return true, watcher, nil
+		return true, fakeWatcher, nil
 	})
 
-	wh := NewWatchHandler(operatorConfig, k8sAPI, storageClient, nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	wh := &WatchHandler{
+		storageClient: storageClient,
+	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -798,7 +1384,8 @@ func TestContainerProfileWatch_ContextCancellation(t *testing.T) {
 	select {
 	case <-watchStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for ContainerProfileWatch to start watcher")
+		cancel()
+		t.Fatal("timed out waiting for ContainerProfile watch to start")
 	}
 
 	cancel()
@@ -809,7 +1396,7 @@ func TestContainerProfileWatch_ContextCancellation(t *testing.T) {
 		t.Fatal("ContainerProfileWatch did not exit after context cancellation")
 	}
 
-	assert.True(t, watcher.stopped.Load(), "expected active watcher to be stopped on context cancellation")
+	assert.True(t, fakeWatcher.IsStopped(), "expected container profile watcher to be stopped on context cancellation")
 }
 
 func TestContainerProfileWatch_ContextCancellationDuringRetry(t *testing.T) {
@@ -893,7 +1480,7 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 	}
 	storageClient := kssfake.NewClientset()
 
-	watcher := &trackingContainerProfileWatcher{FakeWatcher: watch.NewFake()}
+	watcher := watch.NewFake()
 	watchStarted := make(chan struct{})
 	storageClient.PrependWatchReactor("containerprofiles", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		close(watchStarted)
@@ -978,7 +1565,7 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 		t.Fatal("ContainerProfileWatch did not exit after context cancellation while worker pool was saturated")
 	}
 
-	assert.True(t, watcher.stopped.Load(), "expected active watcher to be stopped on context cancellation")
+	assert.True(t, watcher.IsStopped(), "expected active watcher to be stopped on context cancellation")
 
 	// Release the busy worker and verify the canceled admission was withdrawn and never runs.
 	close(releaseWorker)
@@ -988,80 +1575,153 @@ func TestContainerProfileWatch_ContextCancellationWithSaturatedPool(t *testing.T
 	assert.False(t, canceledJobExecuted.Load(), "canceled job should not be submitted after capacity returns")
 }
 
-func TestHandleContainerProfileEvents_ContextCancellation(t *testing.T) {
-	cfg, err := config.LoadConfig("../configuration")
+func TestHandleContainerProfileEventsStopsOnContextCancelWhenSendBlocked(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{})
 	require.NoError(t, err)
-	operatorConfig, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, cfg)
-	require.NoError(t, err)
-
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"}}
-	k8sClient := k8sfake.NewClientset(pod)
-	podGetCalled := make(chan struct{})
-	k8sClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		select {
-		case <-podGetCalled:
-		default:
-			close(podGetCalled)
-		}
-		return false, nil, nil
-	})
-	k8sAPI := &k8sinterface.KubernetesApi{
-		KubernetesClient: k8sClient,
-		DynamicClient:    dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	wh := &WatchHandler{
+		cfg:    cfg,
+		k8sAPI: utils.NewK8sInterfaceFake(k8sfake.NewClientset()),
 	}
-	wh := NewWatchHandler(operatorConfig, k8sAPI, kssfake.NewClientset(), nil)
 
-	profile := &spdxv1beta1.ContainerProfile{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-web",
-			Namespace: "default",
-			Annotations: map[string]string{
-				helpersv1.InstanceIDMetadataKey: "apiVersion-v1/namespace-default/kind-Pod/name-web",
-				helpersv1.WlidMetadataKey:       "wlid://cluster-test/namespace-default/pod-web",
-				helpersv1.CompletionMetadataKey: helpersv1.Full,
-				helpersv1.StatusMetadataKey:     helpersv1.Learning,
-			},
-			Labels: map[string]string{
-				helpersv1.RelatedKindMetadataKey: "Pod",
-				helpersv1.RelatedNameMetadataKey: pod.Name,
+	profile := hostContainerProfile("worker-1")
+	_, err = wh.k8sAPI.KubernetesClient.CoreV1().Nodes().Create(context.Background(), &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Run("blocked command send", func(t *testing.T) {
+		events := make(chan watch.Event)
+		cmdCh := make(chan *apis.Command) // unbuffered, no receiver
+		errCh := make(chan error)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		}()
+
+		// Hand off synchronously via the unbuffered events channel so cancel() cannot
+		// fire before the handler reads the event and enters the send path.
+		events <- watch.Event{Type: watch.Added, Object: profile}
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleContainerProfileEvents remained blocked on command send after context cancellation")
+		}
+	})
+
+	t.Run("blocked error send", func(t *testing.T) {
+		events := make(chan watch.Event)
+		cmdCh := make(chan *apis.Command)
+		errCh := make(chan error) // unbuffered, no receiver
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
+		}()
+
+		// Hand off synchronously via the unbuffered events channel so cancel() cannot
+		// fire before the handler reads the event and enters the error send path.
+		events <- watch.Event{Type: watch.Added, Object: &corev1.Pod{}}
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleContainerProfileEvents remained blocked on error send after context cancellation")
+		}
+	})
+}
+
+type blockingNodeLookupClient struct {
+	kubernetes.Interface
+	core typedcorev1.CoreV1Interface
+}
+
+func (c *blockingNodeLookupClient) CoreV1() typedcorev1.CoreV1Interface {
+	return c.core
+}
+
+type blockingCoreV1 struct {
+	typedcorev1.CoreV1Interface
+	nodes typedcorev1.NodeInterface
+}
+
+func (c *blockingCoreV1) Nodes() typedcorev1.NodeInterface {
+	return c.nodes
+}
+
+type blockingNodes struct {
+	typedcorev1.NodeInterface
+	started chan struct{}
+}
+
+func (n *blockingNodes) Get(ctx context.Context, _ string, _ metav1.GetOptions) (*corev1.Node, error) {
+	select {
+	case <-n.started:
+	default:
+		close(n.started)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestHandleContainerProfileEventsStopsOnContextCancelDuringInFlightLookup(t *testing.T) {
+	cfg, err := config.NewOperatorConfig(config.CapabilitiesConfig{}, utilsmetadata.ClusterConfig{}, &beUtils.Credentials{}, config.Config{
+		SkipProfilesWithoutInstances: true,
+	})
+	require.NoError(t, err)
+
+	baseClient := k8sfake.NewClientset()
+	lookupStarted := make(chan struct{})
+	client := &blockingNodeLookupClient{
+		Interface: baseClient,
+		core: &blockingCoreV1{
+			CoreV1Interface: baseClient.CoreV1(),
+			nodes: &blockingNodes{
+				NodeInterface: baseClient.CoreV1().Nodes(),
+				started:       lookupStarted,
 			},
 		},
 	}
 
+	wh := &WatchHandler{
+		cfg:    cfg,
+		k8sAPI: utils.NewK8sInterfaceFake(client),
+	}
+
 	events := make(chan watch.Event, 1)
-	events <- watch.Event{Type: watch.Added, Object: profile}
-	// Unbuffered commands channel with no receiver simulates ContainerProfileWatch having exited.
-	commands := make(chan *apis.Command)
+	events <- watch.Event{Type: watch.Added, Object: hostContainerProfile("worker-1")}
+	cmdCh := make(chan *apis.Command, 1)
 	errCh := make(chan error, 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		wh.HandleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, commands, errCh)
+		wh.handleContainerProfileEvents(ctx, &CooldownQueue{ResultChan: events}, cmdCh, errCh)
 	}()
 
 	select {
-	case <-podGetCalled:
+	case <-lookupStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for HandleContainerProfileEvents to process profile up to command send")
-	}
-
-	// Ensure the handler is blocked at the unbuffered send rather than exiting early.
-	select {
-	case <-done:
-		t.Fatal("HandleContainerProfileEvents exited before context cancellation")
-	case <-time.After(20 * time.Millisecond):
+		cancel()
+		t.Fatal("timed out waiting for in-flight node lookup")
 	}
 
 	cancel()
+	close(events)
 
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("HandleContainerProfileEvents did not exit after context cancellation")
+		t.Fatal("handleContainerProfileEvents remained blocked on in-flight lookup after context cancellation")
 	}
-
-	_, ok := <-errCh
-	assert.False(t, ok, "expected errorCh to be closed on exit")
 }

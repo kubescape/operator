@@ -23,6 +23,9 @@ const (
 	ReportLabel               = "sandbox.kubescape.io/gateway-trust-report"
 	IstioExcludeOutboundPorts = "traffic.sidecar.istio.io/excludeOutboundPorts"
 	LinkerdSkipOutboundPorts  = "config.linkerd.io/skip-outbound-ports"
+	// SandboxLabel=SandboxLabelValue on a pod places it in the sandbox; the backend sets it on the pod template.
+	SandboxLabel      = "kubescape.io/sandbox"
+	SandboxLabelValue = "true"
 )
 
 // Paths and names the webhook adds to a pod.
@@ -59,6 +62,8 @@ type Settings struct {
 	GatewayPort  int
 	// HandoffPort is the gateway's second listener, for upgrades (0: none).
 	HandoffPort int
+	// Namespace is the operator's own; its pods are never prepared by the sandbox label.
+	Namespace string
 }
 
 // Selection is which containers of a pod the covering policies name.

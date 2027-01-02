@@ -157,6 +157,43 @@ func TestContainerProfileFilterNamespace(t *testing.T) {
 	assert.Equal(t, "", ContainerProfileFilterNamespace("wlid://cluster-c/namespace-payments/deployment-api", ""))
 }
 
+func TestIsHostContainerProfile(t *testing.T) {
+	hostWLID := "wlid://cluster-unknown/namespace-host/host-worker-1"
+	node, ok := IsHostContainerProfile(&spdxv1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{helpersv1.WlidMetadataKey: hostWLID},
+			Labels:      map[string]string{helpersv1.RelatedKindMetadataKey: "Node"},
+		},
+	})
+	assert.True(t, ok)
+	assert.Equal(t, "worker-1", node)
+
+	// Host-shaped WLID with non-Node or missing kind must not be treated as a host profile.
+	for _, kind := range []string{"", "CronJob", "Deployment", "Pod"} {
+		_, ok := IsHostContainerProfile(&spdxv1beta1.ContainerProfile{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{helpersv1.WlidMetadataKey: hostWLID},
+				Labels:      map[string]string{helpersv1.RelatedKindMetadataKey: kind},
+			},
+		})
+		assert.False(t, ok, "kind=%q must not match host profile", kind)
+	}
+	_, ok = IsHostContainerProfile(nil)
+	assert.False(t, ok)
+}
+
+func TestIsHostContainerProfileArgs(t *testing.T) {
+	hostWLID := "wlid://cluster-unknown/namespace-host/host-worker-1"
+	assert.True(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: "Node"}, false))
+	assert.True(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: ""}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: "CronJob"}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: 123}, false))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{ArgsKind: "Node"}, true))
+	assert.False(t, IsHostContainerProfileArgs(hostWLID, map[string]interface{}{}, true))
+	assert.False(t, IsHostContainerProfileArgs("wlid://cluster-c/namespace-payments/deployment-api", map[string]interface{}{ArgsKind: "Node"}, false))
+}
+
 func TestGetContainerProfileForRelevancyScan(t *testing.T) {
 	ctx := context.Background()
 
@@ -298,5 +335,9 @@ func TestGetContainerProfileScanCommand(t *testing.T) {
 	assert.Equal(t, apis.NotificationPolicyType(CommandScanContainerProfile), cmd.CommandName)
 	assert.Equal(t, "profile-1", cmd.Args[ArgsName])
 	assert.Equal(t, "payments", cmd.Args[ArgsNamespace])
+	assert.Equal(t, "", cmd.Args[ArgsKind])
 	assert.Same(t, pod, cmd.Args[ArgsPod])
+
+	profile.Labels = map[string]string{helpersv1.RelatedKindMetadataKey: "CronJob"}
+	assert.Equal(t, "CronJob", GetContainerProfileScanCommand(profile, pod).Args[ArgsKind])
 }

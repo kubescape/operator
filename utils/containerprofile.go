@@ -30,6 +30,15 @@ func HostNodeFromWlid(wlid string) (string, bool) {
 	return r[3], true
 }
 
+// IsHostContainerProfile returns the node of a ContainerProfile written by node-agent's
+// host monitoring, which carries both a host WLID and the Node workload kind.
+func IsHostContainerProfile(obj *v1beta1.ContainerProfile) (string, bool) {
+	if obj == nil || obj.Labels[helpersv1.RelatedKindMetadataKey] != "Node" {
+		return "", false
+	}
+	return HostNodeFromWlid(obj.Annotations[helpersv1.WlidMetadataKey])
+}
+
 // ContainerProfileFilterNamespace returns the namespace the namespace filters apply to
 // for a ContainerProfile scan. That is the profile's namespace, except for the host,
 // whose profile node-agent stores in its own namespace (usually kubescape, which is
@@ -39,6 +48,23 @@ func ContainerProfileFilterNamespace(wlid, profileNamespace string) string {
 		return HostNamespace
 	}
 	return profileNamespace
+}
+
+// IsHostContainerProfileArgs reports whether a ContainerProfile scan command carries
+// consistent host metadata. When ArgsKind is present, it must be the string "Node";
+// when ArgsKind is absent (legacy callers), only a pod-less command with a host WLID matches.
+func IsHostContainerProfileArgs(wlid string, args map[string]interface{}, hasPod bool) bool {
+	if hasPod {
+		return false
+	}
+	if rawKind, hasKind := args[ArgsKind]; hasKind {
+		kind, ok := rawKind.(string)
+		if !ok || kind != "Node" {
+			return false
+		}
+	}
+	_, ok := HostNodeFromWlid(wlid)
+	return ok
 }
 
 func SkipContainerProfile(annotations map[string]string) (bool, error) {
@@ -95,6 +121,7 @@ func GetContainerProfileScanCommand(profile *v1beta1.ContainerProfile, pod *core
 			ArgsName:      profile.Name,
 			ArgsNamespace: profile.Namespace,
 			ArgsPod:       pod,
+			ArgsKind:      profile.Labels[helpersv1.RelatedKindMetadataKey],
 		},
 	}
 }

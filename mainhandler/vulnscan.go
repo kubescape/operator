@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -354,7 +355,8 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 	// kubevuln pulls the image when it has no SBOM of it, so it needs the credentials of the
 	// registry scan secrets too. It uses the first entry for a registry: the pull secrets
 	// stay in front. A host has no image to pull.
-	if _, isHost := utils.HostNodeFromWlid(actionHandler.wlid); !isHost {
+	isHost := utils.IsHostContainerProfileArgs(actionHandler.wlid, actionHandler.sessionObj.Command.Args, pod != nil)
+	if !isHost {
 		imageScanConfig, err := getImageScanConfig(actionHandler.k8sAPI, actionHandler.config.Namespace(), nil, "")
 		if err != nil {
 			return fmt.Errorf("failed to get registry scan credentials: %w", err)
@@ -376,7 +378,10 @@ func (actionHandler *ActionHandler) scanContainerProfile(ctx context.Context) er
 
 	prepareSessionChain(actionHandler.sessionObj, cmd, actionHandler)
 
-	if _, err := sendCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile); err != nil {
+	if pod != nil && pod.Namespace != "" && actionHandler.config.SkipNamespace(pod.Namespace) {
+		return nil
+	}
+	if _, err := dispatchCommandToScanner(ctx, actionHandler.config, cmd, apis.TypeScanApplicationProfile, isHost); err != nil {
 		return fmt.Errorf("failed to send command to scanner: %w", err)
 	}
 	return nil
@@ -518,14 +523,34 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 	hasCreds := creds != nil && len(creds.Username) > 0 && len(creds.Password) > 0 || len(credsList) > 0
 	logger.L().Debug("scan request", helpers.String("url", scanUrl.String()), helpers.String("wlid", command.GetWlid()), helpers.String("instanceID", instanceID), helpers.String("imageTag", command.GetImageTag()), helpers.String("imageHash", command.GetImageHash()), helpers.String("jobID", command.GetJobID()), helpers.Interface("credentials", hasCreds))
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	headers := map[string]string{"Content-Type": "application/json"}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.MapCarrier(headers))
-	resp, err := httputils.HttpPost(VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC)
-	refusedNum := 0
-	for ; refusedNum < 5 && err != nil && strings.Contains(err.Error(), "connection refused"); resp, err = httputils.HttpPost(VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC) {
+	post := func() (*http.Response, error) {
+		return httputils.HttpPostWithContext(ctx, VulnScanHttpClient, scanUrl.String(), headers, jsonScannerC, -1, func(_ *http.Response) bool {
+			return true
+		})
+	}
+	resp, err := post()
+	for refusedNum := 0; refusedNum < 5 && err != nil && strings.Contains(err.Error(), "connection refused"); refusedNum++ {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
 		logger.L().Ctx(ctx).Error("failed posting to vulnerability scanner", helpers.String("query", command.GetImageTag()), helpers.Error(err))
-		time.Sleep(5 * time.Second)
-		refusedNum++
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		resp, err = post()
 	}
 	if authErr := utils.AuthRejected(resp, "kubevuln"); authErr != nil {
 		resp.Body.Close()
@@ -533,7 +558,10 @@ func sendWorkloadWithCredentials(ctx context.Context, scanUrl *url.URL, command 
 		return authErr
 	}
 	if err != nil {
-		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %s", command.GetImageTag(), err.Error())
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: %w", command.GetImageTag(), err)
 	}
 	if resp == nil {
 		return fmt.Errorf("failed posting to vulnerability scanner. query: '%s', reason: 'empty response'", command.GetImageTag())
@@ -564,13 +592,21 @@ func sendWorkloadToCVEScan(ctx context.Context, config config.IConfig, websocket
 // sendCommandToScanner reports whether the scanner accepted the command.
 // A filtered namespace is skipped without an error.
 func sendCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType) (bool, error) {
+	return dispatchCommandToScanner(ctx, config, webSocketScanCommand, command, command == apis.TypeScanApplicationProfile)
+}
+
+func dispatchCommandToScanner(ctx context.Context, config config.IConfig, webSocketScanCommand *apis.WebsocketScanCommand, command apis.NotificationPolicyType, allowHostExemption bool) (bool, error) {
 	// Check at dispatch as a request may have waited in a worker queue while
 	// the namespace filters changed. SBOM storage namespaces are not workload namespaces.
 	namespace := pkgwlid.GetNamespaceFromWlid(webSocketScanCommand.Wlid)
 	if command == apis.TypeScanApplicationProfile {
 		targetNamespace, _ := webSocketScanCommand.Args[utils.ArgsNamespace].(string)
-		if filterNamespace := utils.ContainerProfileFilterNamespace(webSocketScanCommand.Wlid, targetNamespace); filterNamespace != "" {
-			namespace = filterNamespace
+		if allowHostExemption {
+			if filterNamespace := utils.ContainerProfileFilterNamespace(webSocketScanCommand.Wlid, targetNamespace); filterNamespace != "" {
+				namespace = filterNamespace
+			}
+		} else if targetNamespace != "" {
+			namespace = targetNamespace
 		}
 	}
 	if namespace != "" && config.SkipNamespace(namespace) {

@@ -342,12 +342,13 @@ func sandboxTrustRoutes(ctx context.Context, k8sApi *k8sinterface.KubernetesApi,
 		// Only the second port is dropped: without the webhook, new pods would get no trust preparation at all.
 		logger.L().Ctx(ctx).Error("sandbox trust webhook: gatewayHandoffPort ignored", helpers.Error(err))
 	}
+	settings.Namespace = operatorConfig.Namespace()
 	source := trustwebhook.NewClusterSource(k8sApi.KubernetesClient, k8sApi.DynamicClient, settings.BundleConfigMap, settings.BundleKey, 10*time.Minute)
 	source.Start(ctx)
 	source.SyncBundles(ctx, ca.Bundle, 30*time.Second)
 	trustwebhook.StartReporter(ctx, k8sApi.KubernetesClient, 10*time.Minute)
 	trustwebhook.LogStartup(settings)
-	return []webhook.Route{{Path: trustwebhook.Path, Handler: trustwebhook.NewHandler(settings, source).RequireRoots(ca.RequiredRoots)}}
+	return []webhook.Route{{Path: trustwebhook.Path, Handler: trustwebhook.NewHandler(settings, source).RequireRoots(ca.RequiredRoots).WriteBundle(ca.Bundle)}}
 }
 
 var errTrustWebhookOff = errors.New("initImage, bundleConfigMap, bundleKey and a valid gatewayPort are required")
