@@ -146,3 +146,17 @@ func TestSetOperatorCommandStatus_WithPending(t *testing.T) {
 	assert.Nil(t, status.CompletedAt)
 	assert.Nil(t, status.Error)
 }
+
+func TestSetOperatorCommandStatus_WithUnstarted(t *testing.T) {
+	session, captured := newSessionWithPatchCapture(t)
+	err := session.SetOperatorCommandStatus(context.Background(), WithUnstarted())
+	require.NoError(t, err)
+
+	status := decodeStatusPatch(t, *captured)
+	assert.Equal(t, "operator", status.Executer)
+	assert.False(t, status.Started)
+	assert.False(t, status.Completed)
+	assert.Nil(t, status.StartedAt)
+	assert.Nil(t, status.CompletedAt)
+	assert.Nil(t, status.Error)
+}

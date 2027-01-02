@@ -30,9 +30,14 @@ import (
 	"k8s.io/client-go/tools/pager"
 )
 
+var (
+	containerProfileCooldownExpiration = 15 * time.Second
+	containerProfileCooldownInterval   = 1 * time.Second
+)
+
 // ContainerProfileWatch watches and processes changes on ContainerProfile resources
 func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *ants.PoolWithFunc) {
-	eventQueue := NewCooldownQueueWithParams(15*time.Second, 1*time.Second)
+	eventQueue := NewCooldownQueueWithParams(containerProfileCooldownExpiration, containerProfileCooldownInterval)
 	cmdCh := make(chan *apis.Command)
 	errorCh := make(chan error)
 	var apEvents <-chan watch.Event
@@ -84,6 +89,11 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 		logger.L().Ctx(ctx).Error("failed to list existing container profiles", helpers.Error(err))
 	}
 
+	if ctx.Err() != nil {
+		eventQueue.Stop()
+		return
+	}
+
 	var watcher watch.Interface
 	defer func() {
 		if watcher != nil {
@@ -100,11 +110,18 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 			if ok {
 				eventQueue.Enqueue(apEvent)
 			} else {
+				apEvents = nil
 				notifyWatcherDown(apWatcherUnavailable)
 			}
 		case cmd, ok := <-cmdCh:
 			if ok {
-				_ = utils.AddCommandToChannel(ctx, wh.cfg, cmd, workerPool)
+				if err := utils.AddCommandToChannel(ctx, wh.cfg, cmd, workerPool); err != nil && ctx.Err() != nil {
+					if watcher != nil {
+						watcher.Stop()
+					}
+					eventQueue.Stop()
+					return
+				}
 			} else {
 				notifyWatcherDown(apWatcherUnavailable)
 			}
@@ -115,6 +132,13 @@ func (wh *WatchHandler) ContainerProfileWatch(ctx context.Context, workerPool *a
 				notifyWatcherDown(apWatcherUnavailable)
 			}
 		case <-apWatcherUnavailable:
+			if ctx.Err() != nil {
+				if watcher != nil {
+					watcher.Stop()
+				}
+				eventQueue.Stop()
+				return
+			}
 			if watcher != nil {
 				watcher.Stop()
 			}
